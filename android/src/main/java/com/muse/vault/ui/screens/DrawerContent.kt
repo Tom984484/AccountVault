@@ -24,7 +24,9 @@ import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Label
 import androidx.compose.material.icons.outlined.Logout
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
@@ -51,6 +53,7 @@ fun VaultDrawerContent(
     onOpenAppearance: () -> Unit,
     onOpenSecurity: () -> Unit,
     onOpenBackup: () -> Unit,
+    onScanWebLogin: () -> Unit,
     onLogout: () -> Unit,
 ) {
     val colors = LocalMuseColors.current
@@ -75,7 +78,7 @@ fun VaultDrawerContent(
                 Spacer(Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = "Muse 保险箱",
+                        text = "账号保险箱",
                         style = MaterialTheme.typography.titleLarge,
                         color = colors.textPrimary,
                     )
@@ -94,9 +97,18 @@ fun VaultDrawerContent(
             ) {
                 item {
                     DrawerGroupRow(
+                        icon = Icons.Outlined.Dashboard,
+                        label = "账号总览",
+                        count = state.summaryTotal,
+                        selected = state.group is GroupFilter.Overview,
+                        onClick = { onSelectGroup(GroupFilter.Overview) },
+                    )
+                }
+                item {
+                    DrawerGroupRow(
                         icon = Icons.Outlined.Folder,
                         label = "全部账号",
-                        count = state.accounts.size,
+                        count = state.summaryTotal,
                         selected = state.group is GroupFilter.All,
                         onClick = { onSelectGroup(GroupFilter.All) },
                     )
@@ -105,7 +117,7 @@ fun VaultDrawerContent(
                     DrawerGroupRow(
                         icon = Icons.Outlined.Inbox,
                         label = "未分组",
-                        count = state.accounts.count { it.tags.isEmpty() },
+                        count = state.summaryUntagged,
                         selected = state.group is GroupFilter.Untagged,
                         onClick = { onSelectGroup(GroupFilter.Untagged) },
                     )
@@ -122,9 +134,7 @@ fun VaultDrawerContent(
                     DrawerGroupRow(
                         icon = Icons.Outlined.Label,
                         label = tag,
-                        count = state.accounts.count { account ->
-                            account.tags.any { it.equals(tag, ignoreCase = true) }
-                        },
+                        count = state.tagCounts.firstOrNull { it.name.equals(tag, ignoreCase = true) }?.count ?: 0,
                         selected = (state.group as? GroupFilter.Tag)?.name?.equals(tag, ignoreCase = true) == true,
                         onClick = { onSelectGroup(GroupFilter.Tag(tag)) },
                     )
@@ -147,6 +157,11 @@ fun VaultDrawerContent(
                     icon = Icons.Outlined.Settings,
                     label = "安全设置",
                     onClick = onOpenSecurity,
+                )
+                DrawerActionRow(
+                    icon = Icons.Outlined.QrCodeScanner,
+                    label = "扫一扫登录网页",
+                    onClick = onScanWebLogin,
                 )
                 DrawerActionRow(
                     icon = Icons.Outlined.Backup,

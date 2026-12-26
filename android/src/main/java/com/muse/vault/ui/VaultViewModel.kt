@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.muse.vault.AppContainer
 import com.muse.vault.core.AccountMeta
 import com.muse.vault.core.AccountWriteRequest
+import com.muse.vault.core.AccountsResponse
 import com.muse.vault.core.ApiException
 import com.muse.vault.core.AppJson
 import com.muse.vault.core.AppSettings
@@ -14,7 +15,6 @@ import com.muse.vault.core.AppTheme
 import com.muse.vault.core.AuthState
 import com.muse.vault.core.BackupImportResponse
 import com.muse.vault.core.BatchImportResponse
-import com.muse.vault.core.DeviceDto
 import com.muse.vault.core.GroupFilter
 import com.muse.vault.core.LiveTotp
 import com.muse.vault.core.LoginRequest
@@ -22,6 +22,7 @@ import com.muse.vault.core.LoginUiState
 import com.muse.vault.core.PairExchangeRequest
 import com.muse.vault.core.PairQrPayload
 import com.muse.vault.core.RevealedSecret
+import com.muse.vault.core.SessionDto
 import com.muse.vault.core.ServerAddress
 import com.muse.vault.core.SimpleResponse
 import com.muse.vault.core.SortMode
@@ -29,7 +30,9 @@ import com.muse.vault.core.TextExportResponse
 import com.muse.vault.core.TokenResponse
 import com.muse.vault.core.UiEvent
 import com.muse.vault.core.VaultUiState
+import com.muse.vault.core.VaultRepository
 import com.muse.vault.core.ViewMode
+import com.muse.vault.core.WebLoginApproval
 import com.muse.vault.core.resolve
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +76,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     private var lastTotpFetchElapsed = 0L
     private var foreground = false
     private var bootstrapJob: Job? = null
+    private var searchJob: Job? = null
+    private var pageGeneration: Int = 0
 
     init {
         viewModelScope.launch {
@@ -117,7 +122,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         try {
             withContext(Dispatchers.IO) { container.repository.refreshForStartup() }
             enterVault()
-            loadAccountsInternal(showLoading = true)
+            loadFirstPage(showLoading = true)
         } catch (e: ApiException) {
             if (e.status == 401 || e.status == 403) {
                 store.clearCredentials()
@@ -187,7 +192,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 container.store.saveSession(normalized, deviceId, deviceName, tokens)
                 _login.update { it.copy(busy = false, error = null, serverInput = normalized) }
                 enterVault()
-                loadAccountsInternal(showLoading = true)
+                loadFirstPage(showLoading = true)
             } catch (e: ApiException) {
                 _login.update { it.copy(busy = false, error = e.message ?: "登录失败") }
             } catch (e: CancellationException) {
@@ -204,7 +209,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             AppJson.decodeFromString<PairQrPayload>(rawPayload)
         }.getOrNull()
         if (payload == null || payload.serverUrl.isBlank() || payload.pairCode.isBlank()) {
-            emitToast("二维码内容无法识别，请使用 Muse 保险箱网页端生成的绑定二维码")
+            emitToast("二维码内容无法识别，请使用账号保险箱网页端生成的绑定二维码")
             return
         }
         val normalized = try {
@@ -227,7 +232,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 container.store.saveSession(normalized, deviceId, deviceName, tokens)
                 _login.update { it.copy(busy = false, error = null, serverInput = normalized) }
                 enterVault()
-                loadAccountsInternal(showLoading = true)
+                loadFirstPage(showLoading = true)
                 emitToast("扫码绑定成功，已进入保险箱")
             } catch (e: ApiException) {
                 _login.update { it.copy(busy = false, error = e.message ?: "扫码绑定失败") }
@@ -325,28 +330,61 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         if (_state.value.refreshing) return
         viewModelScope.launch {
             _state.update { it.copy(refreshing = true) }
-            loadAccountsInternal(showLoading = false)
+            loadFirstPage(showLoading = false)
             _state.update { it.copy(refreshing = false) }
         }
     }
 
     fun selectGroup(group: GroupFilter) {
-        _state.update { it.copy(group = group) }
+        if (_state.value.group == group && _state.value.searchQuery.isBlank()) return
+        pageGeneration++
+        _state.update {
+            it.copy(
+                group = group,
+                searchQuery = "",
+                searchExpanded = false,
+                accounts = emptyList(),
+                hasMore = false,
+                loadingMore = false,
+            )
+        }
+        viewModelScope.launch { loadFirstPage(showLoading = true) }
     }
 
     fun updateSearch(query: String) {
+        if (_state.value.searchQuery == query) return
         _state.update { it.copy(searchQuery = query) }
-    }
-
-    fun toggleSearch() {
-        _state.update {
-            if (it.searchExpanded) it.copy(searchExpanded = false, searchQuery = "")
-            else it.copy(searchExpanded = true)
+        pageGeneration++
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            delay(280)
+            loadFirstPage(showLoading = true)
         }
     }
 
+    fun toggleSearch() {
+        if (_state.value.searchExpanded) {
+            closeSearch()
+            return
+        }
+        pageGeneration++
+        _state.update {
+            it.copy(
+                searchExpanded = true,
+                group = if (it.group is GroupFilter.Overview) GroupFilter.All else it.group,
+                accounts = if (it.group is GroupFilter.Overview) emptyList() else it.accounts,
+                hasMore = if (it.group is GroupFilter.Overview) false else it.hasMore,
+            )
+        }
+        viewModelScope.launch { loadFirstPage(showLoading = true) }
+    }
+
     fun closeSearch() {
-        _state.update { it.copy(searchExpanded = false, searchQuery = "") }
+        if (!_state.value.searchExpanded && _state.value.searchQuery.isBlank()) return
+        pageGeneration++
+        searchJob?.cancel()
+        _state.update { it.copy(searchExpanded = false, searchQuery = "", accounts = emptyList(), hasMore = false) }
+        viewModelScope.launch { loadFirstPage(showLoading = true) }
     }
 
     fun setViewMode(mode: ViewMode) {
@@ -354,7 +392,12 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun setSortMode(mode: SortMode) {
+        if (_state.value.sortMode == mode) return
+        pageGeneration++
         _state.update { it.copy(sortMode = mode) }
+        if (_state.value.group !is GroupFilter.Overview) {
+            viewModelScope.launch { loadFirstPage(showLoading = true) }
+        }
     }
 
     fun setTheme(theme: AppTheme) = container.store.setTheme(theme)
@@ -363,33 +406,17 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     fun setClipboardClearSeconds(seconds: Int) = container.store.setClipboardClearSeconds(seconds)
 
     fun visibleAccounts(): List<AccountMeta> {
-        val current = _state.value
-        val query = current.searchQuery.trim().lowercase()
-        val filtered = current.accounts.filter { account ->
-            val groupOk = when (val g = current.group) {
-                GroupFilter.All -> true
-                GroupFilter.Untagged -> account.tags.isEmpty()
-                is GroupFilter.Tag -> account.tags.any { it.equals(g.name, ignoreCase = true) }
-            }
-            if (!groupOk) return@filter false
-            if (query.isEmpty()) return@filter true
-            account.account.lowercase().contains(query) ||
-                account.email.lowercase().contains(query) ||
-                account.tags.any { it.lowercase().contains(query) }
-        }
-        return when (current.sortMode) {
-            SortMode.UpdatedDesc -> filtered.sortedByDescending { it.updatedAt }
-            SortMode.AccountAsc -> filtered.sortedBy { it.account.ifBlank { it.email }.lowercase() }
-            SortMode.AccountDesc -> filtered.sortedByDescending { it.account.ifBlank { it.email }.lowercase() }
-        }
+        // 分页由服务端完成筛选/排序；这里只返回已加载的当前页，界面绝不一次性持有全量账号。
+        return _state.value.accounts
     }
 
     fun groupCount(group: GroupFilter): Int {
-        val accounts = _state.value.accounts
+        val current = _state.value
         return when (group) {
-            GroupFilter.All -> accounts.size
-            GroupFilter.Untagged -> accounts.count { it.tags.isEmpty() }
-            is GroupFilter.Tag -> accounts.count { a -> a.tags.any { it.equals(group.name, ignoreCase = true) } }
+            GroupFilter.Overview, GroupFilter.All -> current.summaryTotal
+            GroupFilter.Untagged -> current.summaryUntagged
+            is GroupFilter.Tag -> current.tagCounts
+                .firstOrNull { it.name.equals(group.name, ignoreCase = true) }?.count ?: 0
         }
     }
 
@@ -400,29 +427,78 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    private suspend fun loadAccountsInternal(showLoading: Boolean) {
-        if (showLoading) _state.update { it.copy(loading = true) }
-        try {
-            val response = withContext(Dispatchers.IO) { container.repository.getAccounts() }
-            val mergedTags = LinkedHashMap<String, String>()
-            for (tag in response.tags + response.accounts.flatMap { it.tags }) {
-                val key = tag.lowercase()
-                if (key.isNotEmpty() && key !in mergedTags) mergedTags[key] = tag
+    private fun mergedTagList(response: AccountsResponse): List<String> {
+        val merged = LinkedHashMap<String, String>()
+        for (tag in response.tags + response.accounts.flatMap { it.tags }) {
+            val key = tag.lowercase()
+            if (key.isNotEmpty() && key !in merged) merged[key] = tag
+        }
+        return merged.values.toList()
+    }
+
+    private fun sortParam(mode: SortMode): String = when (mode) {
+        SortMode.UpdatedDesc -> "updated"
+        SortMode.AccountAsc -> "account_asc"
+        SortMode.AccountDesc -> "account_desc"
+    }
+
+    /**
+     * 无感分页：首屏只取一页（总览只取最近 6 条），下滑到接近底部再追加下一页。
+     * 通过 generation 丢弃切换分组/搜索后迟到的旧响应，避免串页。
+     */
+    private suspend fun loadFirstPage(showLoading: Boolean) {
+        val generation = ++pageGeneration
+        if (showLoading) {
+            _state.update {
+                it.copy(
+                    loading = true,
+                    loadingMore = false,
+                    hasMore = false,
+                    accounts = emptyList(),
+                )
             }
+        }
+        val request = _state.value
+        val group = request.group
+        val isOverview = group is GroupFilter.Overview
+        val limit = if (isOverview) VaultRepository.OVERVIEW_RECENT_LIMIT else VaultRepository.PAGE_SIZE
+        try {
+            val response = withContext(Dispatchers.IO) {
+                container.repository.getAccounts(
+                    limit = limit,
+                    offset = 0,
+                    group = if (isOverview) null else group.apiTag(),
+                    query = request.searchQuery.trim().takeIf { it.isNotEmpty() },
+                    sort = if (isOverview) "updated" else sortParam(request.sortMode),
+                )
+            }
+            if (generation != pageGeneration || _auth.value !is AuthState.LoggedIn) return
+            val mergedTags = mergedTagList(response)
             val allIds = response.accounts.map { it.id }.toSet()
             val totpIds = response.accounts.filter { it.hasTotp }.map { it.id }.toSet()
             _state.update { old ->
                 val currentGroup = old.group
-                val safeGroup = if (currentGroup is GroupFilter.Tag && mergedTags.keys.none { it == currentGroup.name.lowercase() }) {
-                    GroupFilter.All
+                val safeGroup = if (currentGroup is GroupFilter.Tag &&
+                    mergedTags.none { it.equals(currentGroup.name, ignoreCase = true) }
+                ) {
+                    GroupFilter.Overview
                 } else {
                     currentGroup
                 }
+                val summary = response.summary
                 old.copy(
                     accounts = response.accounts,
-                    tags = mergedTags.values.toList(),
+                    tags = mergedTags,
                     group = safeGroup,
                     loading = false,
+                    loadingMore = false,
+                    hasMore = if (safeGroup is GroupFilter.Overview) false else response.hasMore,
+                    nextOffset = response.nextOffset,
+                    totalFiltered = response.total ?: response.accounts.size,
+                    summaryTotal = summary.total,
+                    summaryWithTotp = summary.withTotp,
+                    summaryUntagged = summary.untagged,
+                    tagCounts = summary.tagCounts,
                     revealed = old.revealed.filterKeys { it in allIds },
                     totp = old.totp.filterKeys { it in totpIds },
                 )
@@ -431,11 +507,71 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: ApiException) {
-            _state.update { it.copy(loading = false) }
-            if (_auth.value is AuthState.LoggedIn) emitToast("加载账号失败：${e.message ?: "请稍后重试"}")
+            if (generation == pageGeneration) {
+                _state.update { it.copy(loading = false, loadingMore = false) }
+                if (_auth.value is AuthState.LoggedIn) emitToast("加载账号失败：${e.message ?: "请稍后重试"}")
+            }
         } catch (e: Exception) {
-            _state.update { it.copy(loading = false) }
-            if (_auth.value is AuthState.LoggedIn) emitToast("加载账号失败，请稍后重试")
+            if (generation == pageGeneration) {
+                _state.update { it.copy(loading = false, loadingMore = false) }
+                if (_auth.value is AuthState.LoggedIn) emitToast("加载账号失败，请稍后重试")
+            }
+        }
+    }
+
+    fun loadMore() {
+        val current = _state.value
+        if (current.loading || current.loadingMore || !current.hasMore) return
+        if (current.group is GroupFilter.Overview) return
+        val generation = pageGeneration
+        val group = current.group
+        val offset = if (current.nextOffset > 0) current.nextOffset else current.accounts.size
+        _state.update { it.copy(loadingMore = true) }
+        viewModelScope.launch {
+            try {
+                val response = withContext(Dispatchers.IO) {
+                    container.repository.getAccounts(
+                        limit = VaultRepository.PAGE_SIZE,
+                        offset = offset,
+                        group = group.apiTag(),
+                        query = current.searchQuery.trim().takeIf { it.isNotEmpty() },
+                        sort = sortParam(current.sortMode),
+                    )
+                }
+                if (generation != pageGeneration || _auth.value !is AuthState.LoggedIn) return@launch
+                val mergedTags = mergedTagList(response)
+                val summary = response.summary
+                _state.update { old ->
+                    if (generation != pageGeneration) return@update old
+                    val existing = old.accounts.map { it.id }.toHashSet()
+                    val appended = response.accounts.filter { it.id !in existing }
+                    old.copy(
+                        accounts = old.accounts + appended,
+                        tags = mergedTags,
+                        loadingMore = false,
+                        hasMore = response.hasMore,
+                        nextOffset = response.nextOffset,
+                        totalFiltered = response.total ?: old.totalFiltered,
+                        summaryTotal = summary.total,
+                        summaryWithTotp = summary.withTotp,
+                        summaryUntagged = summary.untagged,
+                        tagCounts = summary.tagCounts,
+                    )
+                }
+                fetchTotpIfNeeded(force = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                if (generation == pageGeneration) {
+                    _state.update { it.copy(loadingMore = false) }
+                    emitToast("加载更多失败：${e.message ?: "请稍后重试"}")
+                }
+            } catch (e: Exception) {
+                if (generation == pageGeneration) {
+                    _state.update { it.copy(loadingMore = false) }
+                    emitToast("加载更多失败，请稍后重试")
+                }
+            }
         }
     }
 
@@ -531,7 +667,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             emitToast("验证码正在加载，请稍候")
             return
         }
-        copyText("Muse 验证码", display.code, "验证码已复制")
+        copyText("账号保险箱验证码", display.code, "验证码已复制")
     }
 
     fun copyText(label: String, text: String, successMessage: String) {
@@ -582,11 +718,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
         val existing = _state.value.revealed[accountId]
         if (existing != null) {
-            copyText("Muse 密码", existing.password, "密码已复制")
+            copyText("账号保险箱密码", existing.password, "密码已复制")
             return
         }
         revealSecret(accountId) { result ->
-            result.onSuccess { copyText("Muse 密码", it.password, "密码已复制") }
+            result.onSuccess { copyText("账号保险箱密码", it.password, "密码已复制") }
                 .onFailure { emitToast("读取密码失败：${it.message ?: "请稍后重试"}") }
         }
     }
@@ -599,7 +735,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 if (editId == null) container.repository.createAccount(request)
                 else container.repository.updateAccount(editId, request)
             }
-            loadAccountsInternal(showLoading = false)
+            loadFirstPage(showLoading = false)
             Result.success(saved)
         } catch (e: CancellationException) {
             throw e
@@ -616,7 +752,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             _state.update {
                 it.copy(revealed = it.revealed - accountId, totp = it.totp - accountId)
             }
-            loadAccountsInternal(showLoading = false)
+            loadFirstPage(showLoading = false)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -630,7 +766,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     suspend fun createTag(name: String): Result<Unit> {
         return try {
             withContext(Dispatchers.IO) { container.repository.createTag(name) }
-            loadAccountsInternal(showLoading = false)
+            loadFirstPage(showLoading = false)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -648,7 +784,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             if (group is GroupFilter.Tag && group.name.equals(oldName, ignoreCase = true)) {
                 _state.update { it.copy(group = GroupFilter.Tag(newName)) }
             }
-            loadAccountsInternal(showLoading = false)
+            loadFirstPage(showLoading = false)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -664,9 +800,9 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             withContext(Dispatchers.IO) { container.repository.deleteTag(name) }
             val group = _state.value.group
             if (group is GroupFilter.Tag && group.name.equals(name, ignoreCase = true)) {
-                _state.update { it.copy(group = GroupFilter.All) }
+                _state.update { it.copy(group = GroupFilter.Overview) }
             }
-            loadAccountsInternal(showLoading = false)
+            loadFirstPage(showLoading = false)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -684,7 +820,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             ?: return Result.failure(ApiException("文本导入仅在具体标签或未分组内可用", 0))
         return try {
             val response = withContext(Dispatchers.IO) { container.repository.batchImport(tag, text) }
-            loadAccountsInternal(showLoading = false)
+            loadFirstPage(showLoading = false)
             Result.success(response)
         } catch (e: CancellationException) {
             throw e
@@ -741,7 +877,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             val response = withContext(Dispatchers.IO) {
                 container.repository.importBackup(password, conflictMode, backup)
             }
-            loadAccountsInternal(showLoading = false)
+            loadFirstPage(showLoading = false)
             Result.success(response)
         } catch (e: CancellationException) {
             throw e
@@ -752,6 +888,67 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    /* ==================== 扫网页码登录：检查环境摘要 → 二次确认 → approve ==================== */
+
+    /**
+     * 只做 inspect，不直接 approve；锁住 scanned 状态并把浏览器环境摘要交给界面二次确认。
+     * 来自任意其他网页/图片的二维码都会在这里被格式校验拦下。
+     */
+    fun inspectWebLogin(rawToken: String, onDone: (Result<WebLoginApproval>) -> Unit) {
+        val token = rawToken.trim()
+        if (!Regex("^[A-Za-z0-9_-]{32,128}$").matches(token)) {
+            onDone(Result.failure(ApiException("这不是有效的网页登录二维码", 0)))
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val response = withContext(Dispatchers.IO) { container.repository.inspectQrLogin(token) }
+                if (!response.ok) {
+                    onDone(Result.failure(ApiException("二维码无效或已过期", 0)))
+                    return@launch
+                }
+                onDone(
+                    Result.success(
+                        WebLoginApproval(
+                            qrToken = token,
+                            browser = response.browser.ifBlank { "未知浏览器" },
+                            os = response.os.ifBlank { "未知系统" },
+                            ipMasked = response.ipMasked.ifBlank { "未知" },
+                            createdAt = response.createdAt,
+                            scannedAt = response.scannedAt,
+                            expiresAt = response.expiresAt,
+                        )
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                onDone(Result.failure(e))
+            } catch (e: Exception) {
+                onDone(Result.failure(ApiException("读取网页登录信息失败，请稍后重试", 0)))
+            }
+        }
+    }
+
+    fun approveWebLogin(qrToken: String, onDone: (Result<Unit>) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val response = withContext(Dispatchers.IO) { container.repository.approveQrLogin(qrToken) }
+                if (response.ok && response.status == "approved") {
+                    onDone(Result.success(Unit))
+                } else {
+                    onDone(Result.failure(ApiException("确认登录网页失败，请重新扫码", 0)))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                onDone(Result.failure(e))
+            } catch (e: Exception) {
+                onDone(Result.failure(ApiException("确认登录网页失败，请稍后重试", 0)))
+            }
+        }
+    }
+
     /* ==================== 已登录设备管理 ==================== */
 
     fun loadDevices() {
@@ -759,8 +956,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             _state.update { it.copy(devicesLoading = true) }
             try {
-                val response = withContext(Dispatchers.IO) { container.repository.getDevices() }
-                _state.update { it.copy(devices = response.devices, devicesLoading = false) }
+                val response = withContext(Dispatchers.IO) { container.repository.getSessions() }
+                _state.update { it.copy(devices = response.sessions, devicesLoading = false) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ApiException) {
@@ -775,8 +972,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     suspend fun revokeDevice(deviceId: String): Result<SimpleResponse> {
         return try {
-            val response = withContext(Dispatchers.IO) { container.repository.deleteDevice(deviceId) }
-            if (response.currentDevice == true) {
+            val response = withContext(Dispatchers.IO) { container.repository.deleteSession(deviceId) }
+            if (response.current == true || response.currentDevice == true) {
                 container.session.expire()
             } else {
                 loadDevices()

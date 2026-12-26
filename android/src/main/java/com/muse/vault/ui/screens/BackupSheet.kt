@@ -236,7 +236,7 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                     OutlinedButton(
                         onClick = {
                             exportedJson?.let { json ->
-                                viewModel.copyText("Muse 加密备份", json, "加密备份已复制")
+                                viewModel.copyText("账号保险箱加密备份", json, "加密备份已复制")
                             }
                         },
                         modifier = Modifier

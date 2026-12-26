@@ -91,11 +91,11 @@ fun AccountDetailSheet(
         if (account.hasTotp) {
             val current = secret?.totpSecret
             if (current != null) {
-                viewModel.copyText("Muse 2FA 种子", current, "2FA 种子已复制")
+                viewModel.copyText("账号保险箱 2FA 种子", current, "2FA 种子已复制")
             } else {
                 viewModel.revealSecret(account.id) { result ->
                     result.onSuccess {
-                        viewModel.copyText("Muse 2FA 种子", it.totpSecret, "2FA 种子已复制")
+                        viewModel.copyText("账号保险箱 2FA 种子", it.totpSecret, "2FA 种子已复制")
                     }.onFailure {
                         revealError = it.message ?: "读取失败，请稍后重试"
                     }
@@ -164,7 +164,7 @@ fun AccountDetailSheet(
                     )
                     if (account.account.isNotBlank()) {
                         IconButton(
-                            onClick = { viewModel.copyText("Muse 账号", account.account, "账号已复制") },
+                            onClick = { viewModel.copyText("账号保险箱-账号", account.account, "账号已复制") },
                             modifier = Modifier.size(34.dp),
                         ) {
                             Icon(
@@ -189,7 +189,7 @@ fun AccountDetailSheet(
                     )
                     if (account.email.isNotBlank()) {
                         IconButton(
-                            onClick = { viewModel.copyText("Muse 邮箱", account.email, "邮箱已复制") },
+                            onClick = { viewModel.copyText("账号保险箱-邮箱", account.email, "邮箱已复制") },
                             modifier = Modifier.size(34.dp),
                         ) {
                             Icon(

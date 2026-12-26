@@ -98,11 +98,13 @@ fun AccountEditorSheet(
     }
     var newTagText by remember(key) { mutableStateOf("") }
     var error by remember(key) { mutableStateOf<String?>(null) }
+    var tagError by remember(key) { mutableStateOf<String?>(null) }
+    var tagBusy by remember(key) { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
 
-    val allTagOptions = remember(state.tags, editing?.tags, initialTags) {
-        (state.tags + editing?.tags.orEmpty() + initialTags).distinctBy { it.lowercase() }
-    }
+    // 选中项也并入候选：新标签创建成功后无需等下一次界面重组就能立即出现并保持勾选。
+    val allTagOptions = (state.tags + editing?.tags.orEmpty() + initialTags + selectedTags)
+        .distinctBy { it.lowercase() }
     val hasExistingTotp = editing?.hasTotp == true
     val showTotpFields = !clearTotp && (totpSecret.isNotBlank() || hasExistingTotp)
 
@@ -413,16 +415,38 @@ fun AccountEditorSheet(
                 OutlinedButton(
                     onClick = {
                         val clean = newTagText.trim().take(32)
-                        if (clean.isNotEmpty() && selectedTags.none { it.equals(clean, ignoreCase = true) }) {
-                            selectedTags = selectedTags + clean
+                        if (clean.isEmpty() || tagBusy) return@OutlinedButton
+                        if (selectedTags.any { it.equals(clean, ignoreCase = true) }) {
                             newTagText = ""
+                            return@OutlinedButton
+                        }
+                        // 与「标签管理」共用同一个 createTag 接口：立即持久化，再勾选显示。
+                        tagBusy = true
+                        tagError = null
+                        scope.launch {
+                            val result = viewModel.createTag(clean)
+                            result.onSuccess {
+                                selectedTags = (selectedTags + clean).distinctBy { it.lowercase() }
+                                newTagText = ""
+                            }.onFailure {
+                                tagError = it.message ?: "添加标签失败，请稍后重试"
+                            }
+                            tagBusy = false
                         }
                     },
-                    enabled = !saving && newTagText.isNotBlank(),
+                    enabled = !saving && !tagBusy && newTagText.isNotBlank(),
                     shape = RoundedCornerShape(12.dp),
                 ) {
-                    Text("添加")
+                    Text(if (tagBusy) "添加中…" else "添加")
                 }
+            }
+            if (tagError != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = tagError.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.danger,
+                )
             }
 
             if (error != null) {

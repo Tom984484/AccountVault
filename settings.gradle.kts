@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "MuseVault"
+rootProject.name = "AccountVault"
 include(":android")

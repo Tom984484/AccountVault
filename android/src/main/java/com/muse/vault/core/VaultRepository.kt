@@ -20,7 +20,21 @@ class VaultRepository(
 
     suspend fun refreshForStartup(): TokenResponse = hub.forceRefreshForStartup()
 
-    suspend fun getAccounts(): AccountsResponse = apiCall { api().getAccounts() }
+    suspend fun getAccounts(
+        limit: Int = PAGE_SIZE,
+        offset: Int = 0,
+        group: String? = null,
+        query: String? = null,
+        sort: String = "updated",
+    ): AccountsResponse = apiCall {
+        api().getAccounts(
+            limit = limit,
+            offset = offset,
+            group = group,
+            q = query,
+            sort = sort,
+        )
+    }
 
     suspend fun createAccount(request: AccountWriteRequest): AccountMeta =
         apiCall { api().createAccount(request).account }
@@ -61,5 +75,20 @@ class VaultRepository(
 
     suspend fun deleteDevice(deviceId: String): SimpleResponse = apiCall { api().deleteDevice(deviceId) }
 
+    suspend fun getSessions(): SessionsResponse = apiCall { api().getSessions() }
+
+    suspend fun deleteSession(id: String): SimpleResponse = apiCall { api().deleteSession(id) }
+
+    suspend fun inspectQrLogin(qrToken: String): QrLoginInspectResponse =
+        apiCall { api().inspectQrLogin(QrLoginTokenRequest(qrToken)) }
+
+    suspend fun approveQrLogin(qrToken: String): QrLoginApproveResponse =
+        apiCall { api().approveQrLogin(QrLoginApproveRequest(qrToken, confirm = true)) }
+
     suspend fun logout(): SimpleResponse = apiCall { api().logout() }
+
+    companion object {
+        const val PAGE_SIZE = 40
+        const val OVERVIEW_RECENT_LIMIT = 6
+    }
 }

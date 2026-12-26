@@ -21,7 +21,7 @@ const state = {
   revealed: new Set(),
   expanded: new Set(),
   allRevealed: false,
-  scope: '__ALL__',
+  scope: '__OVERVIEW__',
   query: '',
   page: 1,
   totalPages: 1,
@@ -41,6 +41,16 @@ const state = {
   lastCopiedValue: null,
   pairPhoneTimer: null,
   pairPhoneExpiresAt: 0,
+  qrLogin: {
+    active: false,
+    qrToken: '',
+    pollSecret: '',
+    expiresAt: 0,
+    pollTimer: null,
+    countdownTimer: null,
+    polling: false,
+    seq: 0,
+  },
   prefs: {
     theme: 'system',
     viewMode: 'list',
@@ -67,6 +77,7 @@ const ICONS = {
   plus: ['M12 5v14', 'M5 12h14'],
   folder: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
   inbox: ['M3 13h5l2 3h4l2-3h5', 'M5 5h14l2 8v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-5z'],
+  overview: ['M4 4h7v7H4z', 'M13 4h7v4h-7z', 'M13 10h7v10h-7z', 'M4 13h7v7H4z'],
 };
 
 function icon(name, size = 16) {
@@ -468,6 +479,7 @@ function closeAllModals() {
 }
 
 function wipeSensitiveState() {
+  stopQrLoginFlow(true);
   state.accounts = [];
   state.tags = [];
   state.totpMap = {};
@@ -475,7 +487,7 @@ function wipeSensitiveState() {
   state.revealed.clear();
   state.expanded.clear();
   state.allRevealed = false;
-  state.scope = '__ALL__';
+  state.scope = '__OVERVIEW__';
   state.query = '';
   state.page = 1;
   state.totalPages = 1;
@@ -746,15 +758,16 @@ function applyAccountsPayload(data) {
   state.decryptFailedCount = data.decryptFailedCount || 0;
   state.legacyV1Count = data.legacyV1Count || 0;
 
-  if (state.scope !== '__ALL__' && state.scope !== '__UNTAGGED__') {
+  if (state.scope !== '__OVERVIEW__' && state.scope !== '__ALL__' && state.scope !== '__UNTAGGED__') {
     const exists = state.tags.some((t) => t.toLowerCase() === String(state.scope).toLowerCase());
-    if (!exists) state.scope = '__ALL__';
+    if (!exists) state.scope = '__OVERVIEW__';
   }
   updateBanners();
   saveSnapshot();
 }
 
 function showLogin() {
+  switchLoginTab('password');
   $('vaultView').classList.add('hidden');
   $('loginView').classList.remove('hidden');
   $('adminPassword').focus();
@@ -768,7 +781,8 @@ function showVault() {
 }
 
 function enterVault() {
-  state.scope = '__ALL__';
+  stopQrLoginFlow(true);
+  state.scope = '__OVERVIEW__';
   clearSnapshot();
   showVault();
   loadAccounts();
@@ -826,7 +840,7 @@ async function bootVault() {
       }
       syncClock(sessionRes.serverNow);
       state.csrfToken = sessionRes.csrfToken;
-      state.scope = '__ALL__';
+      state.scope = '__OVERVIEW__';
       return;
     }
 
@@ -842,7 +856,7 @@ async function bootVault() {
       return;
     }
     state.csrfToken = sessionRes.csrfToken;
-    state.scope = '__ALL__';
+    state.scope = '__OVERVIEW__';
     showVault();
     applyAccountsPayload(accRes);
     render();
@@ -1019,6 +1033,7 @@ function sortItems(items) {
 }
 
 function scopeTitle(scope) {
+  if (scope === '__OVERVIEW__') return '账号总览';
   if (scope === '__ALL__') return '全部账号';
   if (scope === '__UNTAGGED__') return '未分组';
   return scope;
@@ -1063,6 +1078,7 @@ function renderSidebar() {
     }
   }
 
+  frag.appendChild(buildNavItem('__OVERVIEW__', '账号总览', state.accounts.length, 'overview'));
   frag.appendChild(buildNavItem('__ALL__', '全部账号', state.accounts.length, 'folder'));
   if (untagged > 0) frag.appendChild(buildNavItem('__UNTAGGED__', '未分组', untagged, 'inbox'));
 
@@ -1099,8 +1115,161 @@ function buildNavItem(scope, label, count, iconName) {
   return btn;
 }
 
+function overviewStat(label, value, iconName, tone, onClick) {
+  const btn = el('button', 'ov-stat' + (tone ? ' ' + tone : ''));
+  btn.type = 'button';
+  const ico = el('span', 'ov-stat-icon');
+  ico.appendChild(icon(iconName, 16));
+  btn.append(ico, el('span', 'ov-stat-label', label), el('span', 'ov-stat-value', String(value)));
+  btn.addEventListener('click', onClick);
+  return btn;
+}
+
+function renderOverview() {
+  const all = state.accounts;
+  const total = all.length;
+  const withTotp = all.filter((a) => a.has_totp && !a.broken).length;
+  const untagged = all.filter((a) => !Array.isArray(a.tags) || a.tags.length === 0).length;
+  const tagCount = state.tags.length;
+
+  $('listTitle').textContent = '账号总览';
+  $('listSub').textContent = total + ' 个账号 · ' + withTotp + ' 个已设 2FA · ' + tagCount + ' 个标签分组';
+  $('groupTextIoBtn').classList.add('hidden');
+  $('toggleAllSecretsBtn').classList.add('hidden');
+  $('sortWrap').classList.add('hidden');
+  $('viewSeg').classList.add('hidden');
+  $('paginationBar').classList.add('hidden');
+  $('emptyState').classList.add('hidden');
+
+  const container = $('accountsContainer');
+  container.className = 'overview';
+  container.replaceChildren();
+
+  // 运行状态主卡
+  const hero = el('section', 'ov-card ov-hero');
+  const heroTop = el('div', 'ov-hero-top');
+  const gauge = el('div', 'ov-gauge' + (total === 0 ? ' is-empty' : ''));
+  gauge.appendChild(el('span', '', total === 0 ? '—' : '100%'));
+  const heroBody = el('div');
+  const live = el('div', 'ov-live');
+  live.append(el('i'), el('span', '', '运行状态'));
+  heroBody.appendChild(live);
+  heroBody.appendChild(el(
+    'div',
+    'ov-hero-title',
+    total === 0 ? '还没有账号，先添加第一条记录' : (withTotp === total ? '全部账号运行正常' : '账号库运行正常')
+  ));
+  heroBody.appendChild(el(
+    'div',
+    'ov-hero-sub',
+    total === 0 ? '新增账号时可顺手创建标签，所有数据只加密保存在你的 Worker'
+      : withTotp + ' / ' + total + ' 个账号已启用实时 2FA'
+  ));
+  heroTop.append(gauge, heroBody);
+  const heroActions = el('div', 'ov-hero-actions');
+  const addBtn = el('button', 'btn primary ov-action', '＋ 新增账号');
+  addBtn.type = 'button';
+  addBtn.addEventListener('click', () => openAccountModal(null));
+  const manageTagsBtn = el('button', 'btn ov-action', '标签管理');
+  manageTagsBtn.type = 'button';
+  manageTagsBtn.addEventListener('click', openTagManageModal);
+  heroActions.append(addBtn, manageTagsBtn);
+  hero.append(heroTop, heroActions);
+  container.appendChild(hero);
+
+  // 四个统计卡片
+  const stats = el('div', 'ov-stats');
+  stats.appendChild(overviewStat('全部账号', total, 'folder', '', () => setScope('__ALL__')));
+  stats.appendChild(overviewStat('标签分组', tagCount, 'overview', '', openTagManageModal));
+  stats.appendChild(overviewStat('已启用 2FA', withTotp, 'check', 'is-green', () => setScope('__ALL__')));
+  stats.appendChild(overviewStat('未分组', untagged, 'inbox', untagged > 0 ? 'is-warn' : '', () => setScope('__UNTAGGED__')));
+  container.appendChild(stats);
+
+  // 分组账号分布
+  const distCard = el('section', 'ov-card');
+  const distHead = el('div', 'ov-card-head');
+  distHead.append(el('div', 'ov-card-title', '分组账号分布'), el('div', 'ov-card-meta', '未分组 ' + untagged));
+  distCard.appendChild(distHead);
+  const dist = el('div', 'ov-dist');
+  const distItems = state.tags.map((tag) => ({
+    label: tag,
+    count: all.filter((a) => Array.isArray(a.tags) && a.tags.some((t) => t.toLowerCase() === tag.toLowerCase())).length,
+    scope: tag,
+    tone: 'is-green',
+  }));
+  if (untagged > 0) distItems.push({ label: '未分组', count: untagged, scope: '__UNTAGGED__', tone: 'is-warn' });
+  if (distItems.length === 0) {
+    dist.appendChild(el('div', 'ov-empty', '还没有标签分组。点右上角「标签管理」，或在新增账号时直接输入新标签。'));
+  } else {
+    const maxCount = Math.max(1, ...distItems.map((item) => item.count));
+    for (const item of distItems) {
+      const row = el('button', 'ov-dist-row' + (item.tone ? ' ' + item.tone : ''));
+      row.type = 'button';
+      row.title = '查看「' + item.label + '」';
+      const dot = el('span', 'ov-dist-dot');
+      const bar = el('span', 'ov-dist-bar');
+      const fill = el('i');
+      fill.style.width = Math.max(4, Math.round((item.count / maxCount) * 100)) + '%';
+      bar.appendChild(fill);
+      row.append(dot, el('span', 'ov-dist-label', item.label), bar, el('span', 'ov-dist-count', String(item.count)));
+      row.addEventListener('click', () => setScope(item.scope));
+      dist.appendChild(row);
+    }
+  }
+  distCard.appendChild(dist);
+  container.appendChild(distCard);
+
+  // 快速进入账号
+  const quickWrap = el('section', 'ov-quick');
+  const quickHead = el('div', 'ov-quick-head');
+  quickHead.appendChild(el('div', 'ov-card-title', '快速进入账号'));
+  const allLink = el('button', 'ov-link', '查看全部');
+  allLink.type = 'button';
+  allLink.addEventListener('click', () => setScope('__ALL__'));
+  quickHead.appendChild(allLink);
+  quickWrap.appendChild(quickHead);
+  const quickItems = all
+    .filter((item) => !item.broken)
+    .slice()
+    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+    .slice(0, 4);
+  if (quickItems.length === 0) {
+    quickWrap.appendChild(el('div', 'ov-empty', '添加账号后，这里会展示最近更新的记录，方便快速进入。'));
+  } else {
+    const grid = el('div', 'ov-quick-grid');
+    for (const item of quickItems) {
+      const card = el('button', 'ov-quick-card');
+      card.type = 'button';
+      const top = el('div', 'ov-quick-top');
+      top.appendChild(el('span', 'ov-pill', (item.tags && item.tags[0]) || '未分组'));
+      const status = el('span', 'ov-pill' + (item.has_totp ? ' ok' : ''));
+      if (item.has_totp) status.appendChild(el('span', 'dot'));
+      status.appendChild(document.createTextNode(item.has_totp ? '2FA 正常' : '未启用 2FA'));
+      top.appendChild(status);
+      const name = displayName(item);
+      const nameEl = el('div', 'ov-quick-name', name);
+      nameEl.title = name;
+      const emailEl = el('div', 'ov-quick-email', item.email || '未填写邮箱');
+      const foot = el('div', 'ov-quick-foot');
+      foot.append(
+        el('span', 'ov-quick-type', item.email ? '邮箱账号' : '平台账号'),
+        el('span', 'ov-quick-arrow', '→')
+      );
+      card.append(top, nameEl, emailEl, foot);
+      card.addEventListener('click', () => openAccountModal(item));
+      grid.appendChild(card);
+    }
+    quickWrap.appendChild(grid);
+  }
+  container.appendChild(quickWrap);
+}
+
 function renderList() {
   const scope = state.scope;
+  if (scope === '__OVERVIEW__') {
+    renderOverview();
+    return;
+  }
   const all = state.accounts.filter((item) => inScope(item, scope));
   const q = state.query.trim();
   const filtered = sortItems(all.filter((item) => matchesQuery(item, q)));
@@ -1110,6 +1279,9 @@ function renderList() {
     ? '“' + q + '” 命中 ' + filtered.length + ' / ' + all.length + ' 个账号'
     : all.length + ' 个账号 · ' + all.filter((a) => a.has_totp && !a.broken).length + ' 个已设 2FA';
   $('groupTextIoBtn').classList.toggle('hidden', scope === '__ALL__');
+  $('toggleAllSecretsBtn').classList.remove('hidden');
+  $('sortWrap').classList.remove('hidden');
+  $('viewSeg').classList.remove('hidden');
   $('sortSelect').value = state.prefs.sort;
   $('pageSizeSelect').value = String(state.prefs.pageSize || DEFAULT_PAGE_SIZE);
   applyViewModeUi();
@@ -1808,7 +1980,7 @@ function buildTagManageRow(tag) {
     yes.addEventListener('click', async () => {
       try {
         await apiFetch('/api/tags', { method: 'DELETE', body: JSON.stringify({ name: tag }) });
-        if (state.scope === tag) state.scope = '__ALL__';
+        if (state.scope === tag) state.scope = '__OVERVIEW__';
         toast('标签已删除');
         await loadAccounts();
         renderTagManage();
@@ -2047,6 +2219,7 @@ $('themeToggleBtn').addEventListener('click', () => {
 
 $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (!$('loginQrPane').classList.contains('hidden')) return;
   const btn = $('loginSubmitBtn');
   const errBox = $('loginError');
   errBox.classList.add('hidden');
@@ -2177,6 +2350,7 @@ $('fieldTotpPeriod').addEventListener('input', updateSeedPreview);
 $('searchInput').addEventListener('input', (e) => {
   state.query = e.target.value;
   state.page = 1;
+  if (state.query && state.scope === '__OVERVIEW__') state.scope = '__ALL__';
   $('searchBox').classList.toggle('has-value', Boolean(state.query));
   renderList();
   updateTotpDom();
@@ -2336,6 +2510,7 @@ $('settingsModalBtn').addEventListener('click', () => {
   $('settingHiddenLock').value = state.prefs.hiddenLock;
   $('settingClipboardSeconds').value = String(state.prefs.clipboardSeconds);
   openModal('settingsModal', $('settingIdleMinutes'));
+  loadSessionsList();
 });
 $('closeSettingsBtn').addEventListener('click', () => hideModal('settingsModal'));
 $('saveSettingsBtn').addEventListener('click', () => {
@@ -2440,6 +2615,222 @@ $('pairPhoneBtn').addEventListener('click', () => {
 $('closePairPhoneBtn').addEventListener('click', closePairPhoneModal);
 $('donePairBtn').addEventListener('click', closePairPhoneModal);
 $('regeneratePairBtn').addEventListener('click', createPairPhoneCode);
+
+/* ---------- 登录方式：主密码 / 手机扫码登录网页 ---------- */
+function renderQrToImage(imgEl, text) {
+  // qrcode-generator（MIT）纯前端生成 SVG，再以 data URI 交给 CSP 允许的 img-src 'self' data:
+  const qr = qrcode(0, 'M');
+  qr.addData(text);
+  qr.make();
+  const svg = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
+  imgEl.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
+function stopQrLoginFlow(clearUi) {
+  const q = state.qrLogin;
+  q.active = false;
+  q.polling = false;
+  q.seq = (q.seq || 0) + 1;
+  if (q.pollTimer) { clearInterval(q.pollTimer); q.pollTimer = null; }
+  if (q.countdownTimer) { clearInterval(q.countdownTimer); q.countdownTimer = null; }
+  q.qrToken = '';
+  q.pollSecret = '';
+  q.expiresAt = 0;
+  if (clearUi) {
+    $('loginQrImg').removeAttribute('src');
+    $('loginQrFrame').classList.remove('is-expired');
+    $('loginQrStatus').textContent = '正在生成登录二维码…';
+    $('loginQrCountdown').textContent = '';
+    $('loginQrError').classList.add('hidden');
+    $('loginQrRefreshBtn').disabled = false;
+  }
+}
+
+function switchLoginTab(tab) {
+  const isQr = tab === 'qr';
+  $('loginTabPassword').setAttribute('aria-selected', String(!isQr));
+  $('loginTabQr').setAttribute('aria-selected', String(isQr));
+  $('loginPasswordPane').classList.toggle('hidden', isQr);
+  $('loginQrPane').classList.toggle('hidden', !isQr);
+  $('loginError').classList.add('hidden');
+  if (isQr) startQrLogin();
+  else stopQrLoginFlow(true);
+}
+
+function markQrLoginExpired() {
+  stopQrLoginFlow(false);
+  $('loginQrFrame').classList.add('is-expired');
+  $('loginQrStatus').textContent = '二维码已失效，请点击下方「刷新二维码」重新生成';
+  $('loginQrCountdown').textContent = '';
+  $('loginQrRefreshBtn').disabled = false;
+}
+
+function updateLoginQrCountdown() {
+  const q = state.qrLogin;
+  if (!q.active) return;
+  const left = Math.max(0, Math.ceil((q.expiresAt - Date.now()) / 1000));
+  if (left <= 0) {
+    markQrLoginExpired();
+    return;
+  }
+  $('loginQrCountdown').textContent = '二维码 ' + left + ' 秒后失效 · 仅可使用一次';
+}
+
+async function pollQrLoginOnce() {
+  const q = state.qrLogin;
+  if (!q.active || !q.qrToken || q.polling) return;
+  if (Date.now() >= q.expiresAt) {
+    markQrLoginExpired();
+    return;
+  }
+  q.polling = true;
+  try {
+    const res = await apiFetch('/api/qr-login/poll', {
+      method: 'POST',
+      body: JSON.stringify({ qr_token: q.qrToken, poll_secret: q.pollSecret }),
+      skipAuthRedirect: true,
+    });
+    if (!q.active) return;
+    if (res.status === 'consumed' && res.csrfToken) {
+      const csrf = res.csrfToken;
+      stopQrLoginFlow(true);
+      state.csrfToken = csrf;
+      syncClock(res.serverNow);
+      enterVault();
+      toast('手机扫码登录成功');
+      return;
+    }
+    if (res.status === 'expired') {
+      markQrLoginExpired();
+      return;
+    }
+    if (res.status === 'scanned') {
+      $('loginQrStatus').textContent = '手机已扫描，请在手机上核对浏览器信息并确认登录';
+    } else if (res.status === 'approved') {
+      $('loginQrStatus').textContent = '手机已确认，正在完成登录…';
+    } else {
+      $('loginQrStatus').textContent = '请用已登录的账号保险箱 App 扫描二维码';
+    }
+  } catch (err) {
+    if (!q.active) return;
+    const msg = err.message || '轮询失败';
+    if (/无法连接|网络|加载失败|Failed to fetch|NetworkError|network/i.test(msg)) {
+      $('loginQrStatus').textContent = '网络波动，正在重试…';
+    } else {
+      stopQrLoginFlow(false);
+      $('loginQrFrame').classList.add('is-expired');
+      $('loginQrStatus').textContent = msg;
+      $('loginQrCountdown').textContent = '';
+      $('loginQrRefreshBtn').disabled = false;
+    }
+  } finally {
+    q.polling = false;
+  }
+}
+
+async function startQrLogin() {
+  stopQrLoginFlow(true);
+  const q = state.qrLogin;
+  const seq = q.seq;
+  $('loginQrError').classList.add('hidden');
+  $('loginQrFrame').classList.remove('is-expired');
+  $('loginQrStatus').textContent = '正在生成登录二维码…';
+  $('loginQrRefreshBtn').disabled = true;
+  try {
+    const res = await apiFetch('/api/qr-login/create', {
+      method: 'POST',
+      body: JSON.stringify({}),
+      skipAuthRedirect: true,
+    });
+    if (q.seq !== seq || $('loginQrPane').classList.contains('hidden')) return;
+    if (!res || !res.qr_token || !res.poll_secret) throw new Error('服务器未返回有效的登录二维码');
+    q.qrToken = res.qr_token;
+    q.pollSecret = res.poll_secret;
+    q.expiresAt = Number(res.expires_at) || (Date.now() + 90 * 1000);
+    q.active = true;
+    renderQrToImage($('loginQrImg'), res.qr_token);
+    $('loginQrStatus').textContent = '请用已登录的账号保险箱 App 扫描二维码';
+    updateLoginQrCountdown();
+    const interval = Math.max(1500, Number(res.poll_interval_ms) || 2000);
+    q.pollTimer = setInterval(pollQrLoginOnce, interval);
+    q.countdownTimer = setInterval(updateLoginQrCountdown, 250);
+    pollQrLoginOnce();
+  } catch (err) {
+    if (q.seq !== seq) return;
+    $('loginQrStatus').textContent = '生成登录二维码失败';
+    const box = $('loginQrError');
+    box.textContent = err.message || '生成登录二维码失败，请稍后重试';
+    box.classList.remove('hidden');
+  } finally {
+    if (q.seq === seq) $('loginQrRefreshBtn').disabled = false;
+  }
+}
+
+$('loginTabPassword').addEventListener('click', () => switchLoginTab('password'));
+$('loginTabQr').addEventListener('click', () => switchLoginTab('qr'));
+$('loginQrRefreshBtn').addEventListener('click', startQrLogin);
+
+/* ---------- 安全设置：双端已登录设备列表 ---------- */
+function formatSessionTime(ms) {
+  if (!ms) return '—';
+  return new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+async function revokeSession(sessionId, isCurrent) {
+  if (!sessionId) return;
+  try {
+    const res = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' });
+    if (res.current || isCurrent) {
+      await lockVault('当前设备已退出登录');
+      return;
+    }
+    toast('已退出该设备');
+    await loadSessionsList();
+  } catch (err) {
+    toast(err.message || '退出设备失败', 'error');
+  }
+}
+
+async function loadSessionsList() {
+  const box = $('sessionsList');
+  if (!box) return;
+  box.replaceChildren(el('div', 'sessions-empty', '正在读取已登录设备…'));
+  try {
+    const data = await apiFetch('/api/sessions');
+    const sessions = data.sessions || [];
+    box.replaceChildren();
+    if (sessions.length === 0) {
+      box.appendChild(el('div', 'sessions-empty', '暂无已登录设备'));
+      return;
+    }
+    for (const s of sessions) {
+      const row = el('div', 'session-row');
+      const main = el('div', 'session-main');
+      const name = el('div', 'session-name');
+      const label = s.deviceName || (s.type === 'web' ? '网页浏览器' : 'Android 设备');
+      const nameText = el('span', 'tx', label);
+      nameText.title = label;
+      name.appendChild(nameText);
+      if (s.current) {
+        name.appendChild(el('span', 'session-badge is-current', '当前设备'));
+      } else {
+        name.appendChild(el('span', 'session-badge', s.type === 'web' ? '网页' : '手机 App'));
+      }
+      const metaText = (s.type === 'web'
+        ? (s.browser || '未知浏览器') + ' · ' + (s.os || '未知系统') + ' · IP ' + (s.ipMasked || '未知')
+        : '账号保险箱 App · Android') + ' · 最近活跃 ' + formatSessionTime(s.lastActiveAt);
+      main.append(name, el('div', 'session-meta', metaText));
+      const btn = el('button', 'btn sm session-revoke', '退出');
+      btn.type = 'button';
+      btn.addEventListener('click', () => revokeSession(s.id, Boolean(s.current)));
+      row.append(main, btn);
+      box.appendChild(row);
+    }
+  } catch (err) {
+    box.replaceChildren(el('div', 'sessions-empty', err.message || '读取已登录设备失败'));
+  }
+}
+$('refreshSessionsBtn').addEventListener('click', loadSessionsList);
 
 /* ---------- 备份 ---------- */
 $('backupModalBtn').addEventListener('click', () => {

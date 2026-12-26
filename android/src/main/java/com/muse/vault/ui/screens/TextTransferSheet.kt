@@ -414,7 +414,7 @@ fun TextTransferSheet(
                         OutlinedButton(
                             onClick = {
                                 exportedText?.let { text ->
-                                    viewModel.copyText("Muse 文本导出", text, "导出文本已复制")
+                                    viewModel.copyText("账号保险箱文本导出", text, "导出文本已复制")
                                 }
                             },
                             modifier = Modifier

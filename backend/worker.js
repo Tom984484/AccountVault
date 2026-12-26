@@ -629,7 +629,17 @@ async function initSchema(db, env) {
     )
     .run();
 
-  // 7. 旧明文表迁移 / 清理（幂等）
+  // 7. 网页登录二维码状态机（加密 D1）：pending -> scanned -> approved -> consumed / expired
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS qr_auth_v2 (
+        id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      )`
+    )
+    .run();
+
+  // 8. 旧明文表迁移 / 清理（幂等）
   if (env && env.ENCRYPTION_KEY) {
     await migrateLegacyPlaintextTables(db, env);
   }
@@ -1078,12 +1088,60 @@ async function validateCsrf(request, session) {
 
 /* ==================== D1 持久化登录限流（加密存储：单 IP 锁定 + 全站失败降速） ==================== */
 
-function getClientIpScopeKey(request) {
-  const ip =
+function getClientIp(request) {
+  return (
     request.headers.get('CF-Connecting-IP') ||
     request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-    'unknown';
-  return `ip:${ip}`;
+    'unknown'
+  );
+}
+
+function getClientIpScopeKey(request) {
+  return `ip:${getClientIp(request)}`;
+}
+
+function maskClientIp(ip) {
+  const value = String(ip || '').trim();
+  if (!value || value === 'unknown') return '未知';
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(value)) {
+    const parts = value.split('.');
+    return `${parts[0]}.${parts[1]}.${parts[2]}.x`;
+  }
+  if (value.includes(':')) {
+    const parts = value.split(':').filter(Boolean);
+    return parts.slice(0, 4).join(':') + '::';
+  }
+  return '未知';
+}
+
+/**
+ * 仅用于登录页/设备列表的环境摘要，不保存完整 UA 到任何可展示字段。
+ */
+function describeBrowser(userAgent) {
+  const ua = String(userAgent || '');
+  let browser = '未知浏览器';
+  let m = /Edg\/([\d.]+)/i.exec(ua);
+  if (m) {
+    browser = `Microsoft Edge ${m[1].split('.')[0]}`;
+  } else if ((m = /OPR\/([\d.]+)/i.exec(ua))) {
+    browser = `Opera ${m[1].split('.')[0]}`;
+  } else if ((m = /Firefox\/([\d.]+)/i.exec(ua))) {
+    browser = `Firefox ${m[1].split('.')[0]}`;
+  } else if ((m = /Chrome\/([\d.]+)/i.exec(ua))) {
+    browser = `Chrome ${m[1].split('.')[0]}`;
+  } else if ((m = /Version\/([\d.]+).*Safari/i.exec(ua))) {
+    browser = `Safari ${m[1].split('.')[0]}`;
+  } else if (/Safari/i.test(ua)) {
+    browser = 'Safari';
+  }
+
+  let os = '未知系统';
+  if (/Windows/i.test(ua)) os = 'Windows';
+  else if (/Android/i.test(ua)) os = 'Android';
+  else if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS';
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS';
+  else if (/Linux/i.test(ua)) os = 'Linux';
+  return { browser, os };
 }
 
 const LOGIN_LIMIT_GLOBAL_SCOPE = 'global:admin';
@@ -1324,7 +1382,9 @@ async function createServerSession(request, env, nowMs = Date.now()) {
   const sid = randomTokenBase64Url(32);
   const csrfToken = randomTokenBase64Url(32);
   const expiresAt = nowMs + SESSION_ABSOLUTE_TTL_SECONDS * 1000;
-  const uaHash = await sha256Base64Url(request.headers.get('User-Agent') || 'unknown');
+  const uaText = request.headers.get('User-Agent') || 'unknown';
+  const uaHash = await sha256Base64Url(uaText);
+  const browserInfo = describeBrowser(uaText);
 
   const id = await sessionStoreId(env, sid);
   const payload = await encryptRecordV2(
@@ -1336,6 +1396,9 @@ async function createServerSession(request, env, nowMs = Date.now()) {
       expires_at: expiresAt,
       revoked: 0,
       ua_hash: uaHash.slice(0, 32),
+      browser: browserInfo.browser,
+      os: browserInfo.os,
+      ip_masked: maskClientIp(getClientIp(request)),
     },
     env.ENCRYPTION_KEY
   );
@@ -1514,6 +1577,7 @@ async function handleRevokeAllSessions(env) {
   // 移动端长期会话与尚未使用的扫码配对码也必须一并作废
   await env.DB.prepare('DELETE FROM mobile_devices_v2').run().catch(() => {});
   await env.DB.prepare('DELETE FROM mobile_pair_codes_v2').run().catch(() => {});
+  await env.DB.prepare('DELETE FROM qr_auth_v2').run().catch(() => {});
   const clearCookie = buildSessionCookieHeader(env, '', 0);
   return jsonResponse({ ok: true, message: '已撤销所有会话，请重新登录' }, 200, {
     'Set-Cookie': clearCookie,
@@ -2160,6 +2224,478 @@ async function handleExchangeMobilePairCode(request, env, nowMs = Date.now()) {
   return jsonResponse({ ...issued, paired: true }, 200);
 }
 
+/* ==================== 手机扫码登录网页（qr_auth_v2 状态机） ==================== */
+
+const QR_LOGIN_TTL_MS = 90 * 1000; // 二维码 90 秒有效
+const QR_LOGIN_POLL_INTERVAL_MS = 2000;
+const QR_LOGIN_CREATE_LIMIT = 20; // 每个 IP 15 分钟内最多生成 20 个登录二维码
+const QR_LOGIN_TOKEN_REGEX = /^[A-Za-z0-9_-]{32,128}$/;
+
+async function getQrAuthBinding(env) {
+  const material = `${env.ENCRYPTION_KEY}\n${env.ADMIN_PASSWORD}`;
+  const key = await deriveHmacKey(material, 'muse-vault-qr-auth-salt-v1', 'muse-vault-qr-auth-binding-v1');
+  const sig = await crypto.subtle.sign('HMAC', key, textEncoder.encode('qr-login-auth-binding-v1'));
+  return bytesToBase64Url(new Uint8Array(sig));
+}
+
+async function hashQrPollSecret(env, pollSecret) {
+  const material = `${env.ENCRYPTION_KEY}\n${env.ADMIN_PASSWORD}`;
+  const key = await deriveHmacKey(material, 'muse-vault-qr-auth-salt-v1', 'muse-vault-qr-auth-poll-hash-v1');
+  const sig = await crypto.subtle.sign('HMAC', key, textEncoder.encode(String(pollSecret)));
+  return bytesToBase64Url(new Uint8Array(sig));
+}
+
+/**
+ * 登录二维码生成限流：沿用现有加密 login_limits_v2 的原子预占与指数退避，
+ * 但使用独立计数命名空间，避免用户正常刷新二维码把主密码登录名额耗尽。
+ */
+async function reserveQrLoginCreateAttempt(env, request, nowMs = Date.now()) {
+  const scopeKey = 'qr-login-create:' + getClientIpScopeKey(request);
+  const id = await keyedIndexId(env, 'limit', scopeKey);
+  const result = { blocked: false, retryAfterSeconds: 0 };
+  const mutation = await mutateLimitState(env, id, (cur) => {
+    let n = 0;
+    let w = nowMs;
+    let l = 0;
+    let lv = 0;
+    if (cur) {
+      n = Number(cur.n) || 0;
+      w = Number(cur.w) || nowMs;
+      l = Number(cur.l) || 0;
+      lv = Number(cur.lv) || 0;
+      if (nowMs - w >= RATE_WINDOW_MS) {
+        n = 0;
+        w = nowMs;
+        l = 0;
+        lv = 0;
+      }
+    }
+    if (l > nowMs) {
+      result.blocked = true;
+      result.retryAfterSeconds = Math.max(1, Math.ceil((l - nowMs) / 1000));
+      return null;
+    }
+    if (l > 0) {
+      n = 0;
+      l = 0;
+    }
+    n += 1;
+    if (n > QR_LOGIN_CREATE_LIMIT) {
+      lv += 1;
+      const lockSec = lockSecondsForLevel(lv);
+      l = nowMs + lockSec * 1000;
+      result.blocked = true;
+      result.retryAfterSeconds = lockSec;
+    }
+    return { n, w, l, lv };
+  });
+  if (!mutation.ok) {
+    result.blocked = true;
+    result.retryAfterSeconds = Math.max(result.retryAfterSeconds, 3);
+  }
+  return result;
+}
+
+async function purgeExpiredQrLoginRecords(env, nowMs = Date.now()) {
+  const res = await env.DB.prepare('SELECT id, payload FROM qr_auth_v2').all();
+  const rows = res?.results || [];
+  const dead = [];
+  for (const row of rows) {
+    try {
+      const dec = await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
+      const rec = dec.data || {};
+      if (rec.state === 'consumed' || rec.state === 'expired' || !rec.expires_at || rec.expires_at <= nowMs) {
+        dead.push(row.id);
+      }
+    } catch {
+      dead.push(row.id);
+    }
+  }
+  if (dead.length > 0) {
+    await env.DB.batch(dead.map((id) => env.DB.prepare('DELETE FROM qr_auth_v2 WHERE id = ?').bind(id)));
+  }
+}
+
+async function loadQrLoginRecord(env, qrToken) {
+  if (typeof qrToken !== 'string' || !QR_LOGIN_TOKEN_REGEX.test(qrToken)) return null;
+  const id = await keyedIndexId(env, 'qrlogin', qrToken);
+  const row = await env.DB.prepare('SELECT payload FROM qr_auth_v2 WHERE id = ?').bind(id).first();
+  if (!row) return null;
+  try {
+    const rec = (await decryptRecord(id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD)).data;
+    if (!rec) return null;
+    return { id, payload: row.payload, rec };
+  } catch {
+    return null;
+  }
+}
+
+async function deleteQrLoginRecord(env, id) {
+  await env.DB.prepare('DELETE FROM qr_auth_v2 WHERE id = ?').bind(id).run().catch(() => {});
+}
+
+/**
+ * POST /api/qr-login/create：登录页未认证即可调用，但必须同源（Origin 校验）并受 IP 限流保护。
+ * qr_token 写入二维码；poll_secret 只返回给当前网页内存，绝不进入二维码。
+ */
+async function handleCreateQrLogin(request, env, nowMs = Date.now()) {
+  const originCheck = validateOrigin(request);
+  if (!originCheck.ok) return jsonResponse({ error: originCheck.error }, 403);
+
+  const gate = await reserveQrLoginCreateAttempt(env, request, nowMs);
+  if (gate.blocked) {
+    return jsonResponse(
+      { error: `生成二维码过于频繁，请 ${gate.retryAfterSeconds} 秒后再试`, retryAfterSeconds: gate.retryAfterSeconds },
+      429,
+      { 'Retry-After': String(gate.retryAfterSeconds) }
+    );
+  }
+
+  await purgeExpiredQrLoginRecords(env, nowMs).catch(() => {});
+  const qrToken = randomTokenBase64Url(32);
+  const pollSecret = randomTokenBase64Url(32);
+  const id = await keyedIndexId(env, 'qrlogin', qrToken);
+  const browser = describeBrowser(request.headers.get('User-Agent') || '');
+  const rec = {
+    state: 'pending',
+    poll_hash: await hashQrPollSecret(env, pollSecret),
+    auth_binding: await getQrAuthBinding(env),
+    browser: browser.browser,
+    os: browser.os,
+    ip_masked: maskClientIp(getClientIp(request)),
+    created_at: nowMs,
+    expires_at: nowMs + QR_LOGIN_TTL_MS,
+    scanned_at: 0,
+    approved_at: 0,
+    consumed_at: 0,
+    scanned_by: '',
+    scanned_device_name: '',
+    approved_by: '',
+  };
+  const payload = await encryptRecordV2(id, rec, env.ENCRYPTION_KEY);
+  const res = await env.DB.prepare('INSERT INTO qr_auth_v2 (id, payload) VALUES (?, ?)')
+    .bind(id, payload)
+    .run();
+  if (!res || res.success === false) throw new Error('生成登录二维码失败');
+
+  return jsonResponse(
+    {
+      ok: true,
+      qr_token: qrToken,
+      poll_secret: pollSecret,
+      expires_at: rec.expires_at,
+      expires_in: Math.floor(QR_LOGIN_TTL_MS / 1000),
+      poll_interval_ms: QR_LOGIN_POLL_INTERVAL_MS,
+    },
+    201
+  );
+}
+
+/**
+ * POST /api/qr-login/inspect：App 扫到二维码后先读取并锁定为 scanned，返回浏览器环境摘要供二次确认。
+ * 仅接受 Bearer 移动端会话；同一二维码只允许首个扫描的设备确认。
+ */
+async function handleInspectQrLogin(request, env, mobileAuth, nowMs = Date.now()) {
+  const bodyRes = await readJsonBodySafe(request);
+  if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
+  const qrToken = typeof bodyRes.data?.qr_token === 'string' ? bodyRes.data.qr_token.trim() : '';
+  const loaded = await loadQrLoginRecord(env, qrToken);
+  if (!loaded) {
+    return jsonResponse({ error: '二维码无效或已过期，请在网页端刷新后重新扫码', code: 'qr_invalid' }, 404);
+  }
+  const { id, payload, rec } = loaded;
+  const binding = await getQrAuthBinding(env);
+  if (!rec.auth_binding || !(await constantTimeEqual(binding, rec.auth_binding))) {
+    await deleteQrLoginRecord(env, id);
+    return jsonResponse({ error: '二维码已失效，请刷新后重试', code: 'qr_invalid' }, 401);
+  }
+  if (!rec.expires_at || rec.expires_at <= nowMs || rec.state === 'expired' || rec.state === 'consumed') {
+    await deleteQrLoginRecord(env, id);
+    return jsonResponse({ error: '二维码已过期，请在网页端刷新后重新扫码', code: 'qr_expired' }, 410);
+  }
+  if (rec.state === 'approved') {
+    return jsonResponse({ error: '该二维码已确认登录，请回到网页继续', code: 'qr_already_approved' }, 409);
+  }
+
+  if (rec.state === 'pending') {
+    const next = {
+      ...rec,
+      state: 'scanned',
+      scanned_at: nowMs,
+      scanned_by: mobileAuth.storeId,
+      scanned_device_name: mobileAuth.deviceName || '账号保险箱 App',
+    };
+    const nextPayload = await encryptRecordV2(id, next, env.ENCRYPTION_KEY);
+    const upd = await env.DB.prepare(
+      'UPDATE qr_auth_v2 SET payload = ? WHERE id = ? AND payload = ?'
+    )
+      .bind(nextPayload, id, payload)
+      .run();
+    if (!upd || upd.success === false || (upd.meta?.changes ?? 0) !== 1) {
+      return jsonResponse({ error: '二维码状态已变化，请重新扫描', code: 'qr_conflict' }, 409);
+    }
+    return jsonResponse(
+      {
+        ok: true,
+        state: 'scanned',
+        browser: next.browser || '未知浏览器',
+        os: next.os || '未知系统',
+        ip_masked: next.ip_masked || '未知',
+        created_at: next.created_at,
+        scanned_at: next.scanned_at,
+        expires_at: next.expires_at,
+        device_name: mobileAuth.deviceName || '本机',
+      },
+      200
+    );
+  }
+
+  if (rec.state === 'scanned' && rec.scanned_by !== mobileAuth.storeId) {
+    return jsonResponse({ error: '该二维码已被其他设备扫描，请重新生成', code: 'qr_already_scanned' }, 409);
+  }
+  return jsonResponse(
+    {
+      ok: true,
+      state: 'scanned',
+      browser: rec.browser || '未知浏览器',
+      os: rec.os || '未知系统',
+      ip_masked: rec.ip_masked || '未知',
+      created_at: rec.created_at,
+      scanned_at: rec.scanned_at,
+      expires_at: rec.expires_at,
+      device_name: mobileAuth.deviceName || '本机',
+    },
+    200
+  );
+}
+
+/**
+ * POST /api/qr-login/approve：仅扫描该二维码的同一台 App 设备可以确认；
+ * confirm === true 由 App 在用户完成二次确认（可选生物识别）之后提交。
+ */
+async function handleApproveQrLogin(request, env, mobileAuth, nowMs = Date.now()) {
+  const bodyRes = await readJsonBodySafe(request);
+  if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
+  const qrToken = typeof bodyRes.data?.qr_token === 'string' ? bodyRes.data.qr_token.trim() : '';
+  if (bodyRes.data?.confirm !== true) {
+    return jsonResponse({ error: '缺少明确的确认标记', code: 'confirm_required' }, 400);
+  }
+  const loaded = await loadQrLoginRecord(env, qrToken);
+  if (!loaded) return jsonResponse({ error: '二维码无效或已过期，请重新扫码', code: 'qr_invalid' }, 404);
+  const { id, payload, rec } = loaded;
+  const binding = await getQrAuthBinding(env);
+  if (!rec.auth_binding || !(await constantTimeEqual(binding, rec.auth_binding))) {
+    await deleteQrLoginRecord(env, id);
+    return jsonResponse({ error: '二维码已失效，请重新扫码', code: 'qr_invalid' }, 401);
+  }
+  if (!rec.expires_at || rec.expires_at <= nowMs) {
+    await deleteQrLoginRecord(env, id);
+    return jsonResponse({ error: '二维码已过期，请在网页端刷新后重新扫码', code: 'qr_expired' }, 410);
+  }
+  if (rec.state === 'approved') {
+    return jsonResponse({ error: '该二维码已经确认过，请回到网页继续', code: 'qr_already_approved' }, 409);
+  }
+  if (rec.state !== 'scanned') {
+    return jsonResponse({ error: '请先扫描并核对浏览器信息，再确认登录', code: 'qr_not_scanned' }, 409);
+  }
+  if (rec.scanned_by !== mobileAuth.storeId) {
+    return jsonResponse({ error: '只能由扫描该二维码的设备确认', code: 'qr_wrong_device' }, 403);
+  }
+
+  const next = {
+    ...rec,
+    state: 'approved',
+    approved_at: nowMs,
+    approved_by: mobileAuth.storeId,
+    scanned_device_name: mobileAuth.deviceName || rec.scanned_device_name || '账号保险箱 App',
+  };
+  const nextPayload = await encryptRecordV2(id, next, env.ENCRYPTION_KEY);
+  const upd = await env.DB.prepare(
+    'UPDATE qr_auth_v2 SET payload = ? WHERE id = ? AND payload = ?'
+  )
+    .bind(nextPayload, id, payload)
+    .run();
+  if (!upd || upd.success === false || (upd.meta?.changes ?? 0) !== 1) {
+    return jsonResponse({ error: '二维码状态已变化，请重新扫码', code: 'qr_conflict' }, 409);
+  }
+  return jsonResponse({ ok: true, status: 'approved', expires_at: next.expires_at }, 200);
+}
+
+/**
+ * POST /api/qr-login/poll：网页每 2 秒轮询。必须同时持有二维码里的 qr_token 与仅在网页内存中的 poll_secret。
+ * 看到 approved 后以 CAS 消费，只有唯一赢家能拿到标准 HttpOnly Cookie 会话。
+ */
+async function handlePollQrLogin(request, env, nowMs = Date.now()) {
+  const originCheck = validateOrigin(request);
+  if (!originCheck.ok) return jsonResponse({ error: originCheck.error }, 403);
+
+  const bodyRes = await readJsonBodySafe(request);
+  if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
+  const qrToken = typeof bodyRes.data?.qr_token === 'string' ? bodyRes.data.qr_token.trim() : '';
+  const pollSecret = typeof bodyRes.data?.poll_secret === 'string' ? bodyRes.data.poll_secret : '';
+  if (!qrToken || !pollSecret) {
+    return jsonResponse({ error: '缺少二维码令牌或轮询密钥', code: 'qr_invalid' }, 400);
+  }
+
+  const loaded = await loadQrLoginRecord(env, qrToken);
+  if (!loaded) return jsonResponse({ error: '二维码无效、已过期或已使用', code: 'qr_invalid' }, 401);
+  const { id, payload, rec } = loaded;
+
+  const binding = await getQrAuthBinding(env);
+  const pollHash = await hashQrPollSecret(env, pollSecret);
+  if (
+    !rec.auth_binding ||
+    !(await constantTimeEqual(binding, rec.auth_binding)) ||
+    !rec.poll_hash ||
+    !(await constantTimeEqual(pollHash, rec.poll_hash))
+  ) {
+    return jsonResponse({ error: '轮询密钥无效', code: 'qr_invalid' }, 401);
+  }
+
+  if (!rec.expires_at || rec.expires_at <= nowMs) {
+    await deleteQrLoginRecord(env, id);
+    return jsonResponse({ ok: true, status: 'expired', expires_at: rec.expires_at || 0, server_now: nowMs }, 200);
+  }
+
+  if (rec.state === 'pending' || rec.state === 'scanned') {
+    return jsonResponse(
+      { ok: true, status: rec.state, expires_at: rec.expires_at, server_now: nowMs },
+      200
+    );
+  }
+
+  if (rec.state !== 'approved') {
+    await deleteQrLoginRecord(env, id);
+    return jsonResponse({ ok: false, error: '二维码已失效，请刷新二维码', code: 'qr_consumed' }, 409);
+  }
+
+  // 消费并作废：先 CAS approved -> consumed；只有一个轮询请求可以成功
+  const consumed = { ...rec, state: 'consumed', consumed_at: nowMs };
+  const consumedPayload = await encryptRecordV2(id, consumed, env.ENCRYPTION_KEY);
+  const consumeRes = await env.DB.prepare(
+    'UPDATE qr_auth_v2 SET payload = ? WHERE id = ? AND payload = ?'
+  )
+    .bind(consumedPayload, id, payload)
+    .run();
+  await deleteQrLoginRecord(env, id);
+  if (!consumeRes || consumeRes.success === false || (consumeRes.meta?.changes ?? 0) !== 1) {
+    return jsonResponse({ ok: false, error: '二维码已被使用，请刷新二维码', code: 'qr_consumed' }, 409);
+  }
+
+  const session = await createServerSession(request, env, nowMs);
+  const cookieHeader = buildSessionCookieHeader(env, session.token, SESSION_ABSOLUTE_TTL_SECONDS);
+  return jsonResponse(
+    {
+      ok: true,
+      status: 'consumed',
+      authenticated: true,
+      csrfToken: session.csrfToken,
+      serverNow: nowMs,
+      expiresAt: session.expiresAt,
+      idleTimeoutSeconds: SESSION_IDLE_TIMEOUT_SECONDS,
+    },
+    200,
+    { 'Set-Cookie': cookieHeader }
+  );
+}
+
+/* ==================== 双端已登录会话列表与逐个清退 ==================== */
+
+async function handleListSessions(env, session, mobileAuth, nowMs = Date.now()) {
+  const currentWebId = session?.sid ? await sessionStoreId(env, session.sid) : null;
+  const currentMobileId = mobileAuth?.storeId || null;
+  const out = [];
+  const deadWeb = [];
+
+  const webRes = await env.DB.prepare('SELECT id, payload FROM admin_sessions_v2').all();
+  for (const row of webRes?.results || []) {
+    try {
+      const dec = await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
+      const rec = dec.data || {};
+      const expired = !rec.expires_at || rec.expires_at <= nowMs;
+      const idle = typeof rec.last_active_at === 'number' &&
+        nowMs - rec.last_active_at > SESSION_IDLE_TIMEOUT_SECONDS * 1000;
+      if (rec.revoked !== 0 || expired || idle) {
+        deadWeb.push(row.id);
+        continue;
+      }
+      out.push({
+        id: row.id,
+        type: 'web',
+        deviceName: `${rec.browser || '未知浏览器'} · ${rec.os || '未知系统'}`,
+        browser: rec.browser || '未知浏览器',
+        os: rec.os || '未知系统',
+        ipMasked: rec.ip_masked || '未知',
+        createdAt: Number(rec.created_at) || 0,
+        lastActiveAt: Number(rec.last_active_at) || 0,
+        expiresAt: Number(rec.expires_at) || 0,
+        current: Boolean(currentWebId && row.id === currentWebId),
+      });
+    } catch {
+      deadWeb.push(row.id);
+    }
+  }
+  if (deadWeb.length > 0) {
+    await env.DB.batch(deadWeb.map((id) => env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(id))).catch(() => {});
+  }
+
+  await purgeExpiredMobileDevices(env, nowMs).catch(() => {});
+  const mobileRes = await env.DB.prepare('SELECT id, payload FROM mobile_devices_v2').all();
+  for (const row of mobileRes?.results || []) {
+    try {
+      const dec = await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
+      const rec = dec.data || {};
+      if (rec.revoked !== 0 || !rec.expires_at || rec.expires_at <= nowMs) continue;
+      out.push({
+        id: row.id,
+        type: 'mobile',
+        deviceName: sanitizeMobileDeviceName(rec.device_name),
+        browser: '账号保险箱 App',
+        os: 'Android',
+        ipMasked: '—',
+        createdAt: Number(rec.created_at) || 0,
+        lastActiveAt: Number(rec.last_active_at) || 0,
+        expiresAt: Number(rec.expires_at) || 0,
+        current: Boolean(currentMobileId && row.id === currentMobileId),
+      });
+    } catch {
+      // purgeExpiredMobileDevices 已负责清理损坏记录
+    }
+  }
+
+  out.sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+  return jsonResponse({ ok: true, sessions: out, serverNow: nowMs }, 200);
+}
+
+async function handleDeleteSessionById(rawId, env, session, mobileAuth) {
+  let id = rawId;
+  try {
+    id = decodeURIComponent(rawId);
+  } catch {
+    // 保留原值
+  }
+  if (!/^(session|mdev):[A-Za-z0-9_-]{43}$/.test(id)) {
+    return jsonResponse({ error: '无效的会话标识' }, 400);
+  }
+  const currentWebId = session?.sid ? await sessionStoreId(env, session.sid) : null;
+  const currentMobileId = mobileAuth?.storeId || null;
+
+  if (id.startsWith('session:')) {
+    const res = await env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(id).run();
+    if ((res.meta?.changes ?? 0) === 0) return jsonResponse({ error: '该网页会话不存在或已失效' }, 404);
+    const isCurrent = Boolean(currentWebId && id === currentWebId);
+    const headers = isCurrent ? { 'Set-Cookie': buildSessionCookieHeader(env, '', 0) } : {};
+    return jsonResponse({ ok: true, id, current: isCurrent, message: '已退出该网页设备' }, 200, headers);
+  }
+
+  const res = await env.DB.prepare('DELETE FROM mobile_devices_v2 WHERE id = ?').bind(id).run();
+  if ((res.meta?.changes ?? 0) === 0) return jsonResponse({ error: '该移动设备不存在或已失效' }, 404);
+  return jsonResponse(
+    { ok: true, id, current: Boolean(currentMobileId && id === currentMobileId), message: '已退出该移动设备' },
+    200
+  );
+}
+
 /* ==================== MODULE: src/accounts.js ==================== */
 
 /**
@@ -2366,7 +2902,7 @@ function withAccountTimestamps(data, row, updatedAt) {
 /**
  * 列出账号元数据与自定义标签列表（不返回密码与 2FA 种子明文）
  */
-async function handleListAccounts(env) {
+async function handleListAccounts(env, options = {}) {
   const [rows, customTags] = await Promise.all([
     listRawAccounts(env.DB),
     loadSavedCustomTags(env),
@@ -2413,13 +2949,82 @@ async function handleListAccounts(env) {
     }
   }
 
+  const tags = Array.from(tagSet.values());
+  const nowMs = Date.now();
+
+  // App 无感分页模式：仍对元数据做统一筛选/排序，但只回传当前页与全局汇总；
+  // 网页端不带分页参数时继续返回原来的全量结构，保持 100% 兼容。
+  if (options.paginated) {
+    const group = String(options.group || '').trim();
+    const query = String(options.q || '').trim().toLowerCase().slice(0, 128);
+    const sort = String(options.sort || 'updated').trim().toLowerCase();
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(options.limit)) || 40));
+    const offset = Math.max(0, Math.floor(Number(options.offset)) || 0);
+
+    const tagCounts = tags.map((name) => ({
+      name,
+      count: accounts.filter((item) =>
+        item.tags.some((tag) => tag.toLowerCase() === name.toLowerCase())
+      ).length,
+    }));
+    const summary = {
+      total: accounts.length,
+      withTotp: accounts.filter((item) => item.has_totp && !item.broken).length,
+      untagged: accounts.filter((item) => item.tags.length === 0).length,
+      tagCounts,
+    };
+
+    const filtered = accounts.filter((item) => {
+      if (group && group !== '__ALL__' && group !== '全部账号') {
+        if (group === '__UNTAGGED__' || group === '未分组') {
+          if (item.tags.length !== 0) return false;
+        } else if (!item.tags.some((tag) => tag.toLowerCase() === group.toLowerCase())) {
+          return false;
+        }
+      }
+      if (!query) return true;
+      return (
+        (item.account || '').toLowerCase().includes(query) ||
+        (item.email || '').toLowerCase().includes(query) ||
+        item.tags.some((tag) => tag.toLowerCase().includes(query))
+      );
+    });
+
+    const accountName = (item) => (item.account || item.email || '').toLowerCase();
+    if (sort === 'account_asc' || sort === 'name') {
+      filtered.sort((a, b) => accountName(a).localeCompare(accountName(b), 'zh-Hans-CN') || a.id.localeCompare(b.id));
+    } else if (sort === 'account_desc') {
+      filtered.sort((a, b) => accountName(b).localeCompare(accountName(a), 'zh-Hans-CN') || a.id.localeCompare(b.id));
+    } else if (sort === 'created') {
+      filtered.sort((a, b) => (b.created_at || 0) - (a.created_at || 0) || a.id.localeCompare(b.id));
+    } else {
+      filtered.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0) || a.id.localeCompare(b.id));
+    }
+
+    const page = filtered.slice(offset, offset + limit);
+    return jsonResponse(
+      {
+        accounts: page,
+        tags,
+        decryptFailedCount,
+        legacyV1Count,
+        serverNow: nowMs,
+        total: filtered.length,
+        hasMore: offset + page.length < filtered.length,
+        nextOffset: offset + page.length,
+        summary,
+      },
+      200
+    );
+  }
+
   return jsonResponse(
     {
       accounts,
-      tags: Array.from(tagSet.values()),
+      tags,
       decryptFailedCount,
       legacyV1Count,
-      serverNow: Date.now(),
+      serverNow: nowMs,
     },
     200
   );
@@ -4146,6 +4751,147 @@ details.advanced .grid-3{padding-bottom:10px}
 .mt-12{margin-top:12px}
 .mb-12{margin-bottom:12px}
 .inline-hint{margin:0;align-self:center}
+
+/* ---------- 登录方式切换 / 扫码登录 ---------- */
+.login-tabs{
+  display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:3px;margin:0 0 18px;
+  border:1px solid var(--border);border-radius:11px;background:var(--surface-3);
+}
+.login-tab{
+  height:32px;border:0;border-radius:8px;background:transparent;
+  color:var(--text-2);font-size:12.5px;font-weight:600;cursor:pointer;
+}
+.login-tab[aria-selected="true"]{background:var(--surface);color:var(--accent);box-shadow:var(--shadow-1)}
+.login-tab:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.login-qr-frame{
+  width:236px;height:236px;margin:2px auto 12px;display:grid;place-items:center;padding:8px;
+  border:1px solid var(--border);border-radius:12px;background:#ffffff;
+}
+.login-qr-img{width:220px;height:220px;display:block;border-radius:4px;image-rendering:pixelated}
+.login-qr-frame.is-expired .login-qr-img{opacity:.22;filter:grayscale(1)}
+.login-qr-status{font-size:13px;color:var(--text-2);text-align:center;line-height:1.55;margin-bottom:4px}
+.login-qr-countdown{
+  font-size:12.5px;font-weight:650;color:var(--accent-ink);text-align:center;
+  font-variant-numeric:tabular-nums;margin-bottom:8px;min-height:18px;
+}
+
+/* ---------- 已登录设备列表 ---------- */
+.sessions-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sessions-list{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.sessions-empty{font-size:12px;color:var(--text-3);padding:8px 0}
+.session-row{
+  display:flex;align-items:center;gap:10px;padding:10px 11px;
+  border:1px solid var(--border);border-radius:10px;background:var(--surface-2);
+}
+.session-main{flex:1;min-width:0}
+.session-name{
+  display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.session-meta{font-size:11.5px;color:var(--text-3);margin-top:2px;line-height:1.5}
+.session-badge{
+  flex:0 0 auto;font-size:10.5px;padding:2px 6px;border-radius:999px;
+  border:1px solid var(--accent-border);background:var(--accent-soft);color:var(--accent-ink);
+}
+.session-badge.is-current{border-color:var(--accent);color:var(--accent)}
+.session-revoke{flex:0 0 auto}
+
+/* ---------- 账号总览 ---------- */
+.overview{display:flex;flex-direction:column;gap:14px;padding-bottom:24px}
+.ov-card{
+  padding:18px;background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-lg);box-shadow:var(--shadow-1);
+}
+.ov-hero{
+  display:flex;flex-direction:column;gap:18px;
+  background:linear-gradient(135deg,var(--accent-soft),var(--surface) 72%);
+  border-color:var(--accent-border);
+}
+.ov-hero-top{display:flex;align-items:center;gap:16px;min-width:0}
+.ov-gauge{
+  position:relative;width:76px;height:76px;flex:0 0 auto;display:grid;place-items:center;
+  border-radius:50%;background:conic-gradient(var(--accent) 0 100%,var(--surface-3) 0);
+}
+.ov-gauge::before{content:"";position:absolute;inset:6px;border-radius:50%;background:var(--surface)}
+.ov-gauge.is-empty{background:conic-gradient(var(--surface-3) 0 100%,var(--surface-3) 0)}
+.ov-gauge span{position:relative;font-size:16px;font-weight:750;color:var(--accent-ink);font-variant-numeric:tabular-nums}
+.ov-live{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-3)}
+.ov-live i{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px var(--accent-soft)}
+.ov-hero-title{font-size:18px;font-weight:700;letter-spacing:-.01em;margin-top:4px;overflow-wrap:anywhere}
+.ov-hero-sub{font-size:12px;color:var(--text-3);margin-top:4px}
+.ov-hero-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.ov-action{height:44px;font-size:14px}
+.ov-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.ov-stat{
+  position:relative;display:flex;flex-direction:column;align-items:flex-start;gap:10px;
+  min-height:118px;padding:15px 16px;text-align:left;color:var(--text);cursor:pointer;
+  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);
+}
+.ov-stat:hover{border-color:var(--border-strong);box-shadow:var(--shadow-1)}
+.ov-stat:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ov-stat-label{font-size:12.5px;color:var(--text-2)}
+.ov-stat-value{
+  font-size:32px;line-height:1;font-weight:650;letter-spacing:-.03em;
+  color:var(--accent);font-variant-numeric:tabular-nums;
+}
+.ov-stat.is-green .ov-stat-value{color:var(--ok)}
+.ov-stat.is-warn .ov-stat-value{color:var(--warn)}
+.ov-stat-icon{
+  position:absolute;top:14px;right:14px;width:32px;height:32px;display:grid;place-items:center;
+  border-radius:9px;background:var(--accent-soft);color:var(--accent);
+}
+.ov-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.ov-card-title{font-size:14px;font-weight:650}
+.ov-card-meta{font-size:12px;color:var(--text-3);white-space:nowrap}
+.ov-dist{display:flex;flex-direction:column;gap:12px}
+.ov-dist-row{
+  display:grid;grid-template-columns:10px minmax(70px,140px) minmax(60px,1fr) auto;
+  align-items:center;gap:10px;border:0;background:transparent;padding:2px 0;
+  cursor:pointer;color:inherit;text-align:left;
+}
+.ov-dist-row:hover .ov-dist-label{color:var(--text)}
+.ov-dist-dot{width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.ov-dist-row.is-green .ov-dist-dot,.ov-dist-row.is-green .ov-dist-bar i{background:var(--ok)}
+.ov-dist-row.is-warn .ov-dist-dot,.ov-dist-row.is-warn .ov-dist-bar i{background:var(--warn)}
+.ov-dist-label{font-size:12.5px;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-dist-bar{height:5px;border-radius:999px;background:var(--surface-3);overflow:hidden}
+.ov-dist-bar i{display:block;height:100%;border-radius:999px;background:var(--accent)}
+.ov-dist-count{font-size:12.5px;color:var(--text-3);font-variant-numeric:tabular-nums;min-width:22px;text-align:right}
+.ov-quick-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.ov-quick{min-width:0}
+.ov-quick-card{
+  display:flex;flex-direction:column;gap:7px;min-width:0;padding:13px;text-align:left;
+  color:var(--text);cursor:pointer;background:var(--surface-2);
+  border:1px solid var(--border);border-radius:var(--radius);
+}
+.ov-quick-card:hover{border-color:var(--border-strong);box-shadow:var(--shadow-1)}
+.ov-quick-card:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ov-quick-top{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.ov-quick-name{font-size:13.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-quick-email{font-size:11.5px;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-quick-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px}
+.ov-quick-type{font-size:11px;color:var(--text-3)}
+.ov-quick-arrow{color:var(--accent);font-weight:700;font-size:15px}
+.ov-pill{
+  display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:999px;
+  border:1px solid var(--border);background:var(--surface);font-size:11px;color:var(--text-3);
+  white-space:nowrap;
+}
+.ov-pill.ok{border-color:var(--ok);color:var(--ok)}
+.ov-pill .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.ov-empty{font-size:12.5px;color:var(--text-3);padding:8px 0 2px;line-height:1.6}
+.ov-quick-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.ov-link{
+  border:0;background:transparent;padding:2px 0;color:var(--accent);font-size:12.5px;
+  font-weight:600;cursor:pointer;
+}
+@media (max-width:640px){
+  .ov-quick-grid{grid-template-columns:minmax(0,1fr)}
+  .ov-hero-actions{grid-template-columns:1fr}
+  .ov-gauge{width:68px;height:68px}
+  .ov-gauge span{font-size:14px}
+  .ov-stat-value{font-size:28px}
+}
   </style>
 </head>
 <body>
@@ -4160,17 +4906,35 @@ details.advanced .grid-3{padding-bottom:10px}
       </div>
       <h1 class="login-title">账号保险箱</h1>
 
-      <div id="loginError" class="notice danger hidden" role="alert"></div>
-
-      <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
-      <div class="block">
-        <label class="label" for="adminPassword">管理员密码</label>
-        <div class="input-wrap">
-          <input id="adminPassword" name="password" class="input" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required />
-          <button type="button" class="icon-btn in-input" id="toggleLoginPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
-        </div>
+      <div class="login-tabs" role="tablist" aria-label="登录方式">
+        <button id="loginTabPassword" class="login-tab" type="button" role="tab" aria-selected="true" aria-controls="loginPasswordPane">主密码登录</button>
+        <button id="loginTabQr" class="login-tab" type="button" role="tab" aria-selected="false" aria-controls="loginQrPane">手机扫码登录</button>
       </div>
-      <button id="loginSubmitBtn" class="btn primary block" type="submit">解锁</button>
+
+      <div id="loginPasswordPane" role="tabpanel" aria-labelledby="loginTabPassword">
+        <div id="loginError" class="notice danger hidden" role="alert"></div>
+
+        <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+        <div class="block">
+          <label class="label" for="adminPassword">管理员密码</label>
+          <div class="input-wrap">
+            <input id="adminPassword" name="password" class="input" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required />
+            <button type="button" class="icon-btn in-input" id="toggleLoginPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
+          </div>
+        </div>
+        <button id="loginSubmitBtn" class="btn primary block" type="submit">解锁</button>
+      </div>
+
+      <div id="loginQrPane" class="hidden" role="tabpanel" aria-labelledby="loginTabQr">
+        <div id="loginQrError" class="notice danger hidden" role="alert"></div>
+        <div id="loginQrFrame" class="login-qr-frame">
+          <img id="loginQrImg" class="login-qr-img" alt="手机扫码登录二维码" width="220" height="220" />
+        </div>
+        <p id="loginQrStatus" class="login-qr-status" aria-live="polite">正在生成登录二维码…</p>
+        <p id="loginQrCountdown" class="login-qr-countdown" aria-live="polite"></p>
+        <p class="hint">打开已登录的「账号保险箱」App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
+        <button id="loginQrRefreshBtn" class="btn block mt-10" type="button">刷新二维码</button>
+      </div>
     </form>
   </section>
 
@@ -4221,12 +4985,14 @@ details.advanced .grid-3{padding-bottom:10px}
               <input id="searchInput" class="input" type="search" placeholder="搜索账号、邮箱或标签" aria-label="搜索账号" />
               <span class="kbd">/</span>
             </div>
-            <select id="sortSelect" class="select" aria-label="排序方式">
-              <option value="updated">最近更新</option>
-              <option value="name">按名称</option>
-              <option value="created">创建时间</option>
-            </select>
-            <div class="seg" role="group" aria-label="视图">
+            <div id="sortWrap">
+              <select id="sortSelect" class="select" aria-label="排序方式">
+                <option value="updated">最近更新</option>
+                <option value="name">按名称</option>
+                <option value="created">创建时间</option>
+              </select>
+            </div>
+            <div id="viewSeg" class="seg" role="group" aria-label="视图">
               <button id="viewListBtn" class="seg-btn" type="button" aria-pressed="true">列表</button>
               <button id="viewCardsBtn" class="seg-btn" type="button" aria-pressed="false">卡片</button>
             </div>
@@ -4519,6 +5285,15 @@ details.advanced .grid-3{padding-bottom:10px}
           <span class="label">绑定手机</span>
           <p class="hint mt-0">生成 60 秒有效的一次性二维码，用 Android App 扫码即可绑定，不必在手机上输入管理员密码。</p>
           <button id="pairPhoneBtn" type="button" class="btn mt-10">绑定手机</button>
+        </div>
+        <div class="divider"></div>
+        <div class="block">
+          <div class="sessions-head">
+            <span class="label">已登录设备</span>
+            <button id="refreshSessionsBtn" type="button" class="btn sm">刷新</button>
+          </div>
+          <p class="hint mt-0">网页端与 App 端都可以查看并逐个清退已登录的浏览器和手机；清退当前设备会立即退出登录。</p>
+          <div id="sessionsList" class="sessions-list" aria-live="polite"></div>
         </div>
         <div class="divider"></div>
         <div class="block">
@@ -6932,7 +7707,7 @@ const state = {
   revealed: new Set(),
   expanded: new Set(),
   allRevealed: false,
-  scope: '__ALL__',
+  scope: '__OVERVIEW__',
   query: '',
   page: 1,
   totalPages: 1,
@@ -6952,6 +7727,16 @@ const state = {
   lastCopiedValue: null,
   pairPhoneTimer: null,
   pairPhoneExpiresAt: 0,
+  qrLogin: {
+    active: false,
+    qrToken: '',
+    pollSecret: '',
+    expiresAt: 0,
+    pollTimer: null,
+    countdownTimer: null,
+    polling: false,
+    seq: 0,
+  },
   prefs: {
     theme: 'system',
     viewMode: 'list',
@@ -6978,6 +7763,7 @@ const ICONS = {
   plus: ['M12 5v14', 'M5 12h14'],
   folder: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
   inbox: ['M3 13h5l2 3h4l2-3h5', 'M5 5h14l2 8v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-5z'],
+  overview: ['M4 4h7v7H4z', 'M13 4h7v4h-7z', 'M13 10h7v10h-7z', 'M4 13h7v7H4z'],
 };
 
 function icon(name, size = 16) {
@@ -7379,6 +8165,7 @@ function closeAllModals() {
 }
 
 function wipeSensitiveState() {
+  stopQrLoginFlow(true);
   state.accounts = [];
   state.tags = [];
   state.totpMap = {};
@@ -7386,7 +8173,7 @@ function wipeSensitiveState() {
   state.revealed.clear();
   state.expanded.clear();
   state.allRevealed = false;
-  state.scope = '__ALL__';
+  state.scope = '__OVERVIEW__';
   state.query = '';
   state.page = 1;
   state.totalPages = 1;
@@ -7657,15 +8444,16 @@ function applyAccountsPayload(data) {
   state.decryptFailedCount = data.decryptFailedCount || 0;
   state.legacyV1Count = data.legacyV1Count || 0;
 
-  if (state.scope !== '__ALL__' && state.scope !== '__UNTAGGED__') {
+  if (state.scope !== '__OVERVIEW__' && state.scope !== '__ALL__' && state.scope !== '__UNTAGGED__') {
     const exists = state.tags.some((t) => t.toLowerCase() === String(state.scope).toLowerCase());
-    if (!exists) state.scope = '__ALL__';
+    if (!exists) state.scope = '__OVERVIEW__';
   }
   updateBanners();
   saveSnapshot();
 }
 
 function showLogin() {
+  switchLoginTab('password');
   $('vaultView').classList.add('hidden');
   $('loginView').classList.remove('hidden');
   $('adminPassword').focus();
@@ -7679,7 +8467,8 @@ function showVault() {
 }
 
 function enterVault() {
-  state.scope = '__ALL__';
+  stopQrLoginFlow(true);
+  state.scope = '__OVERVIEW__';
   clearSnapshot();
   showVault();
   loadAccounts();
@@ -7737,7 +8526,7 @@ async function bootVault() {
       }
       syncClock(sessionRes.serverNow);
       state.csrfToken = sessionRes.csrfToken;
-      state.scope = '__ALL__';
+      state.scope = '__OVERVIEW__';
       return;
     }
 
@@ -7753,7 +8542,7 @@ async function bootVault() {
       return;
     }
     state.csrfToken = sessionRes.csrfToken;
-    state.scope = '__ALL__';
+    state.scope = '__OVERVIEW__';
     showVault();
     applyAccountsPayload(accRes);
     render();
@@ -7930,6 +8719,7 @@ function sortItems(items) {
 }
 
 function scopeTitle(scope) {
+  if (scope === '__OVERVIEW__') return '账号总览';
   if (scope === '__ALL__') return '全部账号';
   if (scope === '__UNTAGGED__') return '未分组';
   return scope;
@@ -7974,6 +8764,7 @@ function renderSidebar() {
     }
   }
 
+  frag.appendChild(buildNavItem('__OVERVIEW__', '账号总览', state.accounts.length, 'overview'));
   frag.appendChild(buildNavItem('__ALL__', '全部账号', state.accounts.length, 'folder'));
   if (untagged > 0) frag.appendChild(buildNavItem('__UNTAGGED__', '未分组', untagged, 'inbox'));
 
@@ -8010,8 +8801,161 @@ function buildNavItem(scope, label, count, iconName) {
   return btn;
 }
 
+function overviewStat(label, value, iconName, tone, onClick) {
+  const btn = el('button', 'ov-stat' + (tone ? ' ' + tone : ''));
+  btn.type = 'button';
+  const ico = el('span', 'ov-stat-icon');
+  ico.appendChild(icon(iconName, 16));
+  btn.append(ico, el('span', 'ov-stat-label', label), el('span', 'ov-stat-value', String(value)));
+  btn.addEventListener('click', onClick);
+  return btn;
+}
+
+function renderOverview() {
+  const all = state.accounts;
+  const total = all.length;
+  const withTotp = all.filter((a) => a.has_totp && !a.broken).length;
+  const untagged = all.filter((a) => !Array.isArray(a.tags) || a.tags.length === 0).length;
+  const tagCount = state.tags.length;
+
+  $('listTitle').textContent = '账号总览';
+  $('listSub').textContent = total + ' 个账号 · ' + withTotp + ' 个已设 2FA · ' + tagCount + ' 个标签分组';
+  $('groupTextIoBtn').classList.add('hidden');
+  $('toggleAllSecretsBtn').classList.add('hidden');
+  $('sortWrap').classList.add('hidden');
+  $('viewSeg').classList.add('hidden');
+  $('paginationBar').classList.add('hidden');
+  $('emptyState').classList.add('hidden');
+
+  const container = $('accountsContainer');
+  container.className = 'overview';
+  container.replaceChildren();
+
+  // 运行状态主卡
+  const hero = el('section', 'ov-card ov-hero');
+  const heroTop = el('div', 'ov-hero-top');
+  const gauge = el('div', 'ov-gauge' + (total === 0 ? ' is-empty' : ''));
+  gauge.appendChild(el('span', '', total === 0 ? '—' : '100%'));
+  const heroBody = el('div');
+  const live = el('div', 'ov-live');
+  live.append(el('i'), el('span', '', '运行状态'));
+  heroBody.appendChild(live);
+  heroBody.appendChild(el(
+    'div',
+    'ov-hero-title',
+    total === 0 ? '还没有账号，先添加第一条记录' : (withTotp === total ? '全部账号运行正常' : '账号库运行正常')
+  ));
+  heroBody.appendChild(el(
+    'div',
+    'ov-hero-sub',
+    total === 0 ? '新增账号时可顺手创建标签，所有数据只加密保存在你的 Worker'
+      : withTotp + ' / ' + total + ' 个账号已启用实时 2FA'
+  ));
+  heroTop.append(gauge, heroBody);
+  const heroActions = el('div', 'ov-hero-actions');
+  const addBtn = el('button', 'btn primary ov-action', '＋ 新增账号');
+  addBtn.type = 'button';
+  addBtn.addEventListener('click', () => openAccountModal(null));
+  const manageTagsBtn = el('button', 'btn ov-action', '标签管理');
+  manageTagsBtn.type = 'button';
+  manageTagsBtn.addEventListener('click', openTagManageModal);
+  heroActions.append(addBtn, manageTagsBtn);
+  hero.append(heroTop, heroActions);
+  container.appendChild(hero);
+
+  // 四个统计卡片
+  const stats = el('div', 'ov-stats');
+  stats.appendChild(overviewStat('全部账号', total, 'folder', '', () => setScope('__ALL__')));
+  stats.appendChild(overviewStat('标签分组', tagCount, 'overview', '', openTagManageModal));
+  stats.appendChild(overviewStat('已启用 2FA', withTotp, 'check', 'is-green', () => setScope('__ALL__')));
+  stats.appendChild(overviewStat('未分组', untagged, 'inbox', untagged > 0 ? 'is-warn' : '', () => setScope('__UNTAGGED__')));
+  container.appendChild(stats);
+
+  // 分组账号分布
+  const distCard = el('section', 'ov-card');
+  const distHead = el('div', 'ov-card-head');
+  distHead.append(el('div', 'ov-card-title', '分组账号分布'), el('div', 'ov-card-meta', '未分组 ' + untagged));
+  distCard.appendChild(distHead);
+  const dist = el('div', 'ov-dist');
+  const distItems = state.tags.map((tag) => ({
+    label: tag,
+    count: all.filter((a) => Array.isArray(a.tags) && a.tags.some((t) => t.toLowerCase() === tag.toLowerCase())).length,
+    scope: tag,
+    tone: 'is-green',
+  }));
+  if (untagged > 0) distItems.push({ label: '未分组', count: untagged, scope: '__UNTAGGED__', tone: 'is-warn' });
+  if (distItems.length === 0) {
+    dist.appendChild(el('div', 'ov-empty', '还没有标签分组。点右上角「标签管理」，或在新增账号时直接输入新标签。'));
+  } else {
+    const maxCount = Math.max(1, ...distItems.map((item) => item.count));
+    for (const item of distItems) {
+      const row = el('button', 'ov-dist-row' + (item.tone ? ' ' + item.tone : ''));
+      row.type = 'button';
+      row.title = '查看「' + item.label + '」';
+      const dot = el('span', 'ov-dist-dot');
+      const bar = el('span', 'ov-dist-bar');
+      const fill = el('i');
+      fill.style.width = Math.max(4, Math.round((item.count / maxCount) * 100)) + '%';
+      bar.appendChild(fill);
+      row.append(dot, el('span', 'ov-dist-label', item.label), bar, el('span', 'ov-dist-count', String(item.count)));
+      row.addEventListener('click', () => setScope(item.scope));
+      dist.appendChild(row);
+    }
+  }
+  distCard.appendChild(dist);
+  container.appendChild(distCard);
+
+  // 快速进入账号
+  const quickWrap = el('section', 'ov-quick');
+  const quickHead = el('div', 'ov-quick-head');
+  quickHead.appendChild(el('div', 'ov-card-title', '快速进入账号'));
+  const allLink = el('button', 'ov-link', '查看全部');
+  allLink.type = 'button';
+  allLink.addEventListener('click', () => setScope('__ALL__'));
+  quickHead.appendChild(allLink);
+  quickWrap.appendChild(quickHead);
+  const quickItems = all
+    .filter((item) => !item.broken)
+    .slice()
+    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+    .slice(0, 4);
+  if (quickItems.length === 0) {
+    quickWrap.appendChild(el('div', 'ov-empty', '添加账号后，这里会展示最近更新的记录，方便快速进入。'));
+  } else {
+    const grid = el('div', 'ov-quick-grid');
+    for (const item of quickItems) {
+      const card = el('button', 'ov-quick-card');
+      card.type = 'button';
+      const top = el('div', 'ov-quick-top');
+      top.appendChild(el('span', 'ov-pill', (item.tags && item.tags[0]) || '未分组'));
+      const status = el('span', 'ov-pill' + (item.has_totp ? ' ok' : ''));
+      if (item.has_totp) status.appendChild(el('span', 'dot'));
+      status.appendChild(document.createTextNode(item.has_totp ? '2FA 正常' : '未启用 2FA'));
+      top.appendChild(status);
+      const name = displayName(item);
+      const nameEl = el('div', 'ov-quick-name', name);
+      nameEl.title = name;
+      const emailEl = el('div', 'ov-quick-email', item.email || '未填写邮箱');
+      const foot = el('div', 'ov-quick-foot');
+      foot.append(
+        el('span', 'ov-quick-type', item.email ? '邮箱账号' : '平台账号'),
+        el('span', 'ov-quick-arrow', '→')
+      );
+      card.append(top, nameEl, emailEl, foot);
+      card.addEventListener('click', () => openAccountModal(item));
+      grid.appendChild(card);
+    }
+    quickWrap.appendChild(grid);
+  }
+  container.appendChild(quickWrap);
+}
+
 function renderList() {
   const scope = state.scope;
+  if (scope === '__OVERVIEW__') {
+    renderOverview();
+    return;
+  }
   const all = state.accounts.filter((item) => inScope(item, scope));
   const q = state.query.trim();
   const filtered = sortItems(all.filter((item) => matchesQuery(item, q)));
@@ -8021,6 +8965,9 @@ function renderList() {
     ? '“' + q + '” 命中 ' + filtered.length + ' / ' + all.length + ' 个账号'
     : all.length + ' 个账号 · ' + all.filter((a) => a.has_totp && !a.broken).length + ' 个已设 2FA';
   $('groupTextIoBtn').classList.toggle('hidden', scope === '__ALL__');
+  $('toggleAllSecretsBtn').classList.remove('hidden');
+  $('sortWrap').classList.remove('hidden');
+  $('viewSeg').classList.remove('hidden');
   $('sortSelect').value = state.prefs.sort;
   $('pageSizeSelect').value = String(state.prefs.pageSize || DEFAULT_PAGE_SIZE);
   applyViewModeUi();
@@ -8719,7 +9666,7 @@ function buildTagManageRow(tag) {
     yes.addEventListener('click', async () => {
       try {
         await apiFetch('/api/tags', { method: 'DELETE', body: JSON.stringify({ name: tag }) });
-        if (state.scope === tag) state.scope = '__ALL__';
+        if (state.scope === tag) state.scope = '__OVERVIEW__';
         toast('标签已删除');
         await loadAccounts();
         renderTagManage();
@@ -8958,6 +9905,7 @@ $('themeToggleBtn').addEventListener('click', () => {
 
 $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (!$('loginQrPane').classList.contains('hidden')) return;
   const btn = $('loginSubmitBtn');
   const errBox = $('loginError');
   errBox.classList.add('hidden');
@@ -9088,6 +10036,7 @@ $('fieldTotpPeriod').addEventListener('input', updateSeedPreview);
 $('searchInput').addEventListener('input', (e) => {
   state.query = e.target.value;
   state.page = 1;
+  if (state.query && state.scope === '__OVERVIEW__') state.scope = '__ALL__';
   $('searchBox').classList.toggle('has-value', Boolean(state.query));
   renderList();
   updateTotpDom();
@@ -9247,6 +10196,7 @@ $('settingsModalBtn').addEventListener('click', () => {
   $('settingHiddenLock').value = state.prefs.hiddenLock;
   $('settingClipboardSeconds').value = String(state.prefs.clipboardSeconds);
   openModal('settingsModal', $('settingIdleMinutes'));
+  loadSessionsList();
 });
 $('closeSettingsBtn').addEventListener('click', () => hideModal('settingsModal'));
 $('saveSettingsBtn').addEventListener('click', () => {
@@ -9351,6 +10301,222 @@ $('pairPhoneBtn').addEventListener('click', () => {
 $('closePairPhoneBtn').addEventListener('click', closePairPhoneModal);
 $('donePairBtn').addEventListener('click', closePairPhoneModal);
 $('regeneratePairBtn').addEventListener('click', createPairPhoneCode);
+
+/* ---------- 登录方式：主密码 / 手机扫码登录网页 ---------- */
+function renderQrToImage(imgEl, text) {
+  // qrcode-generator（MIT）纯前端生成 SVG，再以 data URI 交给 CSP 允许的 img-src 'self' data:
+  const qr = qrcode(0, 'M');
+  qr.addData(text);
+  qr.make();
+  const svg = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
+  imgEl.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
+function stopQrLoginFlow(clearUi) {
+  const q = state.qrLogin;
+  q.active = false;
+  q.polling = false;
+  q.seq = (q.seq || 0) + 1;
+  if (q.pollTimer) { clearInterval(q.pollTimer); q.pollTimer = null; }
+  if (q.countdownTimer) { clearInterval(q.countdownTimer); q.countdownTimer = null; }
+  q.qrToken = '';
+  q.pollSecret = '';
+  q.expiresAt = 0;
+  if (clearUi) {
+    $('loginQrImg').removeAttribute('src');
+    $('loginQrFrame').classList.remove('is-expired');
+    $('loginQrStatus').textContent = '正在生成登录二维码…';
+    $('loginQrCountdown').textContent = '';
+    $('loginQrError').classList.add('hidden');
+    $('loginQrRefreshBtn').disabled = false;
+  }
+}
+
+function switchLoginTab(tab) {
+  const isQr = tab === 'qr';
+  $('loginTabPassword').setAttribute('aria-selected', String(!isQr));
+  $('loginTabQr').setAttribute('aria-selected', String(isQr));
+  $('loginPasswordPane').classList.toggle('hidden', isQr);
+  $('loginQrPane').classList.toggle('hidden', !isQr);
+  $('loginError').classList.add('hidden');
+  if (isQr) startQrLogin();
+  else stopQrLoginFlow(true);
+}
+
+function markQrLoginExpired() {
+  stopQrLoginFlow(false);
+  $('loginQrFrame').classList.add('is-expired');
+  $('loginQrStatus').textContent = '二维码已失效，请点击下方「刷新二维码」重新生成';
+  $('loginQrCountdown').textContent = '';
+  $('loginQrRefreshBtn').disabled = false;
+}
+
+function updateLoginQrCountdown() {
+  const q = state.qrLogin;
+  if (!q.active) return;
+  const left = Math.max(0, Math.ceil((q.expiresAt - Date.now()) / 1000));
+  if (left <= 0) {
+    markQrLoginExpired();
+    return;
+  }
+  $('loginQrCountdown').textContent = '二维码 ' + left + ' 秒后失效 · 仅可使用一次';
+}
+
+async function pollQrLoginOnce() {
+  const q = state.qrLogin;
+  if (!q.active || !q.qrToken || q.polling) return;
+  if (Date.now() >= q.expiresAt) {
+    markQrLoginExpired();
+    return;
+  }
+  q.polling = true;
+  try {
+    const res = await apiFetch('/api/qr-login/poll', {
+      method: 'POST',
+      body: JSON.stringify({ qr_token: q.qrToken, poll_secret: q.pollSecret }),
+      skipAuthRedirect: true,
+    });
+    if (!q.active) return;
+    if (res.status === 'consumed' && res.csrfToken) {
+      const csrf = res.csrfToken;
+      stopQrLoginFlow(true);
+      state.csrfToken = csrf;
+      syncClock(res.serverNow);
+      enterVault();
+      toast('手机扫码登录成功');
+      return;
+    }
+    if (res.status === 'expired') {
+      markQrLoginExpired();
+      return;
+    }
+    if (res.status === 'scanned') {
+      $('loginQrStatus').textContent = '手机已扫描，请在手机上核对浏览器信息并确认登录';
+    } else if (res.status === 'approved') {
+      $('loginQrStatus').textContent = '手机已确认，正在完成登录…';
+    } else {
+      $('loginQrStatus').textContent = '请用已登录的账号保险箱 App 扫描二维码';
+    }
+  } catch (err) {
+    if (!q.active) return;
+    const msg = err.message || '轮询失败';
+    if (/无法连接|网络|加载失败|Failed to fetch|NetworkError|network/i.test(msg)) {
+      $('loginQrStatus').textContent = '网络波动，正在重试…';
+    } else {
+      stopQrLoginFlow(false);
+      $('loginQrFrame').classList.add('is-expired');
+      $('loginQrStatus').textContent = msg;
+      $('loginQrCountdown').textContent = '';
+      $('loginQrRefreshBtn').disabled = false;
+    }
+  } finally {
+    q.polling = false;
+  }
+}
+
+async function startQrLogin() {
+  stopQrLoginFlow(true);
+  const q = state.qrLogin;
+  const seq = q.seq;
+  $('loginQrError').classList.add('hidden');
+  $('loginQrFrame').classList.remove('is-expired');
+  $('loginQrStatus').textContent = '正在生成登录二维码…';
+  $('loginQrRefreshBtn').disabled = true;
+  try {
+    const res = await apiFetch('/api/qr-login/create', {
+      method: 'POST',
+      body: JSON.stringify({}),
+      skipAuthRedirect: true,
+    });
+    if (q.seq !== seq || $('loginQrPane').classList.contains('hidden')) return;
+    if (!res || !res.qr_token || !res.poll_secret) throw new Error('服务器未返回有效的登录二维码');
+    q.qrToken = res.qr_token;
+    q.pollSecret = res.poll_secret;
+    q.expiresAt = Number(res.expires_at) || (Date.now() + 90 * 1000);
+    q.active = true;
+    renderQrToImage($('loginQrImg'), res.qr_token);
+    $('loginQrStatus').textContent = '请用已登录的账号保险箱 App 扫描二维码';
+    updateLoginQrCountdown();
+    const interval = Math.max(1500, Number(res.poll_interval_ms) || 2000);
+    q.pollTimer = setInterval(pollQrLoginOnce, interval);
+    q.countdownTimer = setInterval(updateLoginQrCountdown, 250);
+    pollQrLoginOnce();
+  } catch (err) {
+    if (q.seq !== seq) return;
+    $('loginQrStatus').textContent = '生成登录二维码失败';
+    const box = $('loginQrError');
+    box.textContent = err.message || '生成登录二维码失败，请稍后重试';
+    box.classList.remove('hidden');
+  } finally {
+    if (q.seq === seq) $('loginQrRefreshBtn').disabled = false;
+  }
+}
+
+$('loginTabPassword').addEventListener('click', () => switchLoginTab('password'));
+$('loginTabQr').addEventListener('click', () => switchLoginTab('qr'));
+$('loginQrRefreshBtn').addEventListener('click', startQrLogin);
+
+/* ---------- 安全设置：双端已登录设备列表 ---------- */
+function formatSessionTime(ms) {
+  if (!ms) return '—';
+  return new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+async function revokeSession(sessionId, isCurrent) {
+  if (!sessionId) return;
+  try {
+    const res = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' });
+    if (res.current || isCurrent) {
+      await lockVault('当前设备已退出登录');
+      return;
+    }
+    toast('已退出该设备');
+    await loadSessionsList();
+  } catch (err) {
+    toast(err.message || '退出设备失败', 'error');
+  }
+}
+
+async function loadSessionsList() {
+  const box = $('sessionsList');
+  if (!box) return;
+  box.replaceChildren(el('div', 'sessions-empty', '正在读取已登录设备…'));
+  try {
+    const data = await apiFetch('/api/sessions');
+    const sessions = data.sessions || [];
+    box.replaceChildren();
+    if (sessions.length === 0) {
+      box.appendChild(el('div', 'sessions-empty', '暂无已登录设备'));
+      return;
+    }
+    for (const s of sessions) {
+      const row = el('div', 'session-row');
+      const main = el('div', 'session-main');
+      const name = el('div', 'session-name');
+      const label = s.deviceName || (s.type === 'web' ? '网页浏览器' : 'Android 设备');
+      const nameText = el('span', 'tx', label);
+      nameText.title = label;
+      name.appendChild(nameText);
+      if (s.current) {
+        name.appendChild(el('span', 'session-badge is-current', '当前设备'));
+      } else {
+        name.appendChild(el('span', 'session-badge', s.type === 'web' ? '网页' : '手机 App'));
+      }
+      const metaText = (s.type === 'web'
+        ? (s.browser || '未知浏览器') + ' · ' + (s.os || '未知系统') + ' · IP ' + (s.ipMasked || '未知')
+        : '账号保险箱 App · Android') + ' · 最近活跃 ' + formatSessionTime(s.lastActiveAt);
+      main.append(name, el('div', 'session-meta', metaText));
+      const btn = el('button', 'btn sm session-revoke', '退出');
+      btn.type = 'button';
+      btn.addEventListener('click', () => revokeSession(s.id, Boolean(s.current)));
+      row.append(main, btn);
+      box.appendChild(row);
+    }
+  } catch (err) {
+    box.replaceChildren(el('div', 'sessions-empty', err.message || '读取已登录设备失败'));
+  }
+}
+$('refreshSessionsBtn').addEventListener('click', loadSessionsList);
 
 /* ---------- 备份 ---------- */
 $('backupModalBtn').addEventListener('click', () => {
@@ -9549,6 +10715,15 @@ export default {
         return handleExchangeMobilePairCode(request, env);
       }
 
+      // 手机扫码登录网页：创建/轮询发生在登录前，同源校验 + IP 限流保护，不要求 Cookie
+      if (pathname === '/api/qr-login/create' && method === 'POST') {
+        return handleCreateQrLogin(request, env);
+      }
+
+      if (pathname === '/api/qr-login/poll' && method === 'POST') {
+        return handlePollQrLogin(request, env);
+      }
+
       // 5. 鉴权：显式携带 Authorization 时只认 Bearer；否则沿用网页端 Cookie 会话
       let mobileAuth = null;
       let session = null;
@@ -9640,6 +10815,32 @@ export default {
           return handleCreateMobilePairCode(request, env);
         }
 
+        // App 扫网页登录码：只接受 Bearer 移动端会话
+        if (pathname === '/api/qr-login/inspect' && method === 'POST') {
+          if (!mobileAuth) {
+            return jsonResponse({ error: '该操作仅允许已登录的 App 设备执行' }, 403);
+          }
+          return handleInspectQrLogin(request, env, mobileAuth);
+        }
+
+        if (pathname === '/api/qr-login/approve' && method === 'POST') {
+          if (!mobileAuth) {
+            return jsonResponse({ error: '该操作仅允许已登录的 App 设备执行' }, 403);
+          }
+          return handleApproveQrLogin(request, env, mobileAuth);
+        }
+
+        // 双端统一的已登录会话列表（网页浏览器 + 移动 App）
+        if (pathname === '/api/sessions' && method === 'GET') {
+          return handleListSessions(env, session, mobileAuth);
+        }
+
+        // 按会话 ID 清退单个网页或移动设备
+        const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+        if (sessionMatch && method === 'DELETE') {
+          return handleDeleteSessionById(sessionMatch[1], env, session, mobileAuth);
+        }
+
         if (pathname === '/api/sessions/revoke-all' && method === 'POST') {
           return handleRevokeAllSessions(env);
         }
@@ -9654,7 +10855,18 @@ export default {
 
         // 账号接口
         if (pathname === '/api/accounts' && method === 'GET') {
-          return handleListAccounts(env);
+          return handleListAccounts(env, {
+            paginated:
+              url.searchParams.has('limit') ||
+              url.searchParams.has('offset') ||
+              url.searchParams.has('group') ||
+              url.searchParams.has('q'),
+            limit: Number(url.searchParams.get('limit')) || 40,
+            offset: Number(url.searchParams.get('offset')) || 0,
+            group: url.searchParams.get('group') || '',
+            q: url.searchParams.get('q') || '',
+            sort: url.searchParams.get('sort') || 'updated',
+          });
         }
 
         if (pathname === '/api/accounts' && method === 'POST') {

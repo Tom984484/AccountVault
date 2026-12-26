@@ -23,17 +23,35 @@
       </div>
       <h1 class="login-title">账号保险箱</h1>
 
-      <div id="loginError" class="notice danger hidden" role="alert"></div>
-
-      <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
-      <div class="block">
-        <label class="label" for="adminPassword">管理员密码</label>
-        <div class="input-wrap">
-          <input id="adminPassword" name="password" class="input" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required />
-          <button type="button" class="icon-btn in-input" id="toggleLoginPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
-        </div>
+      <div class="login-tabs" role="tablist" aria-label="登录方式">
+        <button id="loginTabPassword" class="login-tab" type="button" role="tab" aria-selected="true" aria-controls="loginPasswordPane">主密码登录</button>
+        <button id="loginTabQr" class="login-tab" type="button" role="tab" aria-selected="false" aria-controls="loginQrPane">手机扫码登录</button>
       </div>
-      <button id="loginSubmitBtn" class="btn primary block" type="submit">解锁</button>
+
+      <div id="loginPasswordPane" role="tabpanel" aria-labelledby="loginTabPassword">
+        <div id="loginError" class="notice danger hidden" role="alert"></div>
+
+        <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+        <div class="block">
+          <label class="label" for="adminPassword">管理员密码</label>
+          <div class="input-wrap">
+            <input id="adminPassword" name="password" class="input" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required />
+            <button type="button" class="icon-btn in-input" id="toggleLoginPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
+          </div>
+        </div>
+        <button id="loginSubmitBtn" class="btn primary block" type="submit">解锁</button>
+      </div>
+
+      <div id="loginQrPane" class="hidden" role="tabpanel" aria-labelledby="loginTabQr">
+        <div id="loginQrError" class="notice danger hidden" role="alert"></div>
+        <div id="loginQrFrame" class="login-qr-frame">
+          <img id="loginQrImg" class="login-qr-img" alt="手机扫码登录二维码" width="220" height="220" />
+        </div>
+        <p id="loginQrStatus" class="login-qr-status" aria-live="polite">正在生成登录二维码…</p>
+        <p id="loginQrCountdown" class="login-qr-countdown" aria-live="polite"></p>
+        <p class="hint">打开已登录的「账号保险箱」App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
+        <button id="loginQrRefreshBtn" class="btn block mt-10" type="button">刷新二维码</button>
+      </div>
     </form>
   </section>
 
@@ -84,12 +102,14 @@
               <input id="searchInput" class="input" type="search" placeholder="搜索账号、邮箱或标签" aria-label="搜索账号" />
               <span class="kbd">/</span>
             </div>
-            <select id="sortSelect" class="select" aria-label="排序方式">
-              <option value="updated">最近更新</option>
-              <option value="name">按名称</option>
-              <option value="created">创建时间</option>
-            </select>
-            <div class="seg" role="group" aria-label="视图">
+            <div id="sortWrap">
+              <select id="sortSelect" class="select" aria-label="排序方式">
+                <option value="updated">最近更新</option>
+                <option value="name">按名称</option>
+                <option value="created">创建时间</option>
+              </select>
+            </div>
+            <div id="viewSeg" class="seg" role="group" aria-label="视图">
               <button id="viewListBtn" class="seg-btn" type="button" aria-pressed="true">列表</button>
               <button id="viewCardsBtn" class="seg-btn" type="button" aria-pressed="false">卡片</button>
             </div>
@@ -382,6 +402,15 @@
           <span class="label">绑定手机</span>
           <p class="hint mt-0">生成 60 秒有效的一次性二维码，用 Android App 扫码即可绑定，不必在手机上输入管理员密码。</p>
           <button id="pairPhoneBtn" type="button" class="btn mt-10">绑定手机</button>
+        </div>
+        <div class="divider"></div>
+        <div class="block">
+          <div class="sessions-head">
+            <span class="label">已登录设备</span>
+            <button id="refreshSessionsBtn" type="button" class="btn sm">刷新</button>
+          </div>
+          <p class="hint mt-0">网页端与 App 端都可以查看并逐个清退已登录的浏览器和手机；清退当前设备会立即退出登录。</p>
+          <div id="sessionsList" class="sessions-list" aria-live="polite"></div>
         </div>
         <div class="divider"></div>
         <div class="block">

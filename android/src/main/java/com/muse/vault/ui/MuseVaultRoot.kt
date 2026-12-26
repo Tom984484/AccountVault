@@ -102,7 +102,7 @@ private fun SplashScreen() {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             BrandMark(size = 58.dp)
             Spacer(Modifier.height(16.dp))
-            Text("Muse 保险箱", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
+            Text("账号保险箱", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
             Spacer(Modifier.height(6.dp))
             Text(
                 "正在恢复加密会话…",

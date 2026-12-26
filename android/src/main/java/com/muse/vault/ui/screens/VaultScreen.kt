@@ -18,7 +18,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -59,59 +61,90 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.muse.vault.core.AccountMeta
 import com.muse.vault.core.GroupFilter
+import com.muse.vault.core.QrScanner
 import com.muse.vault.core.SortMode
 import com.muse.vault.core.ViewMode
+import com.muse.vault.core.WebLoginApproval
 import com.muse.vault.core.resolve
 import com.muse.vault.ui.VaultViewModel
 import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.theme.LocalMuseColors
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VaultScreen(viewModel: VaultViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val colors = LocalMuseColors.current
+    val context = LocalContext.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
 
     var menuExpanded by remember { mutableStateOf(false) }
     var selectedAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var showEditor by remember { mutableStateOf(false) }
-    var editingAccountId by remember { mutableStateOf<String?>(null) }
+    var editingAccount by remember { mutableStateOf<AccountMeta?>(null) }
     var showTags by remember { mutableStateOf(false) }
     var showAppearance by remember { mutableStateOf(false) }
     var showSecurity by remember { mutableStateOf(false) }
     var showBackup by remember { mutableStateOf(false) }
     var showTextTransfer by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
+    var pendingWebLogin by remember { mutableStateOf<WebLoginApproval?>(null) }
 
-    val visibleAccounts = remember(
-        state.accounts,
-        state.group,
-        state.searchQuery,
-        state.sortMode,
-    ) { viewModel.visibleAccounts() }
+    val visibleAccounts = state.accounts
+    val headerCount = if (state.group is GroupFilter.Overview) state.summaryTotal else state.totalFiltered
     val selectedAccount = selectedAccountId?.let { id -> state.accounts.firstOrNull { it.id == id } }
-    val editingAccount = editingAccountId?.let { id -> state.accounts.firstOrNull { it.id == id } }
 
     LaunchedEffect(state.accounts, selectedAccountId) {
         if (selectedAccountId != null && state.accounts.none { it.id == selectedAccountId }) {
             selectedAccountId = null
         }
     }
-    LaunchedEffect(state.group) {
-        if (state.group is GroupFilter.All) showTextTransfer = false
+    LaunchedEffect(state.group, state.searchQuery, state.sortMode) {
+        if (state.group !is GroupFilter.Tag && state.group !is GroupFilter.Untagged) {
+            showTextTransfer = false
+        }
+        if (listState.firstVisibleItemIndex > 0) listState.scrollToItem(0)
+        if (gridState.firstVisibleItemIndex > 0) gridState.scrollToItem(0)
+    }
+
+    // 无感分页：距离当前已加载列表末尾只剩 5 条时静默预取下一页，不显示网页端那种分页条。
+    LaunchedEffect(listState, state.group, state.hasMore, state.loadingMore, state.accounts.size) {
+        if (state.group is GroupFilter.Overview || !state.hasMore) return@LaunchedEffect
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .distinctUntilChanged()
+            .collect { lastVisible ->
+                if (lastVisible >= state.accounts.size - 5 && state.hasMore && !state.loadingMore) {
+                    viewModel.loadMore()
+                }
+            }
+    }
+    LaunchedEffect(gridState, state.group, state.hasMore, state.loadingMore, state.accounts.size) {
+        if (state.group is GroupFilter.Overview || !state.hasMore) return@LaunchedEffect
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .distinctUntilChanged()
+            .collect { lastVisible ->
+                if (lastVisible >= state.accounts.size - 5 && state.hasMore && !state.loadingMore) {
+                    viewModel.loadMore()
+                }
+            }
     }
 
     val closeDrawerThen: (() -> Unit) -> Unit = { action ->
@@ -134,6 +167,20 @@ fun VaultScreen(viewModel: VaultViewModel) {
                 onOpenAppearance = { closeDrawerThen { showAppearance = true } },
                 onOpenSecurity = { closeDrawerThen { showSecurity = true } },
                 onOpenBackup = { closeDrawerThen { showBackup = true } },
+                onScanWebLogin = {
+                    closeDrawerThen {
+                        QrScanner.scan(
+                            context = context,
+                            onResult = { raw ->
+                                viewModel.inspectWebLogin(raw) { result ->
+                                    result.onSuccess { pendingWebLogin = it }
+                                        .onFailure { viewModel.onQrScanError(it.message ?: "这不是有效的网页登录二维码") }
+                                }
+                            },
+                            onError = { viewModel.onQrScanError(it) },
+                        )
+                    }
+                },
                 onLogout = { closeDrawerThen { showLogoutConfirm = true } },
             )
         },
@@ -153,7 +200,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                 )
                             } else {
                                 Text(
-                                    text = "${state.group.title()} · ${visibleAccounts.size}",
+                                    text = "${state.group.title()} · $headerCount",
                                     style = MaterialTheme.typography.titleLarge,
                                     color = colors.textPrimary,
                                     maxLines = 1,
@@ -198,48 +245,51 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                         onDismissRequest = { menuExpanded = false },
                                         containerColor = colors.card,
                                     ) {
-                                        SortMode.entries.forEach { mode ->
+                                        if (state.group !is GroupFilter.Overview) {
+                                            SortMode.entries.forEach { mode ->
+                                                DropdownMenuItem(
+                                                    text = { Text(mode.label) },
+                                                    leadingIcon = if (state.sortMode == mode) {
+                                                        {
+                                                            Icon(
+                                                                Icons.Outlined.Check,
+                                                                contentDescription = null,
+                                                                tint = colors.accent,
+                                                                modifier = Modifier.size(18.dp),
+                                                            )
+                                                        }
+                                                    } else null,
+                                                    onClick = {
+                                                        viewModel.setSortMode(mode)
+                                                        menuExpanded = false
+                                                    },
+                                                )
+                                            }
+                                            HorizontalDivider(color = colors.border)
                                             DropdownMenuItem(
-                                                text = { Text(mode.label) },
-                                                leadingIcon = if (state.sortMode == mode) {
-                                                    {
-                                                        Icon(
-                                                            Icons.Outlined.Check,
-                                                            contentDescription = null,
-                                                            tint = colors.accent,
-                                                            modifier = Modifier.size(18.dp),
-                                                        )
-                                                    }
-                                                } else null,
+                                                text = {
+                                                    Text(
+                                                        if (state.viewMode == ViewMode.List) "切换为卡片视图"
+                                                        else "切换为列表视图"
+                                                    )
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = if (state.viewMode == ViewMode.List) Icons.Outlined.GridView else Icons.Outlined.ViewList,
+                                                        contentDescription = null,
+                                                        tint = colors.textSecondary,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                },
                                                 onClick = {
-                                                    viewModel.setSortMode(mode)
+                                                    viewModel.setViewMode(
+                                                        if (state.viewMode == ViewMode.List) ViewMode.Cards else ViewMode.List
+                                                    )
                                                     menuExpanded = false
                                                 },
                                             )
+                                            HorizontalDivider(color = colors.border)
                                         }
-                                        HorizontalDivider(color = colors.border)
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    if (state.viewMode == ViewMode.List) "切换为卡片视图"
-                                                    else "切换为列表视图"
-                                                )
-                                            },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = if (state.viewMode == ViewMode.List) Icons.Outlined.GridView else Icons.Outlined.ViewList,
-                                                    contentDescription = null,
-                                                    tint = colors.textSecondary,
-                                                    modifier = Modifier.size(18.dp),
-                                                )
-                                            },
-                                            onClick = {
-                                                viewModel.setViewMode(
-                                                    if (state.viewMode == ViewMode.List) ViewMode.Cards else ViewMode.List
-                                                )
-                                                menuExpanded = false
-                                            },
-                                        )
                                         DropdownMenuItem(
                                             text = { Text("刷新") },
                                             leadingIcon = {
@@ -255,7 +305,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                                 viewModel.refresh()
                                             },
                                         )
-                                        if (state.group !is GroupFilter.All) {
+                                        if (state.group is GroupFilter.Tag || state.group is GroupFilter.Untagged) {
                                             HorizontalDivider(color = colors.border)
                                             DropdownMenuItem(
                                                 text = { Text("导入与导出") },
@@ -299,7 +349,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
             floatingActionButton = {
                 FloatingActionButton(
                     onClick = {
-                        editingAccountId = null
+                        editingAccount = null
                         showEditor = true
                     },
                     containerColor = colors.accent,
@@ -316,15 +366,31 @@ fun VaultScreen(viewModel: VaultViewModel) {
                     .padding(innerPadding),
             ) {
                 when {
-                    state.loading && state.accounts.isEmpty() -> {
-                        Column(
-                            modifier = Modifier.align(Alignment.Center),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            CircularProgressIndicator(color = colors.accent, strokeWidth = 2.5.dp)
-                            Spacer(Modifier.height(12.dp))
-                            Text("正在解密你的账号…", color = colors.textSecondary, style = MaterialTheme.typography.bodySmall)
+                    state.group is GroupFilter.Overview -> {
+                        if (state.loading && state.accounts.isEmpty()) {
+                            AccountLoadingState(
+                                text = "正在整理账号总览…",
+                                modifier = Modifier.align(Alignment.Center),
+                            )
+                        } else {
+                            OverviewContent(
+                                state = state,
+                                onAddAccount = {
+                                    editingAccount = null
+                                    showEditor = true
+                                },
+                                onOpenTags = { showTags = true },
+                                onSelectGroup = viewModel::selectGroup,
+                                onOpenAccount = { account -> selectedAccountId = account.id },
+                                onViewAll = { viewModel.selectGroup(GroupFilter.All) },
+                            )
                         }
+                    }
+                    state.loading && state.accounts.isEmpty() -> {
+                        AccountLoadingState(
+                            text = "正在解密你的账号…",
+                            modifier = Modifier.align(Alignment.Center),
+                        )
                     }
                     visibleAccounts.isEmpty() -> {
                         EmptyVaultState(
@@ -336,6 +402,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
                     state.viewMode == ViewMode.List -> {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
+                            state = listState,
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -349,12 +416,16 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                     onCopyPassword = { viewModel.copyPassword(account.id) },
                                 )
                             }
+                            if (state.loadingMore) {
+                                item(key = "loading-more") { ListLoadingFooter() }
+                            }
                         }
                     }
                     else -> {
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(1),
                             modifier = Modifier.fillMaxSize(),
+                            state = gridState,
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
@@ -367,6 +438,9 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                     onCopyTotp = { viewModel.copyTotp(account.id) },
                                     onCopyPassword = { viewModel.copyPassword(account.id) },
                                 )
+                            }
+                            if (state.loadingMore) {
+                                item(key = "loading-more") { ListLoadingFooter() }
                             }
                         }
                     }
@@ -386,7 +460,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
             onEdit = {
                 viewModel.hideSecret(selectedAccount.id)
                 selectedAccountId = null
-                editingAccountId = selectedAccount.id
+                            editingAccount = selectedAccount
                 showEditor = true
             },
             onDeleted = {
@@ -418,8 +492,20 @@ fun VaultScreen(viewModel: VaultViewModel) {
     if (showBackup) {
         BackupSheet(viewModel = viewModel, onDismiss = { showBackup = false })
     }
-    if (showTextTransfer && state.group !is GroupFilter.All) {
+    if (showTextTransfer && (state.group is GroupFilter.Tag || state.group is GroupFilter.Untagged)) {
         TextTransferSheet(viewModel = viewModel, group = state.group, onDismiss = { showTextTransfer = false })
+    }
+
+    pendingWebLogin?.let { approval ->
+        WebLoginApprovalDialog(
+            approval = approval,
+            viewModel = viewModel,
+            onDismiss = { pendingWebLogin = null },
+            onApproved = {
+                pendingWebLogin = null
+                viewModel.onQrScanError("已确认登录网页，浏览器将自动进入账号保险箱")
+            },
+        )
     }
 
     if (showLogoutConfirm) {
@@ -445,6 +531,43 @@ fun VaultScreen(viewModel: VaultViewModel) {
                     Text("取消", color = colors.textSecondary)
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun AccountLoadingState(text: String, modifier: Modifier = Modifier) {
+    val colors = LocalMuseColors.current
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CircularProgressIndicator(color = colors.accent, strokeWidth = 2.5.dp)
+        Spacer(Modifier.height(12.dp))
+        Text(text, color = colors.textSecondary, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun ListLoadingFooter() {
+    val colors = LocalMuseColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(16.dp),
+            color = colors.accent,
+            strokeWidth = 2.dp,
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = "正在加载更多…",
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.textSecondary,
         )
     }
 }
@@ -538,7 +661,7 @@ private fun EmptyVaultState(
         Text(
             text = when {
                 searchActive -> "没有匹配的账号"
-                group is GroupFilter.All -> "保险箱还是空的"
+                group is GroupFilter.All || group is GroupFilter.Overview -> "保险箱还是空的"
                 else -> "这个分组里还没有账号"
             },
             style = MaterialTheme.typography.titleMedium,

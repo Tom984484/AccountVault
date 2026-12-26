@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -230,6 +231,15 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     state.devices.forEach { device ->
+                        val isWeb = device.type == "web"
+                        val displayName = if (isWeb) {
+                            listOf(device.browser, device.os)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" · ")
+                                .ifBlank { device.deviceName.ifBlank { "网页浏览器" } }
+                        } else {
+                            device.deviceName.ifBlank { "Android 设备" }
+                        }
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(15.dp),
@@ -241,7 +251,7 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
-                                    Icons.Outlined.PhoneAndroid,
+                                    if (isWeb) Icons.Outlined.Computer else Icons.Outlined.PhoneAndroid,
                                     contentDescription = null,
                                     tint = if (device.current) colors.accent else colors.textSecondary,
                                     modifier = Modifier.size(22.dp),
@@ -250,7 +260,7 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
-                                            text = device.deviceName.ifBlank { "Android 设备" },
+                                            text = displayName,
                                             style = MaterialTheme.typography.titleMedium,
                                             color = colors.textPrimary,
                                             maxLines = 1,
@@ -260,37 +270,45 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                         if (device.current) {
                                             Spacer(Modifier.width(6.dp))
                                             MuseTagPill(text = "当前设备", highlighted = true)
+                                        } else {
+                                            Spacer(Modifier.width(6.dp))
+                                            MuseTagPill(text = if (isWeb) "网页" else "手机 App")
                                         }
                                     }
                                     Spacer(Modifier.height(2.dp))
                                     Text(
-                                        text = "最近活跃 ${formatDateTime(device.lastActiveAt)}",
+                                        text = if (isWeb && device.ipMasked.isNotBlank() && device.ipMasked != "—") {
+                                            "IP ${device.ipMasked} · 最近活跃 ${formatDateTime(device.lastActiveAt)}"
+                                        } else {
+                                            "最近活跃 ${formatDateTime(device.lastActiveAt)}"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.textSecondary,
                                     )
                                     Text(
-                                        text = "刷新令牌到期 ${formatDate(device.expiresAt)}",
+                                        text = if (isWeb) "会话到期 ${formatDate(device.expiresAt)}"
+                                        else "刷新令牌到期 ${formatDate(device.expiresAt)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.textSecondary,
                                     )
                                 }
                                 TextButton(
                                     onClick = {
-                                        if (device.deviceId.isNotBlank()) {
+                                        if (device.id.isNotBlank()) {
                                             revokeError = null
                                             revokeNotice = null
                                             scope.launch {
-                                                val result = viewModel.revokeDevice(device.deviceId)
+                                                val result = viewModel.revokeDevice(device.id)
                                                 result.onFailure { revokeError = it.message ?: "撤销设备失败" }
                                                 result.onSuccess { response ->
-                                                    if (response.currentDevice != true) {
-                                                        revokeNotice = "已退出「${device.deviceName}」并撤销其令牌"
+                                                    if (response.current != true && response.currentDevice != true) {
+                                                        revokeNotice = "已退出「$displayName」并撤销其登录态"
                                                     }
                                                 }
                                             }
                                         }
                                     },
-                                    enabled = device.deviceId.isNotBlank(),
+                                    enabled = device.id.isNotBlank(),
                                 ) {
                                     Text("退出", color = colors.danger)
                                 }
@@ -302,7 +320,7 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
 
             Spacer(Modifier.height(16.dp))
             NoticeBox(
-                text = "设备令牌使用独立 Bearer 认证，不依赖浏览器 Cookie。修改 ADMIN_PASSWORD / ENCRYPTION_KEY，或在网页端撤销全部会话后，所有移动端令牌立即失效。",
+                text = "网页浏览器会话与移动端 Bearer 令牌都能在此单独清退；修改 ADMIN_PASSWORD / ENCRYPTION_KEY，或在网页端撤销全部会话后，所有登录态立即失效。",
                 danger = false,
             )
         }

@@ -53,8 +53,7 @@ jobs:
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
           test -s "$RUNNER_TEMP/release.keystore"
 
-      - name: Build signed Release APK
-        if: env.HAS_SIGNING == 'true'
+      - name: Build Release APK
         env:
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -70,14 +69,17 @@ jobs:
           SAFE_REF="${GITHUB_REF_NAME//\//-}"
           DEBUG_APK="$(find android/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)"
           test -n "$DEBUG_APK"
-          cp "$DEBUG_APK" "dist/MuseVault-${SAFE_REF}-debug.apk"
+          cp "$DEBUG_APK" "dist/AccountVault-${SAFE_REF}-debug.apk"
 
           if [[ "${HAS_SIGNING}" == "true" ]]; then
             RELEASE_APK="$(find android/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
             test -n "$RELEASE_APK"
-            cp "$RELEASE_APK" "dist/MuseVault-${SAFE_REF}-release.apk"
+            cp "$RELEASE_APK" "dist/AccountVault-${SAFE_REF}-release.apk"
           else
-            echo "Signing secrets are not configured; skipping the signed Release APK."
+            RELEASE_APK="$(find android/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+            test -n "$RELEASE_APK"
+            cp "$RELEASE_APK" "dist/AccountVault-${SAFE_REF}-release-unsigned.apk"
+            echo "Signing secrets are not configured; the release APK is unsigned and not installable."
           fi
 
           ls -lh dist
@@ -85,7 +87,7 @@ jobs:
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MuseVault-APK-run-${{ github.run_number }}
+          name: AccountVault-APK-run-${{ github.run_number }}
           path: dist/*.apk
           if-no-files-found: error
           retention-days: 30

@@ -24,7 +24,13 @@ interface MobileAuthApi {
 /** 业务接口：由 AuthInterceptor 注入 Bearer，并由 TokenAuthenticator 自动刷新。 */
 interface VaultApi {
     @GET("api/accounts")
-    suspend fun getAccounts(): AccountsResponse
+    suspend fun getAccounts(
+        @Query("limit") limit: Int = 40,
+        @Query("offset") offset: Int = 0,
+        @Query("group") group: String? = null,
+        @Query("q") q: String? = null,
+        @Query("sort") sort: String = "updated",
+    ): AccountsResponse
 
     @POST("api/accounts")
     suspend fun createAccount(@Body body: AccountWriteRequest): AccountResponse
@@ -74,6 +80,18 @@ interface VaultApi {
 
     @DELETE("api/mobile/devices/{deviceId}")
     suspend fun deleteDevice(@Path("deviceId") deviceId: String): SimpleResponse
+
+    @GET("api/sessions")
+    suspend fun getSessions(): SessionsResponse
+
+    @DELETE("api/sessions/{id}")
+    suspend fun deleteSession(@Path("id") id: String): SimpleResponse
+
+    @POST("api/qr-login/inspect")
+    suspend fun inspectQrLogin(@Body body: QrLoginTokenRequest): QrLoginInspectResponse
+
+    @POST("api/qr-login/approve")
+    suspend fun approveQrLogin(@Body body: QrLoginApproveRequest): QrLoginApproveResponse
 
     @POST("api/mobile/logout")
     suspend fun logout(): SimpleResponse

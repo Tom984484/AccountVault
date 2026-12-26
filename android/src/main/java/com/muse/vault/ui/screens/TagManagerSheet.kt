@@ -220,9 +220,8 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                 )
             } else {
                 state.tags.forEachIndexed { index, tag ->
-                    val count = state.accounts.count { account ->
-                        account.tags.any { it.equals(tag, ignoreCase = true) }
-                    }
+                    val count = state.tagCounts
+                        .firstOrNull { it.name.equals(tag, ignoreCase = true) }?.count ?: 0
                     if (index > 0) MuseDivider()
                     if (renamingTag.equals(tag, ignoreCase = true)) {
                         Row(

@@ -60,6 +60,7 @@ data class SimpleResponse(
     val message: String? = null,
     val deviceId: String? = null,
     val currentDevice: Boolean? = null,
+    val current: Boolean? = null,
 )
 
 @Serializable
@@ -106,6 +107,24 @@ data class AccountsResponse(
     val decryptFailedCount: Int = 0,
     val legacyV1Count: Int = 0,
     val serverNow: Long = 0,
+    val total: Int? = null,
+    val hasMore: Boolean = false,
+    val nextOffset: Int = 0,
+    val summary: AccountsSummary = AccountsSummary(),
+)
+
+@Serializable
+data class AccountsSummary(
+    val total: Int = 0,
+    val withTotp: Int = 0,
+    val untagged: Int = 0,
+    val tagCounts: List<TagCountDto> = emptyList(),
+)
+
+@Serializable
+data class TagCountDto(
+    val name: String = "",
+    val count: Int = 0,
 )
 
 @Serializable
@@ -219,6 +238,70 @@ data class BackupImportResponse(
     val overwritten: Int = 0,
 )
 
+/* ==================== 双端设备 / 扫码登录网页 DTO ==================== */
+
+@Serializable
+data class SessionDto(
+    val id: String = "",
+    val type: String = "",
+    val deviceName: String = "",
+    val browser: String = "",
+    val os: String = "",
+    val ipMasked: String = "",
+    val createdAt: Long = 0,
+    val lastActiveAt: Long = 0,
+    val expiresAt: Long = 0,
+    val current: Boolean = false,
+)
+
+@Serializable
+data class SessionsResponse(
+    val ok: Boolean = false,
+    val sessions: List<SessionDto> = emptyList(),
+    val serverNow: Long = 0,
+)
+
+@Serializable
+data class QrLoginTokenRequest(
+    @SerialName("qr_token") val qrToken: String,
+)
+
+@Serializable
+data class QrLoginApproveRequest(
+    @SerialName("qr_token") val qrToken: String,
+    val confirm: Boolean = true,
+)
+
+@Serializable
+data class QrLoginInspectResponse(
+    val ok: Boolean = false,
+    val state: String = "",
+    val browser: String = "",
+    val os: String = "",
+    @SerialName("ip_masked") val ipMasked: String = "",
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("scanned_at") val scannedAt: Long = 0L,
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+    @SerialName("device_name") val deviceName: String = "",
+)
+
+@Serializable
+data class QrLoginApproveResponse(
+    val ok: Boolean = false,
+    val status: String = "",
+    @SerialName("expires_at") val expiresAt: Long = 0L,
+)
+
+data class WebLoginApproval(
+    val qrToken: String,
+    val browser: String,
+    val os: String,
+    val ipMasked: String,
+    val createdAt: Long,
+    val scannedAt: Long,
+    val expiresAt: Long,
+)
+
 /* ==================== 界面状态模型 ==================== */
 
 sealed interface AuthState {
@@ -228,17 +311,20 @@ sealed interface AuthState {
 }
 
 sealed interface GroupFilter {
+    data object Overview : GroupFilter
     data object All : GroupFilter
     data object Untagged : GroupFilter
     data class Tag(val name: String) : GroupFilter
 
     fun title(): String = when (this) {
+        Overview -> "账号总览"
         All -> "全部账号"
         Untagged -> "未分组"
         is Tag -> name
     }
 
     fun apiTag(): String? = when (this) {
+        Overview -> null
         All -> null
         Untagged -> "__UNTAGGED__"
         is Tag -> name
@@ -302,17 +388,25 @@ data class LoginUiState(
 data class VaultUiState(
     val accounts: List<AccountMeta> = emptyList(),
     val tags: List<String> = emptyList(),
-    val group: GroupFilter = GroupFilter.All,
+    val group: GroupFilter = GroupFilter.Overview,
     val searchQuery: String = "",
     val searchExpanded: Boolean = false,
     val viewMode: ViewMode = ViewMode.List,
     val sortMode: SortMode = SortMode.UpdatedDesc,
     val loading: Boolean = false,
     val refreshing: Boolean = false,
+    val loadingMore: Boolean = false,
+    val hasMore: Boolean = false,
+    val nextOffset: Int = 0,
+    val totalFiltered: Int = 0,
+    val summaryTotal: Int = 0,
+    val summaryWithTotp: Int = 0,
+    val summaryUntagged: Int = 0,
+    val tagCounts: List<TagCountDto> = emptyList(),
     val totp: Map<String, LiveTotp> = emptyMap(),
     val tickElapsedMs: Long = 0L,
     val revealed: Map<String, RevealedSecret> = emptyMap(),
-    val devices: List<DeviceDto> = emptyList(),
+    val devices: List<SessionDto> = emptyList(),
     val devicesLoading: Boolean = false,
     val currentDeviceId: String = "",
     val currentDeviceName: String = "",

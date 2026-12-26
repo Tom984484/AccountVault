@@ -126,7 +126,7 @@ class MainActivity : FragmentActivity() {
         promptShowing = true
         biometricPrompt.authenticate(
             BiometricPrompt.PromptInfo.Builder()
-                .setTitle("解锁 Muse 保险箱")
+                .setTitle("解锁账号保险箱")
                 .setSubtitle("验证身份后继续查看账号与验证码")
                 .apply {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

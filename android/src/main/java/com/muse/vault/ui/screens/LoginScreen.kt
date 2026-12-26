@@ -124,7 +124,7 @@ fun LoginScreen(viewModel: VaultViewModel) {
                 BrandMark(size = 54.dp)
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    text = "Muse 保险箱",
+                    text = "账号保险箱",
                     style = MaterialTheme.typography.headlineMedium,
                     color = colors.textPrimary,
                 )

@@ -12,6 +12,7 @@ captures/
 *.keystore
 keystore.properties
 android/keystore.properties
+signing/
 
 # Local backend test data
 .dev/*.sqlite
