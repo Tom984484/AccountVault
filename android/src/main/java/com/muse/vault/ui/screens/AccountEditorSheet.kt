@@ -420,15 +420,17 @@ fun AccountEditorSheet(
                             newTagText = ""
                             return@OutlinedButton
                         }
-                        // 与「标签管理」共用同一个 createTag 接口：立即持久化，再勾选显示。
+                        // 先立即显示并选中，再调用与「标签管理」相同的 createTag 接口持久化；失败回滚。
                         tagBusy = true
                         tagError = null
+                        selectedTags = (selectedTags + clean).distinctBy { it.lowercase() }
+                        newTagText = ""
                         scope.launch {
                             val result = viewModel.createTag(clean)
-                            result.onSuccess {
-                                selectedTags = (selectedTags + clean).distinctBy { it.lowercase() }
-                                newTagText = ""
-                            }.onFailure {
+                            result.onFailure {
+                                // 服务端创建失败时回滚选中，避免留下未持久化的假标签
+                                selectedTags = selectedTags.filterNot { it.equals(clean, ignoreCase = true) }
+                                newTagText = clean
                                 tagError = it.message ?: "添加标签失败，请稍后重试"
                             }
                             tagBusy = false
