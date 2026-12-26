@@ -1,0 +1,25 @@
+# Gradle / Android
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+.kotlin/
+captures/
+
+# Signing material — never commit
+*.jks
+*.keystore
+keystore.properties
+android/keystore.properties
+
+# Local backend test data
+.dev/*.sqlite
+.dev/*.sqlite-*
+.dev/.worker-under-test.mjs
+.dev/check-worker.mjs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db

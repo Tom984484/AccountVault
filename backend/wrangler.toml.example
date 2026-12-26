@@ -1,0 +1,16 @@
+# Copy this file to backend/wrangler.toml, fill in the real database_id, then run:
+#   npx wrangler deploy --config backend/wrangler.toml
+# Never commit real secrets (ADMIN_PASSWORD / ENCRYPTION_KEY) to this file.
+
+name = "muse-vault"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "muse-vault-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Set secrets out-of-band instead of putting them in [vars]:
+#   npx wrangler secret put ADMIN_PASSWORD --config backend/wrangler.toml
+#   npx wrangler secret put ENCRYPTION_KEY --config backend/wrangler.toml

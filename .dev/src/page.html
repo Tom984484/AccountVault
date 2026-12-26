@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="system">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>账号保险箱</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="shortcut icon" href="/favicon.ico" />
+  <style nonce="${nonceAttr}">
+/*__STYLE__*/
+  </style>
+</head>
+<body>
+  <!-- 登录 -->
+  <section id="loginView" class="login __LOGIN_HIDDEN__">
+    <form id="loginForm" class="login-card" autocomplete="off">
+      <div class="login-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="11" width="16" height="9" rx="2"></rect>
+          <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
+        </svg>
+      </div>
+      <h1 class="login-title">账号保险箱</h1>
+
+      <div id="loginError" class="notice danger hidden" role="alert"></div>
+
+      <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+      <div class="block">
+        <label class="label" for="adminPassword">管理员密码</label>
+        <div class="input-wrap">
+          <input id="adminPassword" name="password" class="input" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required />
+          <button type="button" class="icon-btn in-input" id="toggleLoginPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
+        </div>
+      </div>
+      <button id="loginSubmitBtn" class="btn primary block" type="submit">解锁</button>
+    </form>
+  </section>
+
+  <!-- 主界面 -->
+  <div id="vaultView" class="vault __VAULT_HIDDEN__">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="9" rx="2"></rect>
+            <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
+          </svg>
+        </div>
+        <div class="brand-name">账号保险箱</div>
+      </div>
+
+      <nav class="nav" id="sideNav" aria-label="分组导航"></nav>
+
+      <div class="side-foot">
+        <button class="foot-btn" id="tagManageBtn" type="button">标签管理</button>
+        <button class="foot-btn" id="themeToggleBtn" type="button">外观：跟随系统</button>
+        <button class="foot-btn" id="settingsModalBtn" type="button">安全设置</button>
+        <button class="foot-btn" id="backupModalBtn" type="button">备份与恢复</button>
+        <button class="foot-btn" id="lockNowBtn" type="button">立即锁定</button>
+        <button class="foot-btn" id="logoutBtn" type="button">退出登录</button>
+      </div>
+      <div class="side-status"><span class="dot" id="clockDot"></span><span id="clockSyncBadge">正在校准时钟…</span></div>
+    </aside>
+
+    <main class="main" id="appMain">
+      <div class="content">
+        <div id="topBar" class="topbar">
+          <div class="head-title">
+            <h1 id="listTitle">全部账号</h1>
+            <div class="head-sub" id="listSub"></div>
+          </div>
+          <div class="topbar-actions">
+            <button id="addAccountBtn" class="btn primary" type="button">新增账号</button>
+            <button id="groupTextIoBtn" class="btn" type="button">导入 / 导出</button>
+            <button id="toggleAllSecretsBtn" class="btn" type="button">全部显示明文</button>
+            <button id="refreshBtn" class="btn" type="button">刷新</button>
+          </div>
+          <div class="topbar-tools">
+            <div class="search" id="searchBox">
+              <span class="search-icon" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+              </span>
+              <input id="searchInput" class="input" type="search" placeholder="搜索账号、邮箱或标签" aria-label="搜索账号" />
+              <span class="kbd">/</span>
+            </div>
+            <select id="sortSelect" class="select" aria-label="排序方式">
+              <option value="updated">最近更新</option>
+              <option value="name">按名称</option>
+              <option value="created">创建时间</option>
+            </select>
+            <div class="seg" role="group" aria-label="视图">
+              <button id="viewListBtn" class="seg-btn" type="button" aria-pressed="true">列表</button>
+              <button id="viewCardsBtn" class="seg-btn" type="button" aria-pressed="false">卡片</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="decryptWarnBanner" class="notice danger hidden" role="alert"></div>
+        <div id="legacyV1Banner" class="notice warn hidden">
+          <span id="legacyV1Text"></span>
+          <button id="upgradeV1Btn" class="btn sm" type="button">升级密文</button>
+        </div>
+        <div id="loadingBanner" class="list hidden" aria-live="polite">
+          <div class="skel"></div><div class="skel"></div><div class="skel"></div>
+        </div>
+
+        <div id="accountsContainer" class="list"></div>
+        <div id="paginationBar" class="pager hidden">
+          <div class="pager-size">
+            <label class="pager-label" for="pageSizeSelect">每页</label>
+            <select id="pageSizeSelect" class="select" aria-label="每页显示多少条">
+              <option value="15">15 条</option>
+              <option value="50">50 条</option>
+              <option value="100">100 条</option>
+            </select>
+          </div>
+          <div class="pager-nav">
+            <button id="prevPageBtn" class="btn sm" type="button">上一页</button>
+            <span class="pager-pos">
+              <span class="pager-label">第</span>
+              <input id="pageJumpInput" class="input pager-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-label="跳转到第几页" title="输入页码后回车跳转" />
+              <span class="pager-total">/ <span id="pageTotalText">1</span> 页</span>
+            </span>
+            <button id="nextPageBtn" class="btn sm" type="button">下一页</button>
+          </div>
+          <div class="pager-info" id="pageInfoText"></div>
+        </div>
+
+        <div id="emptyState" class="empty hidden">
+          <div class="empty-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h10"></path></svg>
+          </div>
+          <h2 id="emptyTitle">这里还没有账号</h2>
+          <p id="emptyDesc"></p>
+          <div class="empty-actions">
+            <button id="emptyAddBtn" class="btn primary" type="button">新增账号</button>
+            <button id="emptyImportBtn" class="btn" type="button">批量导入</button>
+            <button id="emptyWidenBtn" class="btn hidden" type="button">在全部账号中搜索</button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 新增 / 编辑账号 -->
+  <div id="accountModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="modalTitle" class="modal-title">新增账号</h2>
+        <button type="button" class="icon-btn" id="closeModalBtn" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <div id="modalError" class="notice danger hidden" role="alert"></div>
+        <form id="accountForm" autocomplete="off">
+          <input type="hidden" id="editAccountId" />
+          <input type="hidden" id="editAccountVersion" />
+          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+
+          <div class="block">
+            <label class="label" for="fieldAccount">账号<span class="label-opt">和邮箱至少填一项</span></label>
+            <input id="fieldAccount" name="vault-account" class="input" type="text" maxlength="128" autocomplete="off" placeholder="用户名 / 手机号 / 平台账号" />
+          </div>
+
+          <div class="block">
+            <label class="label" for="fieldEmail">邮箱</label>
+            <input id="fieldEmail" name="vault-email" class="input" type="email" maxlength="254" autocomplete="off" placeholder="name@example.com" />
+          </div>
+
+          <div class="block">
+            <label class="label" for="fieldPassword">密码<span class="label-opt" id="pwdOptionalHint">必填</span></label>
+            <div class="input-wrap">
+              <input id="fieldPassword" name="vault-password" class="input mono" type="password" maxlength="512" autocomplete="new-password" placeholder="账号密码" />
+              <button type="button" class="icon-btn in-input" id="toggleModalPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
+            </div>
+            <p id="editPwdHint" class="hint hidden">留空表示不修改原密码。</p>
+          </div>
+
+          <div class="block">
+            <label class="label" for="fieldTotpSecret">2FA 种子<span class="label-opt">可选</span></label>
+            <input id="fieldTotpSecret" name="vault-totp" class="input mono" type="text" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="Base32 种子，或直接粘贴 otpauth:// 链接" />
+            <p id="editSeedHint" class="hint hidden">留空表示保持原有种子不变。</p>
+            <div id="seedManageRow" class="seed-manage hidden">
+              <span id="seedStateText" class="hint inline-hint"></span>
+              <button type="button" class="btn sm" id="clearTotpBtn">清除 2FA</button>
+            </div>
+            <div id="seedPreview" class="seed-preview hidden">
+              <span id="seedPreviewLabel">验证码预览</span>
+              <code id="seedPreviewCode">------</code>
+            </div>
+          </div>
+
+          <div class="block">
+            <span class="label">标签<span class="label-opt">可多选</span></span>
+            <div id="modalTagPicker" class="tag-picker"></div>
+            <input id="fieldCustomTags" name="vault-tags" class="input" type="text" aria-label="新标签，多个用逗号分隔" placeholder="没有合适的？直接输入新标签，多个用逗号分隔" />
+          </div>
+
+          <details class="advanced" id="totpAdvanced">
+            <summary>2FA 参数（一般不用改）</summary>
+            <div class="grid-3 pb-10">
+              <div>
+                <label class="label" for="fieldTotpAlgorithm">算法</label>
+                <select id="fieldTotpAlgorithm" class="select">
+                  <option value="SHA1">SHA1</option>
+                  <option value="SHA256">SHA256</option>
+                  <option value="SHA512">SHA512</option>
+                </select>
+              </div>
+              <div>
+                <label class="label" for="fieldTotpDigits">位数</label>
+                <select id="fieldTotpDigits" class="select">
+                  <option value="6">6 位</option>
+                  <option value="8">8 位</option>
+                </select>
+              </div>
+              <div>
+                <label class="label" for="fieldTotpPeriod">周期（秒）</label>
+                <input id="fieldTotpPeriod" class="input" type="number" min="15" max="300" value="30" />
+              </div>
+            </div>
+          </details>
+        </form>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cancelModalBtn">取消</button>
+        <button type="submit" form="accountForm" class="btn primary" id="saveAccountBtn">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 标签管理 -->
+  <div id="tagManageModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tagManageTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="tagManageTitle" class="modal-title">标签管理</h2>
+        <button type="button" class="icon-btn" id="closeTagManageBtn" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <div id="tagManageError" class="notice danger hidden" role="alert"></div>
+        <div class="block">
+          <label class="label" for="newTagNameInput">新建标签</label>
+          <div class="inline-row">
+            <input id="newTagNameInput" class="input" type="text" maxlength="32" placeholder="例如：Google、GitHub、公司号" />
+            <button id="createTagBtn" type="button" class="btn primary">添加</button>
+          </div>
+          <div id="presetTagChips" class="tag-picker mt-10"></div>
+        </div>
+        <div class="divider"></div>
+        <div id="tagManageList" class="tag-list"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="doneTagManageBtn">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 分组内导入 / 导出 -->
+  <div id="textIoModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="textIoTitle">
+    <div class="modal modal-lg">
+      <div class="modal-head io-head">
+        <h2 id="textIoTitle" class="sr-only">导入 / 导出</h2>
+        <span aria-hidden="true"></span>
+        <div id="textIoTabs" class="io-tabs" role="tablist" aria-label="导入 / 导出" data-tab="import">
+          <span class="io-thumb" aria-hidden="true"></span>
+          <button type="button" class="io-tab" id="textIoTabImport" role="tab" aria-selected="true" aria-controls="textIoImportPanel" tabindex="0">导入</button>
+          <button type="button" class="io-tab" id="textIoTabExport" role="tab" aria-selected="false" aria-controls="textIoExportPanel" tabindex="-1">导出</button>
+        </div>
+        <button type="button" class="icon-btn" id="closeTextIoBtn" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <div id="textIoError" class="notice danger hidden" role="alert"></div>
+        <div id="textIoGroupBadge" class="scope-pill"></div>
+
+        <div id="textIoPanels">
+          <div id="textIoImportPanel" class="block io-panel" role="tabpanel" aria-labelledby="textIoTabImport">
+            <label class="label" for="batchImportText">导入</label>
+            <textarea id="batchImportText" class="textarea mono" spellcheck="false" placeholder="user1@example.com----MyPass123!----JBSWY3DPEHPK3PXP&#10;user2@example.com----NoTotpPass#2----&#10;user3@example.com----PlainPass#3"></textarea>
+            <div class="file-row">
+              <input id="batchImportFile" type="file" accept=".txt,text/plain" aria-label="选择 TXT 文件导入" />
+            </div>
+            <p class="hint">每行一条：<span class="mono">账号----密码----2FA种子</span>，没有 2FA 就写 <span class="mono">账号----密码</span>。同一个账号或邮箱再次导入只会替换密码；没写种子或邮箱的行，原来的 2FA 种子和邮箱会保留。要删除 2FA，请到编辑里点「清除 2FA」。</p>
+            <button id="doBatchImportBtn" type="button" class="btn primary block mt-10">导入到当前分组</button>
+          </div>
+
+          <div id="textIoExportPanel" class="block io-panel" role="tabpanel" aria-labelledby="textIoTabExport" aria-hidden="true" inert>
+            <form id="textExportForm" autocomplete="off">
+              <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+              <label class="label" for="textExportPwd">导出</label>
+              <input id="textExportPwd" name="admin-password" class="input" type="password" autocomplete="current-password" placeholder="输入管理员密码确认身份" />
+              <p class="hint">导出的是明文文本，请自己保管好。要连标签一起备份全部数据，用「备份与恢复」。</p>
+              <div class="grid-2 mt-10">
+                <button id="doTextCopyExportBtn" type="button" class="btn">复制到剪贴板</button>
+                <button id="doTextExportBtn" type="submit" class="btn">下载 .txt</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cancelTextIoBtn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 删除确认 -->
+  <div id="deleteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h2 id="deleteModalTitle" class="modal-title">删除账号</h2>
+        <button type="button" class="icon-btn" id="closeDeleteBtn" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <p id="deleteConfirmText" class="modal-text"></p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cancelDeleteBtn">取消</button>
+        <button type="button" class="btn danger" id="confirmDeleteBtn">删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 密码确认 -->
+  <div id="pwdModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pwdModalTitle">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h2 id="pwdModalTitle" class="modal-title">确认身份</h2>
+        <button type="button" class="icon-btn" id="closePwdBtn" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <form id="pwdModalForm" autocomplete="off">
+          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+          <p id="pwdModalText" class="modal-text mb-12"></p>
+          <div id="pwdModalError" class="notice danger hidden" role="alert"></div>
+          <input id="pwdModalInput" name="admin-password" class="input" type="password" autocomplete="current-password" aria-label="管理员密码" placeholder="管理员密码" />
+        </form>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cancelPwdBtn">取消</button>
+        <button type="submit" form="pwdModalForm" class="btn primary" id="confirmPwdBtn">继续</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 安全设置 -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="settingsModalTitle" class="modal-title">安全设置</h2>
+        <button type="button" class="icon-btn" id="closeSettingsBtn" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <div class="block">
+          <label class="label" for="settingIdleMinutes">多久没操作就自动锁定</label>
+          <select id="settingIdleMinutes" class="select">
+            <option value="1">1 分钟</option>
+            <option value="5">5 分钟</option>
+            <option value="15">15 分钟</option>
+            <option value="30">30 分钟</option>
+            <option value="0">不自动锁定（服务端仍有 30 分钟空闲超时）</option>
+          </select>
+        </div>
+        <div class="block">
+          <label class="label" for="settingHiddenLock">切到别的窗口时</label>
+          <select id="settingHiddenLock" class="select">
+            <option value="immediate">立即锁定</option>
+            <option value="60">离开 60 秒后锁定</option>
+            <option value="off">不处理</option>
+          </select>
+        </div>
+        <div class="block">
+          <label class="label" for="settingClipboardSeconds">复制密码 / 验证码后清空剪贴板</label>
+          <select id="settingClipboardSeconds" class="select">
+            <option value="15">15 秒后</option>
+            <option value="30">30 秒后</option>
+            <option value="60">60 秒后</option>
+            <option value="0">不清空</option>
+          </select>
+          <p class="hint">只有剪贴板里还是你刚复制的那份内容时才会清空，不会动你之后复制的东西。</p>
+        </div>
+        <div class="block">
+          <span class="label">绑定手机</span>
+          <p class="hint mt-0">生成 60 秒有效的一次性二维码，用 Android App 扫码即可绑定，不必在手机上输入管理员密码。</p>
+          <button id="pairPhoneBtn" type="button" class="btn mt-10">绑定手机</button>
+        </div>
+        <div class="divider"></div>
+        <div class="block">
+          <span class="label">其他设备</span>
+          <p class="hint mt-0">撤销所有已登录的会话，所有设备都要重新输入密码。</p>
+          <button id="revokeAllSessionsBtn" type="button" class="btn danger mt-10">撤销全部会话</button>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn primary" id="saveSettingsBtn">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 绑定手机：网页端生成一次性二维码，App 扫码兑换双令牌 -->
+  <div id="pairPhoneModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pairPhoneTitle">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h2 id="pairPhoneTitle" class="modal-title">绑定手机</h2>
+        <button type="button" class="icon-btn" id="closePairPhoneBtn" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <div id="pairPhoneError" class="notice danger hidden" role="alert"></div>
+        <div id="pairPhoneLoading" class="pair-phone-state">正在生成一次性配对码…</div>
+        <div id="pairPhoneContent" class="pair-phone-content hidden">
+          <div class="pair-qr-frame">
+            <img id="pairPhoneQr" class="pair-qr-img" alt="手机扫码绑定二维码" width="220" height="220" />
+          </div>
+          <p class="pair-phone-copy">打开 Android App，在登录页点右上角「扫码登录」扫描此二维码。</p>
+          <p class="pair-phone-countdown" id="pairPhoneCountdown" aria-live="polite"></p>
+          <p class="hint">二维码 60 秒内有效且只能使用一次。请仅在自己的手机上扫描，不要截图或转发给他人。</p>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="regeneratePairBtn" class="btn" type="button">重新生成</button>
+        <button id="donePairBtn" class="btn primary" type="button">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 备份与恢复 -->
+  <div id="backupModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="backupModalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="backupModalTitle" class="modal-title">备份与恢复</h2>
+        <button type="button" class="icon-btn" id="closeBackupBtn" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <div id="backupError" class="notice danger hidden" role="alert"></div>
+        <form id="backupExportForm" class="block" autocomplete="off">
+          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+          <span class="label">导出</span>
+          <p class="hint mt-0">备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时必须用同一个 ENCRYPTION_KEY。</p>
+          <input id="backupAdminPassword" name="admin-password" class="input mt-10" type="password" autocomplete="current-password" aria-label="管理员密码" placeholder="输入管理员密码确认身份" />
+          <button id="doExportBackupBtn" type="submit" class="btn primary block mt-10">下载加密备份</button>
+        </form>
+        <div class="divider"></div>
+        <form id="backupRestoreForm" class="block" autocomplete="off">
+          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+          <span class="label">恢复</span>
+          <div class="file-row">
+            <input id="backupFileInput" type="file" accept="application/json,.json" aria-label="选择备份文件" />
+          </div>
+          <label class="label mt-12" for="backupConflictMode">遇到已存在的记录时</label>
+          <select id="backupConflictMode" class="select">
+            <option value="skip">跳过，保留现有记录</option>
+            <option value="merge-new">保留现有记录，备份里的另存为新记录</option>
+            <option value="overwrite">用备份覆盖现有记录</option>
+          </select>
+          <button id="doImportBackupBtn" type="submit" class="btn block mt-10">校验并恢复</button>
+        </form>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cancelBackupBtn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 服务不可用（运行时配置校验 503）：留在原地说明原因，不再自动刷新 -->
+  <div id="serviceDown" class="fatal hidden" role="alertdialog" aria-modal="true" aria-labelledby="serviceDownTitle" aria-describedby="serviceDownMsg">
+    <div class="fatal-card">
+      <div class="fatal-mark" aria-hidden="true">!</div>
+      <h1 id="serviceDownTitle" class="fatal-title">服务暂时不可用</h1>
+      <p id="serviceDownMsg" class="fatal-msg"></p>
+      <ul id="serviceDownDetails" class="fatal-list hidden"></ul>
+      <button id="serviceDownRetry" class="btn primary" type="button">重试</button>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toasts" aria-live="polite"></div>
+
+  <script nonce="${nonceAttr}">
+/*__SCRIPT__*/
+  </script>
+</body>
+</html>

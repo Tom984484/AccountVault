@@ -1,0 +1,239 @@
+package com.muse.vault.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Backup
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.material.icons.outlined.Label
+import androidx.compose.material.icons.outlined.Logout
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.muse.vault.core.GroupFilter
+import com.muse.vault.core.VaultUiState
+import com.muse.vault.ui.components.BrandMark
+import com.muse.vault.ui.components.MuseDivider
+import com.muse.vault.ui.components.SectionLabel
+import com.muse.vault.ui.theme.LocalMuseColors
+
+@Composable
+fun VaultDrawerContent(
+    state: VaultUiState,
+    onSelectGroup: (GroupFilter) -> Unit,
+    onOpenTags: () -> Unit,
+    onOpenAppearance: () -> Unit,
+    onOpenSecurity: () -> Unit,
+    onOpenBackup: () -> Unit,
+    onLogout: () -> Unit,
+) {
+    val colors = LocalMuseColors.current
+    ModalDrawerSheet(
+        modifier = Modifier.width(316.dp),
+        drawerContainerColor = colors.card,
+        drawerContentColor = colors.textPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BrandMark(size = 42.dp)
+                Spacer(Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "Muse 保险箱",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.textPrimary,
+                    )
+                    Text(
+                        text = state.currentDeviceName.ifBlank { "账号与 2FA" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                    )
+                }
+            }
+            MuseDivider()
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                item {
+                    DrawerGroupRow(
+                        icon = Icons.Outlined.Folder,
+                        label = "全部账号",
+                        count = state.accounts.size,
+                        selected = state.group is GroupFilter.All,
+                        onClick = { onSelectGroup(GroupFilter.All) },
+                    )
+                }
+                item {
+                    DrawerGroupRow(
+                        icon = Icons.Outlined.Inbox,
+                        label = "未分组",
+                        count = state.accounts.count { it.tags.isEmpty() },
+                        selected = state.group is GroupFilter.Untagged,
+                        onClick = { onSelectGroup(GroupFilter.Untagged) },
+                    )
+                }
+                if (state.tags.isNotEmpty()) {
+                    item {
+                        SectionLabel(
+                            text = "标签",
+                            modifier = Modifier.padding(start = 12.dp, top = 16.dp, bottom = 6.dp),
+                        )
+                    }
+                }
+                items(state.tags, key = { it.lowercase() }) { tag ->
+                    DrawerGroupRow(
+                        icon = Icons.Outlined.Label,
+                        label = tag,
+                        count = state.accounts.count { account ->
+                            account.tags.any { it.equals(tag, ignoreCase = true) }
+                        },
+                        selected = (state.group as? GroupFilter.Tag)?.name?.equals(tag, ignoreCase = true) == true,
+                        onClick = { onSelectGroup(GroupFilter.Tag(tag)) },
+                    )
+                }
+            }
+
+            MuseDivider()
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                DrawerActionRow(
+                    icon = Icons.Outlined.Label,
+                    label = "标签管理",
+                    onClick = onOpenTags,
+                )
+                DrawerActionRow(
+                    icon = Icons.Outlined.Palette,
+                    label = "外观切换",
+                    onClick = onOpenAppearance,
+                )
+                DrawerActionRow(
+                    icon = Icons.Outlined.Settings,
+                    label = "安全设置",
+                    onClick = onOpenSecurity,
+                )
+                DrawerActionRow(
+                    icon = Icons.Outlined.Backup,
+                    label = "加密备份与恢复",
+                    onClick = onOpenBackup,
+                )
+                Spacer(Modifier.height(2.dp))
+                DrawerActionRow(
+                    icon = Icons.Outlined.Logout,
+                    label = "退出当前设备",
+                    onClick = onLogout,
+                    tint = colors.danger,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerGroupRow(
+    icon: ImageVector,
+    label: String,
+    count: Int,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalMuseColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) colors.accentSoft else androidx.compose.ui.graphics.Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) colors.accent else colors.textSecondary,
+            modifier = Modifier.size(19.dp),
+        )
+        Spacer(Modifier.width(11.dp))
+        Text(
+            text = label,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (selected) colors.accent else colors.textPrimary,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+        )
+        Text(
+            text = count.toString(),
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) colors.accent else colors.textSecondary,
+        )
+    }
+}
+
+@Composable
+private fun DrawerActionRow(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    tint: androidx.compose.ui.graphics.Color? = null,
+) {
+    val colors = LocalMuseColors.current
+    val foreground = tint ?: colors.textPrimary
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(11.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint ?: colors.textSecondary,
+            modifier = Modifier.size(19.dp),
+        )
+        Spacer(Modifier.width(11.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = foreground,
+        )
+    }
+}

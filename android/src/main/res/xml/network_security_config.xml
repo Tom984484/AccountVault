@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 全应用强制 HTTPS：即使代码校验被绕过，系统网络层仍拒绝明文连接 -->
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>
