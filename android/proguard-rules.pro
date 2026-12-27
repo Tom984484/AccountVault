@@ -26,7 +26,5 @@
 -if interface * { @retrofit2.http.* <methods>; }
 -keep,allowobfuscation,allowshrinking class kotlin.coroutines.Continuation
 
-# Google Play services Code Scanner
--keep class com.google.mlkit.** { *; }
--keep class com.google.android.gms.** { *; }
--dontwarn com.google.android.gms.**
+# Tink (via security-crypto) references compile-time-only errorprone annotations
+-dontwarn com.google.errorprone.annotations.**
