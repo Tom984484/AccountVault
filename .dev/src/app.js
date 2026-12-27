@@ -457,7 +457,7 @@ async function copyText(text, label, sensitive = false, btn = null) {
   }
   flashCopied(btn);
   const sec = state.prefs.clipboardSeconds;
-  if (sensitive && sec > 0) {
+  if (sec > 0) {
     toast((label || '内容') + '已复制，将在 ' + sec + ' 秒后尝试清除剪贴板（尽力而为）');
     scheduleClipboardClear(text, sec);
   } else {

@@ -152,8 +152,8 @@ git push -u origin main
 4. 推送 `v*` Tag 时，工作流会自动创建 GitHub Release，并在 Release 附件中附带本次生成的 APK：
 
 ```bash
-git tag v1.1.1
-git push origin v1.1.1
+git tag v1.1.2
+git push origin v1.1.2
 ```
 
 构建流程：`./gradlew testDebugUnitTest` → `./gradlew assembleDebug` → `./gradlew assembleRelease`。四个签名 Secrets 全部存在时 Release 使用正式密钥签名；未配置时仍会生成未签名 Release 供检查，Debug APK 始终可安装。
