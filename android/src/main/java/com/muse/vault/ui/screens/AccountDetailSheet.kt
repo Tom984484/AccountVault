@@ -66,15 +66,6 @@ import com.muse.vault.ui.theme.LocalMuseColors
 import com.muse.vault.ui.theme.MonoNumeric
 import kotlinx.coroutines.launch
 
-/**
- * 账号详情底部抽屉：展示账号元数据，按需向服务端读取密码/2FA 种子，支持显示/隐藏与复制。
- * 删除入口在右上角，点击后在本组件内二次确认；底部右侧按钮为「取消」。
- *
- * @param account 要展示的账号元数据
- * @param onDismiss 关闭抽屉
- * @param onEdit 请求进入编辑
- * @param onDeleted 删除成功后通知上层刷新列表
- */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AccountDetailSheet(
@@ -89,6 +80,7 @@ fun AccountDetailSheet(
     val lifecycleOwner = LocalLifecycleOwner.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
+    val readOnly = state.readOnly
     val secret = state.revealed[account.id]
     val totp = state.totp[account.id]?.resolve(state.tickElapsedMs)
     var showSensitive by remember(account.id) { mutableStateOf(false) }
@@ -119,12 +111,12 @@ fun AccountDetailSheet(
         if (account.hasTotp) {
             val current = secret?.totpSecret
             if (current != null) {
-                viewModel.copyText("账号保险箱（AccountVault） 2FA 种子", current, "2FA 种子已复制")
+                viewModel.copyText("AccountVault 2FA 种子", current, "2FA 种子已复制")
             } else {
                 viewModel.revealSecret(account.id) { result ->
                     result.onSuccess {
                         if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                            viewModel.copyText("账号保险箱（AccountVault） 2FA 种子", it.totpSecret, "2FA 种子已复制")
+                            viewModel.copyText("AccountVault 2FA 种子", it.totpSecret, "2FA 种子已复制")
                         } else {
                             viewModel.hideSecret(account.id)
                         }
@@ -169,6 +161,7 @@ fun AccountDetailSheet(
                     )
                 }
                 IconButton(
+                    enabled = !readOnly,
                     onClick = {
                         deleteError = null
                         showDeleteConfirm = true
@@ -186,6 +179,10 @@ fun AccountDetailSheet(
             MuseDivider()
             Spacer(Modifier.height(16.dp))
 
+            if (readOnly) {
+                NoticeBox(text = "离线只读模式：可查看账号、复制密码（标记为敏感）、复制种子与本机 TOTP；编辑与删除已禁用，请联网同步并恢复在线后再操作。", danger = false)
+                Spacer(Modifier.height(12.dp))
+            }
             if (revealError != null) {
                 NoticeBox(text = revealError.orEmpty())
                 Spacer(Modifier.height(12.dp))
@@ -237,7 +234,7 @@ fun AccountDetailSheet(
                     )
                     if (account.account.isNotBlank()) {
                         IconButton(
-                            onClick = { viewModel.copyText("账号保险箱（AccountVault）-账号", account.account, "账号已复制") },
+                            onClick = { viewModel.copyText("AccountVault 账号", account.account, "账号已复制") },
                             modifier = Modifier.size(34.dp),
                         ) {
                             Icon(
@@ -262,7 +259,7 @@ fun AccountDetailSheet(
                     )
                     if (account.email.isNotBlank()) {
                         IconButton(
-                            onClick = { viewModel.copyText("账号保险箱（AccountVault）-邮箱", account.email, "邮箱已复制") },
+                            onClick = { viewModel.copyText("AccountVault 邮箱", account.email, "邮箱已复制") },
                             modifier = Modifier.size(34.dp),
                         ) {
                             Icon(
@@ -392,6 +389,7 @@ fun AccountDetailSheet(
             ) {
                 Button(
                     onClick = onEdit,
+                    enabled = !readOnly,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp),
@@ -399,6 +397,8 @@ fun AccountDetailSheet(
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accent,
                         contentColor = colors.onAccent,
+                        disabledContainerColor = colors.accent.copy(alpha = 0.35f),
+                        disabledContentColor = colors.onAccent.copy(alpha = 0.75f),
                     ),
                 ) {
                     Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(18.dp))

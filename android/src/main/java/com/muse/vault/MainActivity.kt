@@ -39,6 +39,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.muse.vault.core.ApiException
+import com.muse.vault.core.AuthFinishResult
 import com.muse.vault.core.AuthCrypto
 import com.muse.vault.core.AuthPurpose
 import com.muse.vault.core.AuthState
@@ -46,22 +47,13 @@ import com.muse.vault.core.BiometricGate
 import com.muse.vault.core.KeystoreAuthChallenge
 import com.muse.vault.ui.MuseVaultRoot
 import com.muse.vault.ui.VaultViewModel
+import com.muse.vault.ui.components.BrandTitle
 import com.muse.vault.ui.components.MusePasswordField
 import com.muse.vault.ui.theme.LocalMuseColors
 import com.muse.vault.ui.theme.MuseVaultTheme
 import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * 应用入口 Activity。
- *
- * 职责：
- * - 按设置维护 FLAG_SECURE（禁止截屏与最近任务预览）；
- * - 启用生物识别锁且存在本地会话时，启动或回到前台先显示应用锁遮罩，由 BiometricPrompt 解锁；
- * - onStop 时通知 ViewModel 进入后台并清空已显示的明文。
- *
- * 注意：配置变更（如旋转）不会触发重新锁定；解锁只恢复界面显示，不改变登录态。
- */
 class MainActivity : FragmentActivity() {
     private val container: AppContainer
         get() = (application as MuseVaultApp).container
@@ -151,7 +143,13 @@ class MainActivity : FragmentActivity() {
                     locked = locked,
                     onRequestUnlock = { requestUnlock() },
                 )
-                val cryptoAvailable = BiometricGate.isAvailable(this@MainActivity)
+                // 不在组合体内直接做 IPC：仅在锁屏回退对话框需要时一次性求值并 remember。
+                var cryptoAvailable by remember { mutableStateOf(false) }
+                LaunchedEffect(locked, auth, unlockFallbackVisible) {
+                    if (locked && auth is AuthState.LoggedIn && unlockFallbackVisible) {
+                        cryptoAvailable = BiometricGate.isAvailable(this@MainActivity)
+                    }
+                }
                 if (locked && auth is AuthState.LoggedIn && unlockFallbackVisible) {
                     AppUnlockPasswordDialog(
                         viewModel = viewModel,
@@ -261,8 +259,8 @@ class MainActivity : FragmentActivity() {
         pendingUnlock = challenge
         promptShowing = true
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("解锁账号保险箱（AccountVault）")
-            .setSubtitle("验证身份后继续查看账号与验证码")
+            .setTitle("解锁账号保险箱")
+            .setSubtitle("AccountVault · 验证身份后继续查看账号与验证码")
             .apply {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     // API 30+：Keystore 密钥允许强生物识别或设备凭据授权本次加密操作。
@@ -296,11 +294,14 @@ class MainActivity : FragmentActivity() {
             return
         }
         // 必须是与本次认证提示绑定的同一个 Cipher 实例；在成功回调中由 Keystore 完成一次 AES-GCM 加密。
-        val verified = challenge != null && challenge.verifyAndFinish(result.cryptoObject?.cipher)
-        if (!verified) {
+        // 仅 AuthFinishResult.Success 才放行；密钥永久失效/无法恢复时 AuthCrypto 已删除别名，下次验证会重建。
+        val outcome = challenge?.verifyAndFinish(result.cryptoObject?.cipher)
+        if (outcome !is AuthFinishResult.Success) {
             challenge?.destroy()
             if (locked && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                showUnlockFallback("身份验证结果校验失败，请输入管理员密码解锁")
+                val reason = (outcome as? AuthFinishResult.Failure)?.message ?: "身份验证结果校验失败，请输入管理员密码解锁"
+                unlockNotice = reason
+                unlockFallbackVisible = true
             }
             return
         }
@@ -397,11 +398,14 @@ private fun AppUnlockPasswordDialog(
     var cooldownUntil by remember { mutableStateOf(0L) }
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
 
-    LaunchedEffect(Unit) {
-        while (true) {
+    // 只在 429 冷却期内按秒刷新倒计时；无冷却或到期后协程自动退出，不再空转重组。
+    LaunchedEffect(cooldownUntil) {
+        nowMs = System.currentTimeMillis()
+        while (cooldownUntil > System.currentTimeMillis()) {
             nowMs = System.currentTimeMillis()
-            delay(1_000L)
+            delay(500L)
         }
+        nowMs = System.currentTimeMillis()
     }
     val cooldownSeconds = ((cooldownUntil - nowMs).coerceAtLeast(0L) + 999L) / 1000L
     val submit: () -> Unit = submit@{
@@ -441,10 +445,17 @@ private fun AppUnlockPasswordDialog(
         titleContentColor = colors.textPrimary,
         textContentColor = colors.textSecondary,
         title = {
-            Text(
-                text = "解锁账号保险箱（AccountVault）",
-                style = MaterialTheme.typography.titleLarge,
-            )
+            Column {
+                BrandTitle(
+                    primaryStyle = MaterialTheme.typography.titleLarge,
+                    secondaryStyle = MaterialTheme.typography.titleSmall,
+                )
+                Text(
+                    text = "解锁保险箱",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.accent,
+                )
+            }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

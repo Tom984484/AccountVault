@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
 import android.os.SystemClock
+import java.security.MessageDigest
 
 /**
  * 剪贴板写入与尽力而为的清除：
@@ -30,7 +31,8 @@ class ClipboardHelper(context: Context) {
     // 旧定时器或迟到的回调据此失效，不会清除后来复制的新内容。
     private var generation: Long = 0L
     private var pendingClear: Runnable? = null
-    private var lastCopiedValue: String? = null
+    // 只保留最近一次写入内容的 SHA-256 摘要用于到期归属比对，不在堆内存长期留存明文。
+    private var lastCopiedDigest: ByteArray? = null
     private var expiresAtElapsedMs: Long = 0L
     private var pendingOnClearAttempted: (() -> Unit)? = null
 
@@ -50,7 +52,7 @@ class ClipboardHelper(context: Context) {
             val clip = ClipData.newPlainText(label, text)
             markSensitive(clip)
             clipboard.setPrimaryClip(clip)
-            lastCopiedValue = text
+            lastCopiedDigest = sha256(text)
             if (clearAfterSeconds > 0) {
                 val delayMs = clearAfterSeconds * 1000L
                 expiresAtElapsedMs = SystemClock.elapsedRealtime() + delayMs
@@ -69,7 +71,7 @@ class ClipboardHelper(context: Context) {
     fun onAppForeground() {
         var dueGeneration: Long? = null
         synchronized(lock) {
-            lastCopiedValue ?: return
+            lastCopiedDigest ?: return
             val expiry = expiresAtElapsedMs
             if (expiry <= 0L) return
             val remaining = expiry - SystemClock.elapsedRealtime()
@@ -89,7 +91,7 @@ class ClipboardHelper(context: Context) {
     fun clearIfOwned() {
         synchronized(lock) {
             cancelPendingLocked()
-            val expected = lastCopiedValue
+            val expected = lastCopiedDigest
             resetOwnershipLocked()
             if (expected == null) return
             when (classifyClip(expected)) {
@@ -114,7 +116,8 @@ class ClipboardHelper(context: Context) {
 
     private fun resetOwnershipLocked() {
         generation += 1L
-        lastCopiedValue = null
+        lastCopiedDigest?.fill(0)
+        lastCopiedDigest = null
         expiresAtElapsedMs = 0L
         pendingOnClearAttempted = null
     }
@@ -131,7 +134,7 @@ class ClipboardHelper(context: Context) {
         synchronized(lock) {
             if (token != generation) return
             val expiry = expiresAtElapsedMs
-            if (lastCopiedValue == null || expiry <= 0L) {
+            if (lastCopiedDigest == null || expiry <= 0L) {
                 pendingClear = null
                 return
             }
@@ -153,7 +156,7 @@ class ClipboardHelper(context: Context) {
         synchronized(lock) {
             if (token != generation) return
             val expiry = expiresAtElapsedMs
-            if (lastCopiedValue == null || expiry <= 0L) return
+            if (lastCopiedDigest == null || expiry <= 0L) return
             if (expiry - SystemClock.elapsedRealtime() > 0L) return
             cancelPendingLocked()
             callback = clearExpiredLocked()
@@ -166,7 +169,7 @@ class ClipboardHelper(context: Context) {
      * 内容不同：用户已复制其他内容，直接放弃；无法读取（后台限制等）：保留记录等待回到前台补查。
      */
     private fun clearExpiredLocked(): (() -> Unit)? {
-        val expected = lastCopiedValue ?: return null
+        val expected = lastCopiedDigest ?: return null
         val callback = pendingOnClearAttempted
         pendingClear = null
         return when (classifyClip(expected)) {
@@ -183,13 +186,13 @@ class ClipboardHelper(context: Context) {
         }
     }
 
-    private fun classifyClip(expected: String): ClipOwnership {
+    private fun classifyClip(expectedDigest: ByteArray): ClipOwnership {
         return try {
             val clip = clipboard.primaryClip ?: return ClipOwnership.Unreadable
             if (clip.itemCount <= 0) return ClipOwnership.Unreadable
             val current = clip.getItemAt(0).coerceToText(appContext)?.toString()
                 ?: return ClipOwnership.Unreadable
-            if (current == expected) ClipOwnership.Owned else ClipOwnership.Different
+            if (MessageDigest.isEqual(sha256(current), expectedDigest)) ClipOwnership.Owned else ClipOwnership.Different
         } catch (_: Exception) {
             ClipOwnership.Unreadable
         }
@@ -203,6 +206,9 @@ class ClipboardHelper(context: Context) {
             description.extras = extras
         }
     }
+
+    private fun sha256(text: String): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
 
     private fun clearClipboard() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

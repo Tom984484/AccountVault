@@ -1,0 +1,101 @@
+{
+  "protocol": "accountvault-v3-test-vectors",
+  "version": 1,
+  "note": "固定随机数的公开互操作向量，仅用于测试；严禁用于真实保险箱。",
+  "encoding": "base64url without padding; UTF-8; JSON numbers are integers",
+  "kdf": {
+    "userKey": "Correct-Horse-Battery-账号保险箱-Staple-2026",
+    "userKeyNfkc": "Correct-Horse-Battery-账号保险箱-Staple-2026",
+    "iterations": 600000,
+    "saltHex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    "saltB64": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8",
+    "masterHex": "928fca38b00bc5e5bd14933de23b34d1916d7b2c79e0ed9f61cae1d990945ae0",
+    "kekHex": "a4943198727cc9e437c2cc2746c7e45517bc33643f961689e320cfd415e76906",
+    "authDerivedHex": "c98535465036cc9103271ad44a4491ef16cf5f738e2de9c25f32f179397a34f7",
+    "infoKek": "accountvault-v3:kek",
+    "infoAuth": "accountvault-v3:auth"
+  },
+  "keyBundle": {
+    "plaintextVaultKeyHex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+    "keyCheckHex": "f5792c26d1f2e69de1b0318a8771bd3cf8f8baeedc3697f09aedc127669b773f",
+    "keyCheckFormula": "base64url(SHA-256(UTF8(\"accountvault-v3:vault-key-check|\") || rawVaultKey))",
+    "keyWrapIvHex": "303132333435363738393a3b",
+    "keyWrapAad": "accountvault-v3:key-bundle|600000|EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8",
+    "wrappedVaultKeyHex": "5b6145a49bad9198f91b8a37275e78ee20d7da375093efcba0fccffcf334c9df73726bbf73a33b565eef093b51fb7dc6",
+    "verifier": "yYU1RlA2zJEDJxrUSkSR7xbPX3OOLenCXzLxeTl6NPc",
+    "bundle": {
+      "version": 3,
+      "kdf": {
+        "name": "PBKDF2-HMAC-SHA256",
+        "iterations": 600000,
+        "salt": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8"
+      },
+      "keyWrap": {
+        "alg": "AES-256-GCM",
+        "iv": "MDEyMzQ1Njc4OTo7",
+        "ciphertext": "W2FFpJutkZj5G4o3J1547iDX2jdQk-_LoPzP_PM0yd9zcmu_c6M7Vl7vCTtR-33G"
+      },
+      "verifier": "yYU1RlA2zJEDJxrUSkSR7xbPX3OOLenCXzLxeTl6NPc",
+      "keyCheck": "9XksJtHy5p3hsDGKh3G9PPj4uu7cNpfwmu3BJ2abdz8"
+    },
+    "canonicalBundleJson": "{\"version\":3,\"kdf\":{\"name\":\"PBKDF2-HMAC-SHA256\",\"iterations\":600000,\"salt\":\"EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8\"},\"keyWrap\":{\"alg\":\"AES-256-GCM\",\"iv\":\"MDEyMzQ1Njc4OTo7\",\"ciphertext\":\"W2FFpJutkZj5G4o3J1547iDX2jdQk-_LoPzP_PM0yd9zcmu_c6M7Vl7vCTtR-33G\"},\"verifier\":\"yYU1RlA2zJEDJxrUSkSR7xbPX3OOLenCXzLxeTl6NPc\",\"keyCheck\":\"9XksJtHy5p3hsDGKh3G9PPj4uu7cNpfwmu3BJ2abdz8\"}"
+  },
+  "record": {
+    "id": "11111111-1111-4111-8111-111111111111",
+    "context": "muse_accounts:account",
+    "aad": "accountvault:v3|muse_accounts:account|11111111-1111-4111-8111-111111111111",
+    "ivHex": "505152535455565758595a5b",
+    "plaintextJson": "{\"account\":\"示例账号\",\"email\":\"demo@example.com\",\"password\":\"P@ssw0rd-示例-\\\"quoted\\\"\\\\slash\",\"totp_secret\":\"JBSWY3DPEHPK3PXP\",\"totp_algorithm\":\"SHA1\",\"totp_digits\":6,\"totp_period\":30,\"tags\":[\"工作\",\"个人\"],\"created_at\":1767225600000,\"updated_at\":1767225660000}",
+    "plaintextFields": {
+      "account": "示例账号",
+      "email": "demo@example.com",
+      "password": "P@ssw0rd-示例-\"quoted\"\\slash",
+      "totp_secret": "JBSWY3DPEHPK3PXP",
+      "totp_algorithm": "SHA1",
+      "totp_digits": 6,
+      "totp_period": 30,
+      "tags": [
+        "工作",
+        "个人"
+      ],
+      "created_at": 1767225600000,
+      "updated_at": 1767225660000
+    },
+    "ciphertext": "v3.UFFSU1RVVldYWVpb.yaf3JkQWdIgaeTEJaDpqe_j__HOawmefgOdtNLj_70UNSxLSJGcWsklbuBt4cnHMp6609ZlscAXC5oMJT1VLg6W2hasQajBKAY9FFnUoRPIawYz7oF_8evkmYlLyP2JmQcjv4C3FQoO8xEJB3UNaJEV6caZmotdxjSm7zxCuOYP2c1cO_vUpKwaoS49w6V9Ii8R6tTK7PjLbV2Kc2XHdS1EgHJhY2ayA75KEr-wq_K3JDLYLKbI4w5NyOkktQgS7-ZPdOo5CdA-lZ_QDONr6gIAKleG5GwUGwEM8HgM9tsCRybO_Ot6VCk2wruDkTUCTCOwlwPRz5nlTIwmrTzP0Ir5F32yEHHa9P2ifgaKGlMTGOPtyAzS9LQ2cT_fSBKY"
+  },
+  "tags": {
+    "metaKey": "zk_tags",
+    "aad": "accountvault:v3|vault_meta:tags|zk_tags",
+    "ivHex": "707172737475767778797a7b",
+    "plaintextJson": "{\"tags\":[\"工作\",\"个人\"]}",
+    "ciphertext": "v3.cHFyc3R1dnd4eXp7.UyJ5WLw4NoRARKFlp3Tr-8BMQB39zaR8HlSUIuUwpg-6iV1W88IbCBEWR7s"
+  },
+  "backup": {
+    "password": "Backup-Passphrase-备份口令-2026",
+    "iterations": 600000,
+    "saltBase64url": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+    "saltHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "masterHex": "8accd3e891a2532f8946f37b2f20710f7f4c5f030d3a1ad262f66636d96fbaa8",
+    "backupKeyHex": "3fbccb739264d943cf23f845a6971ffe12d82466df1355c5ecfa71ebbca5418e",
+    "ivHex": "b0b1b2b3b4b5b6b7b8b9babb",
+    "aad": "accountvault-v3:backup|1",
+    "info": "accountvault-v3:backup-key",
+    "plaintextJson": "{\"format\":\"accountvault-v3-backup-payload\",\"version\":1,\"exportedAt\":1767225700000,\"tags\":[\"工作\",\"个人\"],\"records\":[{\"account\":\"示例账号\",\"email\":\"demo@example.com\",\"password\":\"P@ssw0rd-示例-\\\"quoted\\\"\\\\slash\",\"totp_secret\":\"JBSWY3DPEHPK3PXP\",\"totp_algorithm\":\"SHA1\",\"totp_digits\":6,\"totp_period\":30,\"tags\":[\"工作\",\"个人\"],\"created_at\":1767225600000,\"updated_at\":1767225660000}]}",
+    "ciphertextBase64url": "cXsKPtgy-4j55vOaytq9Tw7uDlqLcJ8p-2ElVaWa9-b7WcnxU_6nUkneMJbQHgZ4Yj9wJrtm-fUezbZ52nRo_o0jWcsiosRMAo5k7p4FuCvx3hOpMIyOmCkKQ3ysDxz0eAFbzOegARjMDxq4j6VO0iAXs1VUtYu8YDf9kROQPMPJg2LjxJd578jtOkXZHjMAMYwx6ZKzY07L09WM-ROW-pmiqCyd9fLmxL-iUpWrGa4_ZwNi-G0yBaQphswjqjDVLQ9XJo-TOWu9zTq-meLgrwfdORMDoS0tMUuqsdPsBWdiF_dxcJuA1uTS8gPJDAue880C0tU5ZfkfJ6kcr8-1XomFlVuZu0LqXZSvHpreJtZFMIb7lnX_0H8b-CGF_rk8jK-IZqzouGiVBWOmlPbelTjFCUaMS4txNTdDoJsEgS9Pbwqh3Oc-BT66sQgytknESZk09t27okJsLe73uf71GB8gYkfmzyyS2w1mCQLxpiJE7zeNLTpkIvq6_bN5Nwr2Bo_uqDhooTtb_8uG10__DDWF7d5hJo8fvQ",
+    "envelope": {
+      "format": "accountvault-v3-backup",
+      "version": 1,
+      "kdf": {
+        "name": "PBKDF2-HMAC-SHA256",
+        "iterations": 600000,
+        "salt": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8"
+      },
+      "cipher": {
+        "alg": "AES-256-GCM",
+        "iv": "sLGys7S1tre4ubq7",
+        "ciphertext": "cXsKPtgy-4j55vOaytq9Tw7uDlqLcJ8p-2ElVaWa9-b7WcnxU_6nUkneMJbQHgZ4Yj9wJrtm-fUezbZ52nRo_o0jWcsiosRMAo5k7p4FuCvx3hOpMIyOmCkKQ3ysDxz0eAFbzOegARjMDxq4j6VO0iAXs1VUtYu8YDf9kROQPMPJg2LjxJd578jtOkXZHjMAMYwx6ZKzY07L09WM-ROW-pmiqCyd9fLmxL-iUpWrGa4_ZwNi-G0yBaQphswjqjDVLQ9XJo-TOWu9zTq-meLgrwfdORMDoS0tMUuqsdPsBWdiF_dxcJuA1uTS8gPJDAue880C0tU5ZfkfJ6kcr8-1XomFlVuZu0LqXZSvHpreJtZFMIb7lnX_0H8b-CGF_rk8jK-IZqzouGiVBWOmlPbelTjFCUaMS4txNTdDoJsEgS9Pbwqh3Oc-BT66sQgytknESZk09t27okJsLe73uf71GB8gYkfmzyyS2w1mCQLxpiJE7zeNLTpkIvq6_bN5Nwr2Bo_uqDhooTtb_8uG10__DDWF7d5hJo8fvQ"
+      },
+      "createdAt": 1767225700000
+    }
+  }
+}

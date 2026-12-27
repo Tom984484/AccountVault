@@ -1,16 +1,6 @@
-/**
- * 把 .dev/src 下的网页模板合成为 backend/worker.js 里的 renderAppPage 模板字符串。
- *
- * 用法（必须在仓库根目录执行）：node .dev/build.mjs [--write|--check]
- * 不带参数时只试运行并报告生成字符数，不写回；--write 才写回 worker.js；
- * --check 只校验 worker.js 中现有的 renderAppPage 是否与当前源码生成结果一致，不写文件，不一致时以非零退出码结束。
- *
- * 约束与易错点：
- * - 只替换 worker.js 中从 renderAppPage 函数声明到 src/worker.js MODULE 标记之间的内容；
- * - CSS / JS 会嵌入 JS 模板字符串，脚本统一转义反斜杠、反引号与 ${；
- * - 源码中不能出现 </script 或 </style（会破坏外层 HTML，脚本直接报错）；
- * - 该脚本只在开发期使用，不参与部署，也不是 Worker 的运行时依赖。
- */
+// 把 .dev/src 下的前端模板合成为 worker.js 里的 renderAppPage 模板字符串。
+// 用法（在仓库根目录执行）：node .dev/build.mjs [--write|--check]
+// 不带参数时只试运行；--write 写回 worker.js；--check 只比对 worker.js 是否与生成结果一致，不一致时非零退出。
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -30,7 +20,9 @@ const css = escapeForTemplate(readFileSync(path.join(SRC, 'style.css'), 'utf8').
 // qrcode.js 为 MIT 许可的本地二维码编码器（Kazuhiko Arase），仅用于网页端「绑定手机」离线生成 SVG 二维码，
 // 不依赖任何外网图片/CDN，符合现有严格 CSP（img-src 'self' data:）。
 const qrLib = readFileSync(path.join(SRC, 'qrcode.js'), 'utf8').replace(/\s+$/, '');
-const js = escapeForTemplate(qrLib + '\n\n' + readFileSync(path.join(SRC, 'app.js'), 'utf8').replace(/\s+$/, ''));
+// zk.js 为 v3 零知识客户端纯函数（PBKDF2/HKDF/AES-GCM/ECDH/备份信封），先于 app.js 加载，暴露全局 AVZK。
+const zkLib = readFileSync(path.join(SRC, 'zk.js'), 'utf8').replace(/\s+$/, '');
+const js = escapeForTemplate(qrLib + '\n\n' + zkLib + '\n\n' + readFileSync(path.join(SRC, 'app.js'), 'utf8').replace(/\s+$/, ''));
 const shell = readFileSync(path.join(SRC, 'page.html'), 'utf8').replace(/\s+$/, '');
 
 if (/<\/script/i.test(js) || /<\/style/i.test(css)) {

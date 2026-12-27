@@ -9,7 +9,6 @@ import javax.crypto.spec.SecretKeySpec
 import kotlin.math.ceil
 import kotlin.math.floor
 
-/** 规范化后的 TOTP 配置：secret 为去掉空白/连字符并转大写的 Base32；period 单位秒。 */
 data class TotpConfig(
     val secret: String,
     val algorithm: String = "SHA1",
@@ -18,7 +17,6 @@ data class TotpConfig(
     val labelAccount: String = "",
 )
 
-/** TOTP 输入解析结果：Valid 携带规范化配置；Invalid 的 message 可直接展示给用户。 */
 sealed interface TotpParseOutcome {
     data class Valid(val config: TotpConfig, val isOtpAuth: Boolean) : TotpParseOutcome
     data class Invalid(val message: String) : TotpParseOutcome
@@ -178,7 +176,7 @@ object TotpMath {
 }
 
 /**
- * 由服务端 serverNow 与本地 elapsedRealtime 建立校准时钟，之后不依赖手机墙上时钟。
+ * 由服务端 serverNow 与本地 elapsedRealtime 建立校准时钟，之后不再依赖手机墙上时钟。
  * 返回 null 表示预取窗口已耗尽，界面应显示加载占位并由 ViewModel 触发下一批预取。
  */
 fun LiveTotp.resolve(nowElapsedMs: Long): TotpDisplay? {

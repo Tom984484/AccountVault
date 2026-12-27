@@ -19,7 +19,7 @@ concurrency:
 jobs:
   build:
     name: Lint, test and build APK
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     env:
@@ -43,7 +43,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: "17"
@@ -53,6 +53,19 @@ jobs:
 
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
+
+      - name: Assert Gradle wrapper version
+        shell: bash
+        run: |
+          set -euo pipefail
+          WRAPPER_VERSION_OUTPUT="$(./gradlew --version --no-daemon --console=plain)"
+          printf '%s\n' "${WRAPPER_VERSION_OUTPUT}"
+          EXPECTED_GRADLE_VERSION="8.14.9"
+          ACTUAL_GRADLE_VERSION="$(printf '%s\n' "${WRAPPER_VERSION_OUTPUT}" | awk '/^Gradle [0-9]/ { print $2; exit }')"
+          if [[ "${ACTUAL_GRADLE_VERSION}" != "${EXPECTED_GRADLE_VERSION}" ]]; then
+            echo "::error::Expected Gradle wrapper ${EXPECTED_GRADLE_VERSION}, got '${ACTUAL_GRADLE_VERSION:-<not found>}'."
+            exit 1
+          fi
 
       - name: Run Android Lint
         run: ./gradlew lintDebug --no-daemon --console=plain
@@ -147,7 +160,7 @@ jobs:
     name: Publish signed Release APK
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
 

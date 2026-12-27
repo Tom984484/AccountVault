@@ -30,21 +30,42 @@ internal fun OnAppStopped(onStop: () -> Unit) {
  * 打开系统“另存为”会让本 Activity 进入 ON_STOP 并按敏感状态清理规则清空界面 remember 状态；
  * 用户明确发起的那一次写入所需的载荷暂存在此，供结果回调 [take] 取出后立即清空；
  * 取消选择或页面销毁时调用 [clear] 丢弃。只在主线程访问。
+ *
+ * 安全约束（NEW-L5）：
+ * - TTL 默认 5 分钟，超时后 [take] 直接丢弃并返回 null（调用方据此拒绝写盘并提示重新发起导出）；
+ * - [take] 必须传入 allow：SAF 返回时若应用已锁定（v3 切后台即锁 / legacy 生物识别锁未解除）则拒绝写盘；
+ * - 无论接受、拒绝、过期还是取消，载荷都会被清空，不会在槽位中继续滞留。
  */
-internal class OneShotPayload<T> {
+internal class OneShotPayload<T>(
+    private val ttlMs: Long = DEFAULT_TTL_MS,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
     private var payload: T? = null
+    private var createdAtMs: Long = 0L
 
     fun put(value: T) {
         payload = value
+        createdAtMs = clock()
     }
 
-    fun take(): T? {
+    fun isExpired(): Boolean = payload != null && clock() - createdAtMs > ttlMs
+
+    fun take(allow: Boolean = true): T? {
         val value = payload
+        val expired = isExpired()
         payload = null
+        createdAtMs = 0L
+        if (!allow || expired) return null
         return value
     }
 
     fun clear() {
         payload = null
+        createdAtMs = 0L
+    }
+
+    companion object {
+        /** 暂存明文/待写内容的最长存活时间：5 分钟。 */
+        const val DEFAULT_TTL_MS: Long = 5 * 60 * 1000L
     }
 }

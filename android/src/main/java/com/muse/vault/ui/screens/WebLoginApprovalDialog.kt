@@ -85,12 +85,14 @@ fun WebLoginApprovalDialog(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 每秒刷新剩余有效期与退避倒计时；到期后由下面的状态与点击守卫共同阻止提交。
-    LaunchedEffect(approval.qrToken) {
-        while (true) {
+    // 只在二维码尚未过期或处于 429 冷却期时刷新倒计时；两者都结束后协程退出，不再空转重组。
+    LaunchedEffect(approval.qrToken, cooldownUntil) {
+        nowMs = System.currentTimeMillis()
+        while (nowMs < approval.expiresAt || cooldownUntil > nowMs) {
+            delay(500L)
             nowMs = System.currentTimeMillis()
-            delay(1_000L)
         }
+        nowMs = System.currentTimeMillis()
     }
     val expired = nowMs >= approval.expiresAt
     val remainingSeconds = ((approval.expiresAt - nowMs).coerceAtLeast(0L) + 999L) / 1000L
@@ -116,7 +118,8 @@ fun WebLoginApprovalDialog(
         password = ""
         error = null
         busy = true
-        viewModel.approveWebLoginWithPassword(approval.qrToken, approval.expiresAt, current) { result ->
+        viewModel.approveWebLoginWithPassword(approval, current) { result ->
+            if (disposed.get()) return@approveWebLoginWithPassword
             busy = false
             result.onSuccess { onApproved() }
                 .onFailure { failure ->
@@ -149,12 +152,12 @@ fun WebLoginApprovalDialog(
             qrToken = approval.qrToken,
             expiresAt = approval.expiresAt,
             title = "确认登录网页",
-            subtitle = "验证身份后允许该浏览器进入账号保险箱（AccountVault）",
+            subtitle = "验证身份后允许该浏览器进入 AccountVault",
             onSuccess = { proof ->
                 promptShowing = false
                 if (!disposed.get() && !busy) {
                     busy = true
-                    viewModel.approveWebLoginWithBiometric(proof) { result ->
+                    viewModel.approveWebLoginWithBiometric(proof, approval) { result ->
                         busy = false
                         if (!disposed.get()) {
                             result.onSuccess { onApproved() }
@@ -190,7 +193,7 @@ fun WebLoginApprovalDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "请在手机上核对这些信息，确认这是你刚刚在浏览器打开的账号保险箱（AccountVault）登录页。",
+                    text = "请在手机上核对这些信息，确认这是你刚刚在浏览器打开的 AccountVault 登录页。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                 )
@@ -226,6 +229,13 @@ fun WebLoginApprovalDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.danger,
                         fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                if (approval.zkRequired) {
+                    Text(
+                        text = "零知识登录：确认后本机将用一次性 ECDH 密钥封装 VaultKey 交给该浏览器，服务器无法看到用户密钥或账号明文。请保持保险箱处于解锁状态。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
                     )
                 }
                 if (error != null) {

@@ -29,12 +29,6 @@ import com.muse.vault.ui.VaultViewModel
 import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.theme.LocalMuseColors
 
-/**
- * 外观底部抽屉：在跟随系统 / 浅色 / 深色之间切换，选择后立即写入 SecureStore。
- *
- * @param viewModel 提供 settings 并接收 setTheme
- * @param onDismiss 关闭抽屉
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppearanceSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {

@@ -163,6 +163,11 @@ class SecureStore private constructor(context: Context, fallbackOnly: Boolean) {
         return fresh
     }
 
+    @Synchronized
+    fun setDeviceName(name: String) {
+        applySetting { it.putString(KEY_DEVICE_NAME, name.take(64)) }
+    }
+
     /**
      * 登录/扫码绑定成功后保存服务器地址、设备信息与整组令牌。
      * 同步 commit()，返回是否成功写入磁盘；只能在后台/IO 线程调用，失败时调用方不得进入保险箱。
@@ -241,6 +246,81 @@ class SecureStore private constructor(context: Context, fallbackOnly: Boolean) {
         return value
     }
 
+    /* ---------- 离线包：仅保存硬件封装后的 VaultKey 密文（IV + ciphertext）与同步时间，绝不保存明文 ---------- */
+
+    /** 保存独立 Keystore 认证密钥封装后的 VaultKey（Base64URL 的 IV 与密文）；同步 commit，必须后台线程调用。 */
+    @Synchronized
+    fun saveOfflineKeyWrap(ivB64: String, ciphertextB64: String): Boolean {
+        requireBackgroundThread("saveOfflineKeyWrap")
+        val current = prefs ?: return false
+        if (ivB64.isBlank() || ciphertextB64.isBlank()) return false
+        return try {
+            current.edit()
+                .putString(KEY_OFFLINE_WRAP_IV, ivB64)
+                .putString(KEY_OFFLINE_WRAP_CT, ciphertextB64)
+                .commit()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @Synchronized
+    fun loadOfflineKeyWrap(): Pair<String, String>? {
+        val iv = readString(KEY_OFFLINE_WRAP_IV)
+        val ct = readString(KEY_OFFLINE_WRAP_CT)
+        if (iv.isBlank() || ct.isBlank()) return null
+        return iv to ct
+    }
+
+    /** 清除硬件封装的 VaultKey；返回是否已成功提交（失败时调用方仍会删除 Keystore 别名与离线包）。 */
+    @Synchronized
+    fun clearOfflineKeyWrap(): Boolean {
+        requireBackgroundThread("clearOfflineKeyWrap")
+        val current = prefs ?: return false
+        return try {
+            current.edit()
+                .remove(KEY_OFFLINE_WRAP_IV)
+                .remove(KEY_OFFLINE_WRAP_CT)
+                .commit()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    val offlineLastSyncAt: Long
+        @Synchronized get() = try {
+            prefs?.getLong(KEY_OFFLINE_LAST_SYNC, 0L)?.coerceAtLeast(0L) ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+
+    @Synchronized
+    fun setOfflineLastSyncAt(timestampMs: Long): Boolean {
+        requireBackgroundThread("setOfflineLastSyncAt")
+        val current = prefs ?: return false
+        return try {
+            current.edit().putLong(KEY_OFFLINE_LAST_SYNC, timestampMs.coerceAtLeast(0L)).commit()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 清除离线包相关全部 SecureStore 条目（硬件封装 VaultKey、同步时间）；不触碰登录令牌。 */
+    @Synchronized
+    fun clearOfflineArtifacts(): Boolean {
+        requireBackgroundThread("clearOfflineArtifacts")
+        val current = prefs ?: return false
+        return try {
+            current.edit()
+                .remove(KEY_OFFLINE_WRAP_IV)
+                .remove(KEY_OFFLINE_WRAP_CT)
+                .remove(KEY_OFFLINE_LAST_SYNC)
+                .commit()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     @Synchronized
     fun setTheme(theme: AppTheme) {
         applySetting { it.putString(KEY_THEME, theme.storageValue) }
@@ -302,6 +382,9 @@ class SecureStore private constructor(context: Context, fallbackOnly: Boolean) {
         private const val KEY_BIOMETRIC_LOCK = "biometric_lock"
         private const val KEY_BLOCK_SCREENSHOTS = "block_screenshots"
         private const val KEY_CLIPBOARD_SECONDS = "clipboard_clear_seconds"
+        private const val KEY_OFFLINE_WRAP_IV = "offline_keywrap_iv"
+        private const val KEY_OFFLINE_WRAP_CT = "offline_keywrap_ciphertext"
+        private const val KEY_OFFLINE_LAST_SYNC = "offline_last_sync_at"
         val ALLOWED_CLIPBOARD_SECONDS = setOf(0, 15, 30, 60)
 
         /**

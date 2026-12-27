@@ -49,17 +49,14 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.muse.vault.ui.VaultViewModel
 import com.muse.vault.ui.components.BrandMark
+import com.muse.vault.ui.components.BrandTitle
 import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.components.MusePasswordField
 import com.muse.vault.ui.components.MuseTextField
 import com.muse.vault.ui.components.NoticeBox
+import com.muse.vault.ui.components.OnAppStopped
 import com.muse.vault.ui.theme.LocalMuseColors
 
-/**
- * 登录页：输入服务器地址与管理员密码登录，或打开 App 内扫码对话框扫描网页端的绑定二维码。
- * 密码在提交时立即清空，只作为本次 viewModel.login() 的参数传递。
- * 存在已保存会话但自动登录失败时，提示错误并提供重试入口。
- */
 @Composable
 fun LoginScreen(viewModel: VaultViewModel) {
     val login by viewModel.login.collectAsStateWithLifecycle()
@@ -67,6 +64,9 @@ fun LoginScreen(viewModel: VaultViewModel) {
     var password by remember { mutableStateOf("") }
     var showScanner by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
+    // L-5：管理员密码只存在于本次组合的 remember 中（绝不 rememberSaveable/存 Bundle）；
+    // 切后台、锁屏或离开登录页时立即清空，返回后不会预填可登录。
+    OnAppStopped { password = "" }
 
     val submit: () -> Unit = {
         if (!login.busy && login.serverInput.isNotBlank() && password.isNotBlank()) {
@@ -118,21 +118,23 @@ fun LoginScreen(viewModel: VaultViewModel) {
                     .fillMaxWidth()
                     .widthIn(max = 430.dp)
                     .padding(vertical = 20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                horizontalAlignment = Alignment.Start,
             ) {
                 BrandMark(size = 54.dp)
                 Spacer(Modifier.height(14.dp))
-                Text(
-                    text = "账号保险箱（AccountVault）",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = colors.textPrimary,
+                // 与品牌标记、标语及下方登录卡片共享同一左边缘；品牌严格两行且单行省略，不出现第三行。
+                BrandTitle(
+                    modifier = Modifier.fillMaxWidth(),
+                    primaryStyle = MaterialTheme.typography.headlineMedium,
+                    secondaryStyle = MaterialTheme.typography.titleMedium,
                 )
                 Spacer(Modifier.height(5.dp))
                 Text(
                     text = "私人账号与 2FA，安全保存在你的 Worker",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
-                    textAlign = TextAlign.Center,
+                    textAlign = TextAlign.Start,
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(22.dp))
 

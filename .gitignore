@@ -19,6 +19,8 @@ signing/
 .dev/*.sqlite-*
 .dev/.worker-under-test.mjs
 .dev/check-worker.mjs
+.dev/tests/artifacts/
+.dev/tests/.edge-profile-*/
 *.log
 
 # OS

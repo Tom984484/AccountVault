@@ -76,10 +76,10 @@ object BiometricGate {
                         challenge.destroy()
                         return
                     }
-                    if (challenge.verifyAndFinish(result.cryptoObject?.cipher)) {
-                        onSuccess(BiometricApprovalProof(qrToken, expiresAt))
-                    } else {
-                        onFallback("身份验证未通过，请重试或改用管理员密码")
+                    when (val outcome = challenge.verifyAndFinish(result.cryptoObject?.cipher)) {
+                        is AuthFinishResult.Success -> onSuccess(BiometricApprovalProof(qrToken, expiresAt))
+                        // 不再吞掉失败原因：密钥失效/未认证/密文校验失败返回可重试提示，由界面回退到管理员密码或重新验证。
+                        is AuthFinishResult.Failure -> onFallback(outcome.message)
                     }
                 }
 

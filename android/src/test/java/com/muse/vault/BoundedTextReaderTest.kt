@@ -54,6 +54,18 @@ class BoundedTextReaderTest {
         assertEquals(BoundedTextResult.Loaded(""), readBoundedUtf8Stream(ByteArrayInputStream(ByteArray(0))))
     }
 
+    @Test
+    fun rejectsMalformedUtf8InsteadOfReplacingWithReplacementCharacter() {
+        val bad = byteArrayOf('a'.code.toByte(), 0xFF.toByte(), 'b'.code.toByte())
+        assertEquals(BoundedTextResult.InvalidEncoding, readBoundedUtf8Stream(ByteArrayInputStream(bad)))
+        // 截断的三字节汉字序列（E5 AF 86 缺少末字节）同样是非法 UTF-8。
+        val truncated = byteArrayOf(0xE5.toByte(), 0xAF.toByte())
+        assertEquals(BoundedTextResult.InvalidEncoding, readBoundedUtf8Stream(ByteArrayInputStream(truncated)))
+        // 过长编码的 '/'（C0 AF）在严格模式下必须拒绝。
+        val overlong = byteArrayOf(0xC0.toByte(), 0xAF.toByte())
+        assertEquals(BoundedTextResult.InvalidEncoding, readBoundedUtf8Stream(ByteArrayInputStream(overlong)))
+    }
+
     private class CountingInputStream(private val data: ByteArray) : InputStream() {
         var bytesRead: Int = 0
             private set

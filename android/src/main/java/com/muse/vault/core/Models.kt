@@ -4,12 +4,6 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
-/**
- * 网络 DTO 与界面状态模型。
- * 字段名与 backend/worker.js 的 JSON 键一致；服务端可能省略的字段都带默认值。
- * 界面状态类（AuthState、GroupFilter、AppSettings 等）仅用于 Compose 状态，不参与序列化。
- */
-
 /* ==================== 原生移动端认证 DTO ==================== */
 
 @Serializable
@@ -63,6 +57,8 @@ data class ErrorDto(
     val error: String = "请求失败",
     val code: String? = null,
     val retryAfterSeconds: Int? = null,
+    val currentVersion: Int? = null,
+    val tagsCiphertext: String? = null,
 )
 
 @Serializable
@@ -209,9 +205,14 @@ data class BatchImportResponse(
     val total: Int = 0,
     val imported: Int = 0,
     val updated: Int = 0,
+    val attached: Int = 0,
     val dedupedInBatch: Int = 0,
     val failedCount: Int = 0,
+    /** R-M1：提交结果待确认的记录数（不计入 imported/updated/attached，也不等于确定失败；可能稍后落库，请刷新核对）。 */
+    val pending: Int = 0,
     val errors: List<String> = emptyList(),
+    val error: String? = null,
+    val partial: Boolean = false,
 )
 
 @Serializable
@@ -224,6 +225,8 @@ data class TextExportResponse(
     val count: Int = 0,
     val dedupedCount: Int = 0,
     val brokenCount: Int = 0,
+    val unsafeCount: Int = 0,
+    val warning: String = "",
     val text: String = "",
 )
 
@@ -247,6 +250,13 @@ data class BackupImportResponse(
     val imported: Int = 0,
     val skipped: Int = 0,
     val overwritten: Int = 0,
+    /** R-M1：创建提交结果待确认的记录数（未计入 imported，不自动重发；刷新后核验）。 */
+    val pending: Int = 0,
+    /** M-5/R-M1：不影响已确认记录、但用户必须知晓的未同步/待确认告警（标签目录容量冲突等）。 */
+    val warnings: List<String> = emptyList(),
+    /** M-5：备份恢复后标签目录未能完整同步时的专门告警（含缺失数量与名称）；null 表示目录已完整同步或本次无需同步。 */
+    val tagWarning: String? = null,
+    val error: String? = null,
 )
 
 /* ==================== 双端设备 / 扫码登录网页 DTO ==================== */
@@ -281,6 +291,8 @@ data class QrLoginTokenRequest(
 data class QrLoginApproveRequest(
     @SerialName("qr_token") val qrToken: String,
     val confirm: Boolean = true,
+    /** v3 零知识模式：用 Web 临时公钥封装的 VaultKey；legacy 模式下为 null 且不序列化。 */
+    @SerialName("zk_sealed_key") val zkSealedKey: String? = null,
 )
 
 @Serializable
@@ -294,6 +306,8 @@ data class QrLoginInspectResponse(
     @SerialName("scanned_at") val scannedAt: Long = 0L,
     @SerialName("expires_at") val expiresAt: Long = 0L,
     @SerialName("device_name") val deviceName: String = "",
+    @SerialName("zk_required") val zkRequired: Boolean = false,
+    @SerialName("zk_public_key") val zkPublicKey: String = "",
 )
 
 @Serializable
@@ -311,6 +325,68 @@ data class WebLoginApproval(
     val createdAt: Long,
     val scannedAt: Long,
     val expiresAt: Long,
+    val zkRequired: Boolean = false,
+    val zkPublicKey: String = "",
+)
+
+/* ==================== v3 零知识盲存储 DTO ==================== */
+
+@Serializable
+data class ZkStatusResponse(
+    val ok: Boolean = false,
+    @SerialName("zk_enabled") val zkEnabled: Boolean = false,
+    @SerialName("zk_state") val zkState: String = "legacy",
+    val keyBundle: JsonObject? = null,
+    val serverNow: Long = 0,
+)
+
+@Serializable
+data class ZkRecordDto(
+    val id: String = "",
+    val version: Int = 1,
+    val ciphertext: String = "",
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+)
+
+@Serializable
+data class ZkRecordsResponse(
+    val ok: Boolean = true,
+    val records: List<ZkRecordDto> = emptyList(),
+    val deletedIds: List<String> = emptyList(),
+    val tagsCiphertext: String? = null,
+    val tagsVersion: Int = 0,
+    val cursor: Long = 0,
+    val full: Boolean = false,
+    val hasMore: Boolean = false,
+)
+
+@Serializable
+data class ZkRecordWriteRequest(
+    val id: String? = null,
+    val ciphertext: String,
+)
+
+@Serializable
+data class ZkRecordUpdateRequest(
+    val ciphertext: String,
+    val version: Int,
+)
+
+@Serializable
+data class ZkRecordWriteResponse(
+    val ok: Boolean = true,
+    val record: ZkRecordDto = ZkRecordDto(),
+)
+
+@Serializable
+data class ZkTagsRequest(val ciphertext: String, val version: Int)
+
+@Serializable
+data class ZkTagsWriteResponse(
+    val ok: Boolean = true,
+    val tagsCiphertext: String? = null,
+    val tagsVersion: Int = 0,
 )
 
 /* ==================== 界面状态模型 ==================== */
@@ -343,6 +419,15 @@ sealed interface GroupFilter {
 }
 
 enum class ViewMode { List, Cards }
+
+/** 服务端零知识状态（由 /api/zk/status 决定）；Unknown 表示尚未成功查询，绝不能回退调用旧业务接口。 */
+enum class ZkModeUi { Unknown, Legacy, Migrating, Active }
+
+/** 离线包元信息（不含任何明文或密钥）。 */
+data class OfflineMeta(val enabled: Boolean = false, val lastSyncAt: Long = 0L)
+
+/** v3 解锁后的装载结果：正常联网装载，或因网络失败自动回退到离线快照（只读）。 */
+enum class ZkUnlockOutcome { ONLINE, OFFLINE_FALLBACK }
 
 enum class SortMode(val label: String) {
     UpdatedDesc("按更新时间"),
@@ -431,7 +516,26 @@ data class VaultUiState(
     val devicesLoading: Boolean = false,
     val currentDeviceId: String = "",
     val currentDeviceName: String = "",
-)
+    /** 由 /api/zk/status 决定的模式；Unknown 时界面只显示加载/重试，不调用旧业务接口。 */
+    val zkMode: ZkModeUi = ZkModeUi.Unknown,
+    /** v3 已解锁：VaultKey 与解密缓存只在内存。legacy 模式不使用此字段。 */
+    val zkUnlocked: Boolean = false,
+    val zkBusy: Boolean = false,
+    val zkError: String? = null,
+    /** /api/zk/status 查询失败提示；此时 zkMode 仍为 Unknown，界面提供重试。 */
+    val zkStatusError: String? = null,
+    /** 当前为离线只读数据源（冷启动无网或联网刷新网络失败后进入）。 */
+    val offlineMode: Boolean = false,
+    val offlineEnabled: Boolean = false,
+    val offlineLastSyncAt: Long = 0L,
+    /** SecureStore 中存在硬件封装的 VaultKey（可用于重新解锁/离线生物解锁）。 */
+    val offlineHardwareWrap: Boolean = false,
+    val offlineBusy: Boolean = false,
+    val offlineNotice: String? = null,
+) {
+    /** 离线只读：任何写操作都必须在 ViewModel 层拒绝，UI 同时禁用入口。 */
+    val readOnly: Boolean get() = offlineMode
+}
 
 sealed interface UiEvent {
     data class Toast(val text: String) : UiEvent

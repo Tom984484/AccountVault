@@ -60,10 +60,6 @@ import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 import kotlinx.coroutines.launch
 
-/**
- * 安全设置底部抽屉：应用启动生物识别锁、禁止截屏、剪贴板清除时长与已登录设备列表。
- * 设置修改立即写入 SecureStore；刷新设备与退出设备经 ViewModel 发起，并展示结果/错误。
- */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {

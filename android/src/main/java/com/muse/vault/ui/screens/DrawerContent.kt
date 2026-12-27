@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Backup
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Label
@@ -37,19 +38,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.muse.vault.core.GroupFilter
 import com.muse.vault.core.VaultUiState
+import com.muse.vault.ui.components.BrandTitle
 import com.muse.vault.ui.components.BrandMark
 import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 
-/**
- * 侧边抽屉：展示账号总览 / 全部账号 / 未分组 / 标签分组入口与数量，
- * 以及标签管理、外观、安全、备份、扫一扫登录网页、退出登录等操作入口。
- * 只通过回调通知 VaultScreen，不直接操作 ViewModel。
- */
 @Composable
 fun VaultDrawerContent(
     state: VaultUiState,
@@ -58,8 +56,10 @@ fun VaultDrawerContent(
     onOpenAppearance: () -> Unit,
     onOpenSecurity: () -> Unit,
     onOpenBackup: () -> Unit,
+    onOpenOffline: () -> Unit,
     onScanWebLogin: () -> Unit,
     onLogout: () -> Unit,
+    readOnly: Boolean = false,
 ) {
     val colors = LocalMuseColors.current
     ModalDrawerSheet(
@@ -81,16 +81,23 @@ fun VaultDrawerContent(
             ) {
                 BrandMark(size = 42.dp)
                 Spacer(Modifier.width(12.dp))
-                Column {
-                    Text(
-                        text = "账号保险箱（AccountVault）",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = colors.textPrimary,
+                // 品牌严格左对齐两行；设备名紧随其后、同一左边缘，窄屏两行均单行省略不折出第三行。
+                Column(
+                    modifier = Modifier.weight(1f),
+                    horizontalAlignment = Alignment.Start,
+                ) {
+                    BrandTitle(
+                        primaryStyle = MaterialTheme.typography.titleLarge,
+                        secondaryStyle = MaterialTheme.typography.labelMedium,
                     )
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         text = state.currentDeviceName.ifBlank { "账号与 2FA" },
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
@@ -172,6 +179,18 @@ fun VaultDrawerContent(
                     icon = Icons.Outlined.Backup,
                     label = "加密备份与恢复",
                     onClick = onOpenBackup,
+                    enabled = !readOnly,
+                    badge = if (readOnly) "离线不可用" else null,
+                )
+                DrawerActionRow(
+                    icon = Icons.Outlined.CloudDownload,
+                    label = "下载与离线模式",
+                    onClick = onOpenOffline,
+                    badge = when {
+                        state.offlineMode -> "离线只读"
+                        state.offlineEnabled -> "已启用"
+                        else -> null
+                    },
                 )
                 Spacer(Modifier.height(2.dp))
                 DrawerActionRow(
@@ -232,28 +251,42 @@ private fun DrawerActionRow(
     label: String,
     onClick: () -> Unit,
     tint: androidx.compose.ui.graphics.Color? = null,
+    enabled: Boolean = true,
+    badge: String? = null,
 ) {
     val colors = LocalMuseColors.current
-    val foreground = tint ?: colors.textPrimary
+    val foreground = (tint ?: colors.textPrimary).let { if (enabled) it else it.copy(alpha = 0.42f) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(11.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = tint ?: colors.textSecondary,
+            tint = (tint ?: colors.textSecondary).let { if (enabled) it else it.copy(alpha = 0.42f) },
             modifier = Modifier.size(19.dp),
         )
         Spacer(Modifier.width(11.dp))
         Text(
             text = label,
+            modifier = Modifier.weight(1f),
             style = MaterialTheme.typography.bodyMedium,
             color = foreground,
         )
+        if (badge != null) {
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = badge,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (stateBadgeAccent(badge)) colors.accent else colors.textSecondary,
+                maxLines = 1,
+            )
+        }
     }
 }
+
+private fun stateBadgeAccent(badge: String): Boolean = badge == "离线只读" || badge == "已启用"

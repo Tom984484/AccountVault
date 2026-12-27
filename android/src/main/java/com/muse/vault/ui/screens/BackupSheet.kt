@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,8 +49,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.muse.vault.core.BoundedTextResult
 import com.muse.vault.core.MAX_SENSITIVE_TEXT_BYTES
+import com.muse.vault.core.SafExportKind
+import com.muse.vault.core.SafImportKind
+import com.muse.vault.core.ZkModeUi
 import com.muse.vault.core.fileDateStamp
 import com.muse.vault.core.readBoundedUtf8Text
 import com.muse.vault.ui.VaultViewModel
@@ -57,18 +62,10 @@ import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.components.MusePasswordField
 import com.muse.vault.ui.components.NoticeBox
 import com.muse.vault.ui.components.OnAppStopped
-import com.muse.vault.ui.components.OneShotPayload
 import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-/**
- * 加密 JSON 备份底部抽屉：导出前验证管理员密码并把结果写入用户选择的文件；
- * 导入时读取备份文件、再次验证密码，并选择冲突策略（skip / merge-new / overwrite）。
- * 密码只在输入框与本次请求间传递，不写入持久化状态。
- */
 private const val CONFLICT_SKIP = "skip"
 private const val CONFLICT_MERGE_NEW = "merge-new"
 private const val CONFLICT_OVERWRITE = "overwrite"
@@ -80,6 +77,9 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val uiState by viewModel.state.collectAsStateWithLifecycle()
+    val pendingImport by viewModel.pendingSafImport.collectAsStateWithLifecycle()
+    val zkActive = uiState.zkMode == ZkModeUi.Active
 
     var exportPassword by remember { mutableStateOf("") }
     var exporting by remember { mutableStateOf(false) }
@@ -94,12 +94,10 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
     var conflictMode by remember { mutableStateOf(CONFLICT_SKIP) }
     var importError by remember { mutableStateOf<String?>(null) }
     var importNotice by remember { mutableStateOf<String?>(null) }
+    var importNoticeDanger by remember { mutableStateOf(false) }
 
     // 每次进入后台推进一代：在途请求或文件读取返回时若代数已变，不再把敏感内容写回界面状态。
     var sensitiveEpoch by remember { mutableStateOf(0) }
-    // 仅一次系统“另存为”往返期间保管待写备份 JSON；界面 remember 状态在 ON_STOP 时照常清空。
-    val pendingExportJson = remember { OneShotPayload<String>() }
-
     fun clearSensitiveState() {
         sensitiveEpoch += 1
         exportPassword = ""
@@ -114,28 +112,11 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
     }
 
     OnAppStopped { clearSensitiveState() }
-    DisposableEffect(Unit) {
-        onDispose { pendingExportJson.clear() }
-    }
-
-    val exportFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json"),
-    ) { uri: Uri? ->
-        val json = pendingExportJson.take()
-        if (uri != null && json != null) {
-            val epochAtStart = sensitiveEpoch
-            scope.launch {
-                val saved = writeTextFile(context, uri, json)
-                if (epochAtStart != sensitiveEpoch) return@launch
-                exportNotice = if (saved) "加密备份已保存到所选文件" else null
-                exportError = if (saved) null else "写入备份文件失败，请重试或改用复制"
-            }
-        }
-    }
     val importFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
-        if (uri != null) {
+        // v3 的 OpenDocument 由 VaultScreen 根部 launcher 承接（R-M6）；这里仅保留 legacy 本地选择器。
+        if (uri != null && !zkActive) {
             scope.launch {
                 val epochAtStart = sensitiveEpoch
                 importError = null
@@ -157,9 +138,26 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                         importFileName = ""
                         importError = "读取备份文件失败，请确认文件可访问"
                     }
+                    BoundedTextResult.InvalidEncoding -> {
+                        importJson = null
+                        importFileName = ""
+                        importError = "备份文件不是合法的 UTF-8 文本（包含非法字节），已拒绝读取"
+                    }
                 }
             }
         }
+    }
+
+    // R-M6：v3 选择文件导致的 onStop 会锁库并销毁旧 Sheet；重新解锁后 root 重开本 Sheet，
+    // 在这里原子取回已受限读取的备份 JSON（仅到解锁后的界面内存，不进 StateFlow）。
+    LaunchedEffect(pendingImport?.token, zkActive) {
+        val notice = pendingImport ?: return@LaunchedEffect
+        if (!zkActive || notice.kind != SafImportKind.BACKUP) return@LaunchedEffect
+        val payload = viewModel.takePendingSafImport(SafImportKind.BACKUP) ?: return@LaunchedEffect
+        importJson = payload.text
+        importFileName = payload.fileName.ifBlank { "已选择的备份文件" }
+        importError = null
+        importNotice = null
     }
 
     ModalBottomSheet(
@@ -197,7 +195,11 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             SectionLabel("导出加密备份")
             Spacer(Modifier.height(4.dp))
             Text(
-                "导出前需要再次验证管理员密码。生成的 JSON 已加密，可安全保存到文件或剪贴板。",
+                if (zkActive) {
+                    "零知识模式（v3）：请设置独立的「备份口令」在本机加密导出；不会使用服务器管理员密码作为默认值。备份口令与用户密钥可以相同也可以不同，恢复时必须输入同一备份口令。"
+                } else {
+                    "导出前需要再次验证管理员密码。生成的 JSON 已加密，可安全保存到文件或剪贴板。"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.textSecondary,
             )
@@ -213,8 +215,8 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             MusePasswordField(
                 value = exportPassword,
                 onValueChange = { exportPassword = it },
-                label = "管理员密码",
-                placeholder = "验证身份后生成备份",
+                label = if (zkActive) "备份口令" else "管理员密码",
+                placeholder = if (zkActive) "用于加密此备份的独立口令" else "验证身份后生成备份",
                 enabled = !exporting && exportedJson == null,
             )
             Spacer(Modifier.height(10.dp))
@@ -222,7 +224,7 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                 Button(
                     onClick = {
                         if (exportPassword.isBlank()) {
-                            exportError = "请先输入管理员密码"
+                            exportError = if (zkActive) "请先输入备份口令" else "请先输入管理员密码"
                         } else {
                             exportError = null
                             exportNotice = null
@@ -271,8 +273,8 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                     Button(
                         onClick = {
                             exportedJson?.let { json ->
-                                pendingExportJson.put(json)
-                                exportFileLauncher.launch("vault-backup-${fileDateStamp()}.json")
+                                // M-6：经根部 SAF launcher + 一次性短 TTL 授权写盘（v3 onStop 仍清 VaultKey）。
+                                viewModel.beginSafExport(SafExportKind.BACKUP, "vault-backup-${fileDateStamp()}.json", json)
                             }
                         },
                         modifier = Modifier
@@ -289,7 +291,7 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                     OutlinedButton(
                         onClick = {
                             exportedJson?.let { json ->
-                                viewModel.copyText("账号保险箱（AccountVault）加密备份", json, "加密备份已复制")
+                                viewModel.copyText("AccountVault 加密备份", json, "加密备份已复制")
                             }
                         },
                         modifier = Modifier
@@ -322,7 +324,11 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             SectionLabel("从加密备份恢复")
             Spacer(Modifier.height(4.dp))
             Text(
-                "选择之前导出的加密 JSON 文件。恢复优先用当前 Worker 的 ENCRYPTION_KEY；密钥轮换期可配置 ENCRYPTION_KEY_OLD 解密旧备份，恢复后以当前主密钥重新加密保存。",
+                if (zkActive) {
+                    "选择之前导出的 v3 加密备份 JSON（Web/Android 通用信封）。只需在本机用备份口令解密，再按冲突策略写回为 v3 密文；服务器不参与解密。"
+                } else {
+                    "选择之前导出的加密 JSON 文件。恢复优先用当前 Worker 的 ENCRYPTION_KEY；密钥轮换期可配置 ENCRYPTION_KEY_OLD 解密旧备份，恢复后以当前主密钥重新加密保存。"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.textSecondary,
             )
@@ -332,14 +338,16 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                 Spacer(Modifier.height(10.dp))
             }
             if (importNotice != null) {
-                NoticeBox(text = importNotice.orEmpty(), danger = false)
+                NoticeBox(text = importNotice.orEmpty(), danger = importNoticeDanger)
                 Spacer(Modifier.height(10.dp))
             }
             OutlinedButton(
                 onClick = {
-                    importFileLauncher.launch(
-                        arrayOf("application/json", "text/plain", "application/octet-stream")
-                    )
+                    if (zkActive) {
+                        viewModel.beginSafImport(SafImportKind.BACKUP)
+                    } else {
+                        importFileLauncher.launch(SafImportKind.mimeTypes(SafImportKind.BACKUP))
+                    }
                 },
                 enabled = !importing,
                 modifier = Modifier
@@ -401,8 +409,8 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             MusePasswordField(
                 value = importPassword,
                 onValueChange = { importPassword = it },
-                label = "管理员密码",
-                placeholder = "校验备份并确认恢复",
+                label = if (zkActive) "备份口令" else "管理员密码",
+                placeholder = if (zkActive) "输入导出该备份时设置的备份口令" else "校验备份并确认恢复",
                 enabled = !importing,
             )
             Spacer(Modifier.height(10.dp))
@@ -411,10 +419,11 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                     val json = importJson
                     when {
                         json == null -> importError = "请先选择加密备份文件"
-                        importPassword.isBlank() -> importError = "请先输入管理员密码"
+                        importPassword.isBlank() -> importError = if (zkActive) "请先输入备份口令" else "请先输入管理员密码"
                         else -> {
                             importError = null
                             importNotice = null
+                            importNoticeDanger = false
                             importing = true
                             val epochAtStart = sensitiveEpoch
                             val password = importPassword
@@ -424,10 +433,26 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                 importing = false
                                 if (epochAtStart != sensitiveEpoch) return@launch
                                 result.onSuccess { response ->
-                                    importNotice = "恢复完成：新增 ${response.imported}，跳过 ${response.skipped}，覆盖 ${response.overwritten}（备份共 ${response.totalInBackup} 条）"
-                                    importPassword = ""
-                                    importJson = null
-                                    importFileName = ""
+                                    val detail = buildString {
+                                        append(
+                                            when {
+                                                response.ok -> "恢复完成："
+                                                response.imported + response.overwritten > 0 -> "恢复部分完成（有未同步或未确认项）："
+                                                else -> "恢复未完全成功："
+                                            },
+                                        )
+                                        append("新增 ${response.imported}，跳过 ${response.skipped}，覆盖 ${response.overwritten}")
+                                        if (response.pending > 0) append("，提交结果待确认 ${response.pending}")
+                                        append("（备份共 ${response.totalInBackup} 条）")
+                                        response.error?.takeIf { it.isNotBlank() }?.let { append("\n"); append(it) }
+                                    }
+                                    importNotice = detail
+                                    importNoticeDanger = !response.ok
+                                    if (response.ok) {
+                                        importPassword = ""
+                                        importJson = null
+                                        importFileName = ""
+                                    }
                                     importError = null
                                 }.onFailure { importError = it.message ?: "恢复备份失败" }
                             }
@@ -459,16 +484,6 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
         }
     }
 }
-
-private suspend fun writeTextFile(context: Context, uri: Uri, text: String): Boolean =
-    withContext(Dispatchers.IO) {
-        runCatching {
-            context.contentResolver.openOutputStream(uri, "w")?.use { out ->
-                out.write(text.toByteArray(Charsets.UTF_8))
-            } ?: return@runCatching false
-            true
-        }.getOrDefault(false)
-    }
 
 private fun displayName(context: Context, uri: Uri): String? {
     return runCatching {

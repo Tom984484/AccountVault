@@ -1,6 +1,8 @@
 package com.muse.vault.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -74,30 +76,75 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.muse.vault.core.AccountMeta
 import com.muse.vault.core.GroupFilter
+import com.muse.vault.core.SafExportKind
+import com.muse.vault.core.SafImportKind
 import com.muse.vault.core.SortMode
 import com.muse.vault.core.ViewMode
 import com.muse.vault.core.WebLoginApproval
+import com.muse.vault.core.ZkModeUi
+import com.muse.vault.core.formatDateTime
 import com.muse.vault.core.resolve
 import com.muse.vault.ui.VaultViewModel
+import com.muse.vault.ui.components.BrandTitle
 import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.theme.LocalMuseColors
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
 
-/**
- * 登录后的主界面：账号总览 / 账号列表 / 卡片网格、侧边抽屉、搜索、排序、视图切换与无感分页，
- * 同时是账号详情、编辑、标签管理、安全、备份、外观、文本导入导出与扫码登录等弹层的宿主。
- * 系统返回键逐级关闭弹层、详情、搜索与分组，回到「账号总览」后再按一次才退出 App。
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VaultScreen(viewModel: VaultViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val pendingImport by viewModel.pendingSafImport.collectAsStateWithLifecycle()
     val colors = LocalMuseColors.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val gridState = rememberLazyGridState()
+    // M-6：SAF 导出 launcher 必须注册在 VaultScreen 根部（跨 Sheet 关闭与 v3 锁定后仍存活），
+    // 由一次性 ExportWriteAuthorizer 授权本次系统选择器返回的 URI 写盘；普通 onStop 仍照常清 VaultKey。
+    val jsonExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        viewModel.onSafExportResult(SafExportKind.BACKUP, uri)
+    }
+    val textExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        viewModel.onSafExportResult(SafExportKind.TEXT, uri)
+    }
+    // R-M6：导入文件选择也注册在根部；v3 被系统选择器触发 onStop 自锁/Sheet 关闭后，launcher 与 token 仍存活。
+    // URI 返回只把授权推进到受限读取，真正的写入仍须用户解锁后在重开的 Sheet 中确认。
+    val backupImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        viewModel.onSafImportPickerResult(SafImportKind.BACKUP, uri)
+    }
+    val textImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        viewModel.onSafImportPickerResult(SafImportKind.TEXT, uri)
+    }
+    LaunchedEffect(viewModel) {
+        viewModel.safExportRequests.collect { request ->
+            if (!viewModel.markSafPickerLaunched(request.token)) return@collect
+            try {
+                when (request.kind) {
+                    SafExportKind.BACKUP -> jsonExportLauncher.launch(request.suggestedName)
+                    SafExportKind.TEXT -> textExportLauncher.launch(request.suggestedName)
+                    else -> viewModel.onSafPickerLaunchFailed()
+                }
+            } catch (_: Exception) {
+                viewModel.onSafPickerLaunchFailed()
+            }
+        }
+    }
+    LaunchedEffect(viewModel) {
+        viewModel.safImportRequests.collect { request ->
+            if (!viewModel.markSafImportPickerLaunched(request.token)) return@collect
+            try {
+                when (request.kind) {
+                    SafImportKind.BACKUP -> backupImportLauncher.launch(SafImportKind.mimeTypes(request.kind))
+                    SafImportKind.TEXT -> textImportLauncher.launch(SafImportKind.mimeTypes(request.kind))
+                    else -> viewModel.onSafImportPickerLaunchFailed()
+                }
+            } catch (_: Exception) {
+                viewModel.onSafImportPickerLaunchFailed()
+            }
+        }
+    }
 
     var menuExpanded by remember { mutableStateOf(false) }
     var selectedAccountId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -112,6 +159,29 @@ fun VaultScreen(viewModel: VaultViewModel) {
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var pendingWebLogin by remember { mutableStateOf<WebLoginApproval?>(null) }
     var showWebQrScanner by remember { mutableStateOf(false) }
+    var showOffline by remember { mutableStateOf(false) }
+    val vaultLocked = state.zkMode == ZkModeUi.Active && !state.zkUnlocked
+    val legacyOrUnlocked = state.zkMode == ZkModeUi.Legacy || (state.zkMode == ZkModeUi.Active && state.zkUnlocked)
+    val canEdit = legacyOrUnlocked && !state.readOnly
+
+    // R-M6：文件已安全暂存在 ViewModel 的 importAuthorizer；等 v3 重新解锁后再重开对应 Sheet 并恢复。
+    // 这里只消费非敏感的 kind/token/targetTag 通知，文本始终不进入 Compose remember，直到 Sheet 解锁后主动取走。
+    LaunchedEffect(pendingImport?.token, state.zkUnlocked, state.zkMode, state.readOnly, state.group) {
+        val notice = pendingImport ?: return@LaunchedEffect
+        if (state.zkMode != ZkModeUi.Active || !state.zkUnlocked || state.readOnly) return@LaunchedEffect
+        when (notice.kind) {
+            SafImportKind.BACKUP -> if (!showBackup) showBackup = true
+            SafImportKind.TEXT -> {
+                val target = notice.targetTag ?: return@LaunchedEffect
+                val desired = if (target == "__UNTAGGED__") GroupFilter.Untagged else GroupFilter.Tag(target)
+                if (state.group != desired) {
+                    viewModel.selectGroup(desired)
+                } else if (!showTextTransfer) {
+                    showTextTransfer = true
+                }
+            }
+        }
+    }
 
     val visibleAccounts = state.accounts
     val headerCount = if (state.group is GroupFilter.Overview) state.summaryTotal else state.totalFiltered
@@ -120,6 +190,24 @@ fun VaultScreen(viewModel: VaultViewModel) {
     LaunchedEffect(state.accounts, selectedAccountId) {
         if (selectedAccountId != null && state.accounts.none { it.id == selectedAccountId }) {
             selectedAccountId = null
+        }
+    }
+    // v3 门禁/迁移/状态未知或切后台锁定：关闭并丢弃所有含敏感输入/明文的弹层与选中状态。
+    LaunchedEffect(vaultLocked, state.zkMode) {
+        if (vaultLocked || state.zkMode == ZkModeUi.Migrating || state.zkMode == ZkModeUi.Unknown) {
+            selectedAccountId = null
+            showEditor = false
+            editingAccount = null
+            returnToDetailAfterEdit = false
+            showTags = false
+            showAppearance = false
+            showSecurity = false
+            showBackup = false
+            showTextTransfer = false
+            showOffline = false
+            showLogoutConfirm = false
+            pendingWebLogin = null
+            showWebQrScanner = false
         }
     }
     LaunchedEffect(state.group, state.searchQuery, state.sortMode) {
@@ -162,7 +250,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
     val canNavigateBack = selectedAccountId != null ||
         showEditor || showTags || showAppearance || showSecurity || showBackup ||
         showTextTransfer || showLogoutConfirm || pendingWebLogin != null ||
-        showWebQrScanner ||
+        showWebQrScanner || showOffline ||
         drawerState.isOpen || state.searchExpanded || state.group !is GroupFilter.Overview
 
     // 系统侧边返回 / 返回键：逐级关闭弹层、详情、搜索与分组，回到「账号总览」后再按一次才退出 App。
@@ -191,6 +279,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
             showAppearance -> showAppearance = false
             showSecurity -> showSecurity = false
             showBackup -> showBackup = false
+            showOffline -> showOffline = false
             showTextTransfer -> showTextTransfer = false
             drawerState.isOpen -> scope.launch { drawerState.close() }
             state.searchExpanded -> viewModel.closeSearch()
@@ -211,10 +300,12 @@ fun VaultScreen(viewModel: VaultViewModel) {
                 onOpenAppearance = { closeDrawerThen { showAppearance = true } },
                 onOpenSecurity = { closeDrawerThen { showSecurity = true } },
                 onOpenBackup = { closeDrawerThen { showBackup = true } },
+                onOpenOffline = { closeDrawerThen { showOffline = true } },
                 onScanWebLogin = {
                     closeDrawerThen { showWebQrScanner = true }
                 },
                 onLogout = { closeDrawerThen { showLogoutConfirm = true } },
+                readOnly = state.readOnly,
             )
         },
     ) {
@@ -232,13 +323,21 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                     onClear = { viewModel.updateSearch("") },
                                 )
                             } else {
-                                Text(
-                                    text = "${state.group.title()} · $headerCount",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = colors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                // 顶栏品牌：统一 BrandTitle，严格左对齐两行（账号保险箱 / AccountVault），
+                                // 下方分组计数与品牌共享同一列左边缘；两行均单行省略，窄屏不折出第三行。
+                                Column(horizontalAlignment = Alignment.Start) {
+                                    BrandTitle(
+                                        primaryStyle = MaterialTheme.typography.titleMedium,
+                                        secondaryStyle = MaterialTheme.typography.labelSmall,
+                                    )
+                                    Text(
+                                        text = "${state.group.title()} · $headerCount",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         },
                         navigationIcon = {
@@ -377,20 +476,57 @@ fun VaultScreen(viewModel: VaultViewModel) {
                             trackColor = colors.background,
                         )
                     }
+                    if (state.offlineMode) {
+                        // 离线只读：顶部常驻提示 + 上次同步时间 + 手动同步入口（唯一会尝试联网的显式动作）。
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.accentSoft,
+                            border = BorderStroke(1.dp, colors.accentBorder),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "离线模式 · 只读",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.accent,
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "上次同步：${formatDateTime(state.offlineLastSyncAt)} · 仅可查看与复制",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                TextButton(onClick = { viewModel.refresh() }, enabled = !state.refreshing) {
+                                    Text(if (state.refreshing) "同步中…" else "刷新/同步", color = colors.accent)
+                                }
+                            }
+                        }
+                    }
                 }
             },
             floatingActionButton = {
-                FloatingActionButton(
-                    onClick = {
-                        editingAccount = null
-                        returnToDetailAfterEdit = false
-                        showEditor = true
-                    },
-                    containerColor = colors.accent,
-                    contentColor = colors.onAccent,
-                    shape = RoundedCornerShape(17.dp),
-                ) {
-                    Icon(Icons.Outlined.Add, contentDescription = "新增账号")
+                if (canEdit) {
+                    FloatingActionButton(
+                        onClick = {
+                            editingAccount = null
+                            returnToDetailAfterEdit = false
+                            showEditor = true
+                        },
+                        containerColor = colors.accent,
+                        contentColor = colors.onAccent,
+                        shape = RoundedCornerShape(17.dp),
+                    ) {
+                        Icon(Icons.Outlined.Add, contentDescription = "新增账号")
+                    }
                 }
             },
         ) { innerPadding ->
@@ -409,10 +545,13 @@ fun VaultScreen(viewModel: VaultViewModel) {
                         } else {
                             OverviewContent(
                                 state = state,
+                                readOnly = state.readOnly,
                                 onAddAccount = {
-                                    editingAccount = null
-                                    returnToDetailAfterEdit = false
-                                    showEditor = true
+                                    if (canEdit) {
+                                        editingAccount = null
+                                        returnToDetailAfterEdit = false
+                                        showEditor = true
+                                    }
                                 },
                                 onOpenTags = { showTags = true },
                                 onSelectGroup = viewModel::selectGroup,
@@ -493,11 +632,13 @@ fun VaultScreen(viewModel: VaultViewModel) {
                 selectedAccountId = null
             },
             onEdit = {
-                viewModel.hideSecret(selectedAccount.id)
-                selectedAccountId = null
-                editingAccount = selectedAccount
-                returnToDetailAfterEdit = true
-                showEditor = true
+                if (canEdit) {
+                    viewModel.hideSecret(selectedAccount.id)
+                    selectedAccountId = null
+                    editingAccount = selectedAccount
+                    returnToDetailAfterEdit = true
+                    showEditor = true
+                }
             },
             onDeleted = {
                 viewModel.hideSecret(selectedAccount.id)
@@ -506,7 +647,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
         )
     }
 
-    if (showEditor) {
+    if (showEditor && canEdit) {
         AccountEditorSheet(
             viewModel = viewModel,
             editing = editingAccount,
@@ -536,11 +677,14 @@ fun VaultScreen(viewModel: VaultViewModel) {
     if (showSecurity) {
         SecuritySheet(viewModel = viewModel, onDismiss = { showSecurity = false })
     }
-    if (showBackup) {
+    if (showBackup && canEdit) {
         BackupSheet(viewModel = viewModel, onDismiss = { showBackup = false })
     }
-    if (showTextTransfer && (state.group is GroupFilter.Tag || state.group is GroupFilter.Untagged)) {
+    if (showTextTransfer && canEdit && (state.group is GroupFilter.Tag || state.group is GroupFilter.Untagged)) {
         TextTransferSheet(viewModel = viewModel, group = state.group, onDismiss = { showTextTransfer = false })
+    }
+    if (showOffline) {
+        OfflineModeSheet(viewModel = viewModel, onDismiss = { showOffline = false })
     }
 
     pendingWebLogin?.let { approval ->
@@ -550,7 +694,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
             onDismiss = { pendingWebLogin = null },
             onApproved = {
                 pendingWebLogin = null
-                viewModel.onQrScanError("已确认登录网页，浏览器将自动进入账号保险箱（AccountVault）")
+                viewModel.onQrScanError("已确认登录网页，浏览器将自动进入 AccountVault")
             },
         )
     }
@@ -585,7 +729,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
             titleContentColor = colors.textPrimary,
             textContentColor = colors.textSecondary,
             title = { Text("退出当前设备") },
-            text = { Text("将立即撤销本机的移动端长期会话，下次打开需要输入管理员密码或重新扫码绑定。") },
+            text = { Text("将立即撤销本机的移动端长期会话，并清除本机离线包与硬件封装密钥；下次打开需要输入管理员密码或重新扫码绑定。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -603,6 +747,9 @@ fun VaultScreen(viewModel: VaultViewModel) {
             },
         )
     }
+
+    // v3 门禁：状态未知/迁移提示/用户密钥或硬件生物解锁；放在最上层，未解锁时阻断所有底层交互。
+    ZkGateDialog(viewModel = viewModel)
 }
 
 @Composable

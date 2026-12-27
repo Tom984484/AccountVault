@@ -36,7 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,10 +50,14 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.muse.vault.core.BatchImportResponse
 import com.muse.vault.core.BoundedTextResult
 import com.muse.vault.core.GroupFilter
 import com.muse.vault.core.MAX_SENSITIVE_TEXT_BYTES
+import com.muse.vault.core.SafExportKind
+import com.muse.vault.core.SafImportKind
+import com.muse.vault.core.ZkModeUi
 import com.muse.vault.core.fileDateStamp
 import com.muse.vault.core.readBoundedUtf8Text
 import com.muse.vault.ui.VaultViewModel
@@ -62,19 +66,11 @@ import com.muse.vault.ui.components.MusePasswordField
 import com.muse.vault.ui.components.MuseTextField
 import com.muse.vault.ui.components.NoticeBox
 import com.muse.vault.ui.components.OnAppStopped
-import com.muse.vault.ui.components.OneShotPayload
 import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 import com.muse.vault.ui.theme.MonoNumeric
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-/**
- * 当前分组的文本导入 / 导出底部抽屉。
- * 导入按 `账号----密码----2FA种子` 解析后调用批量导入接口；导出需再次输入管理员密码；
- * 文件读写通过系统文件选择器完成，结果显示在本地状态中，不持久化敏感内容。
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TextTransferSheet(
@@ -86,6 +82,9 @@ fun TextTransferSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val uiState by viewModel.state.collectAsStateWithLifecycle()
+    val pendingImport by viewModel.pendingSafImport.collectAsStateWithLifecycle()
+    val zkActive = uiState.zkMode == ZkModeUi.Active
 
     var tab by remember { mutableStateOf(0) } // 0 导入，1 导出
     var importText by remember { mutableStateOf("") }
@@ -102,9 +101,6 @@ fun TextTransferSheet(
 
     // 每次进入后台推进一代：在途请求返回时若代数已变，不再把明文或结果写回界面状态。
     var sensitiveEpoch by remember { mutableStateOf(0) }
-    // 仅一次系统“另存为”往返期间保管待写文本；界面 remember 状态在 ON_STOP 时照常清空。
-    val pendingExportText = remember { OneShotPayload<String>() }
-
     fun clearSensitiveState() {
         sensitiveEpoch += 1
         importText = ""
@@ -118,14 +114,12 @@ fun TextTransferSheet(
     }
 
     OnAppStopped { clearSensitiveState() }
-    DisposableEffect(Unit) {
-        onDispose { pendingExportText.clear() }
-    }
 
     val importFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
-        if (uri != null) {
+        // v3 的 OpenDocument 由 VaultScreen 根部 launcher 承接（R-M6）；这里仅保留 legacy 本地选择器。
+        if (uri != null && !zkActive) {
             scope.launch {
                 val epochAtStart = sensitiveEpoch
                 importError = null
@@ -147,25 +141,26 @@ fun TextTransferSheet(
                         importFileName = ""
                         importError = "读取 .txt 文件失败，请确认文件可访问且为 UTF-8 文本"
                     }
+                    BoundedTextResult.InvalidEncoding -> {
+                        importText = ""
+                        importFileName = ""
+                        importError = "文本文件不是合法的 UTF-8 文本（包含非法字节），已拒绝读取"
+                    }
                 }
             }
         }
     }
-    val exportFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/plain"),
-    ) { uri: Uri? ->
-        val data = pendingExportText.take()
-        if (uri != null && data != null) {
-            val epochAtStart = sensitiveEpoch
-            scope.launch {
-                val saved = writeTransferText(context, uri, data)
-                if (epochAtStart != sensitiveEpoch) return@launch
-                exportNotice = if (saved) "导出文本已保存为 .txt 文件" else null
-                exportError = if (saved) null else "写入 .txt 文件失败，请重试或改用复制"
-            }
-        }
+    // R-M6：root 在重新解锁并恢复目标分组后重开本 Sheet；此处才取回暂存的 UTF-8 文本供用户确认导入。
+    LaunchedEffect(pendingImport?.token, zkActive) {
+        val notice = pendingImport ?: return@LaunchedEffect
+        if (!zkActive || notice.kind != SafImportKind.TEXT) return@LaunchedEffect
+        val payload = viewModel.takePendingSafImport(SafImportKind.TEXT) ?: return@LaunchedEffect
+        tab = 0
+        importText = payload.text
+        importFileName = payload.fileName.ifBlank { "已选择的 .txt 文件" }
+        importError = null
+        importResult = null
     }
-
     val sanitizedGroup = group.title().replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").ifBlank { "group" }
     val targetText = group.title()
 
@@ -201,7 +196,8 @@ fun TextTransferSheet(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
                     selected = tab == 0,
-                    onClick = { tab = 0 },
+                    onClick = { if (!importing && !exporting) tab = 0 },
+                    enabled = !importing && !exporting,
                     label = { Text("导入文本") },
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = colors.card,
@@ -212,7 +208,8 @@ fun TextTransferSheet(
                 )
                 FilterChip(
                     selected = tab == 1,
-                    onClick = { tab = 1 },
+                    onClick = { if (!importing && !exporting) tab = 1 },
+                    enabled = !importing && !exporting,
                     label = { Text("导出文本") },
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = colors.card,
@@ -250,7 +247,17 @@ fun TextTransferSheet(
                 }
                 importResult?.let { result ->
                     val detail = buildString {
-                        append("导入完成：读取 ${result.total} 行，新增 ${result.imported}，更新 ${result.updated}，批内去重 ${result.dedupedInBatch}，失败 ${result.failedCount}")
+                        append(
+                            when {
+                                result.ok -> "导入完成："
+                                result.pending > 0 && result.failedCount == 0 -> "导入结果待确认："
+                                else -> "导入未完全成功："
+                            },
+                        )
+                        append("读取 ${result.total} 行，新增 ${result.imported}，更新 ${result.updated}")
+                        if (result.attached > 0) append("，多标签剥离后另存 ${result.attached}")
+                        append("，批内去重 ${result.dedupedInBatch}，失败 ${result.failedCount}")
+                        if (result.pending > 0) append("，待确认 ${result.pending}")
                         if (result.errors.isNotEmpty()) {
                             append("\n")
                             append(result.errors.take(3).joinToString("\n"))
@@ -258,7 +265,7 @@ fun TextTransferSheet(
                     }
                     NoticeBox(
                         text = detail,
-                        danger = result.failedCount > 0 && result.imported == 0 && result.updated == 0,
+                        danger = result.failedCount > 0 || result.pending > 0,
                     )
                     Spacer(Modifier.height(10.dp))
                 }
@@ -286,7 +293,11 @@ fun TextTransferSheet(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            importFileLauncher.launch(arrayOf("text/plain", "text/*"))
+                            if (zkActive) {
+                                viewModel.beginSafImport(SafImportKind.TEXT)
+                            } else {
+                                importFileLauncher.launch(SafImportKind.mimeTypes(SafImportKind.TEXT))
+                            }
                         },
                         enabled = !importing,
                         shape = RoundedCornerShape(12.dp),
@@ -362,7 +373,11 @@ fun TextTransferSheet(
                 SectionLabel("导出「$targetText」内的账号文本")
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "导出前必须再次验证管理员密码。导出内容按「账号----密码----2fa」输出，可用复制或保存为 .txt。",
+                    if (zkActive) {
+                        "零知识模式（v3）：导出前仍会向服务器验证管理员密码；导出文本仅在本机解密后生成，不调用旧服务端文本接口。格式为「账号----密码----2fa」，可用复制或保存为 .txt。"
+                    } else {
+                        "导出前必须再次验证管理员密码。导出内容按「账号----密码----2fa」输出，可用复制或保存为 .txt。"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textSecondary,
                 )
@@ -402,7 +417,9 @@ fun TextTransferSheet(
                                     result.onSuccess { response ->
                                         exportedText = response.text
                                         exportPassword = ""
-                                        exportNotice = "已生成导出内容：${response.count} 条（去重 ${response.dedupedCount}，跳过损坏 ${response.brokenCount}）"
+                                        exportNotice = "已生成导出内容：${response.count} 条（去重 ${response.dedupedCount}，跳过损坏 ${response.brokenCount}" +
+                                            (if (response.unsafeCount > 0) "，跳过含 ---- 或换行 ${response.unsafeCount}" else "") + "）" +
+                                            (if (response.warning.isNotBlank()) "\n${response.warning}" else "")
                                     }.onFailure { exportError = it.message ?: "导出文本失败" }
                                 }
                             }
@@ -452,8 +469,13 @@ fun TextTransferSheet(
                         Button(
                             onClick = {
                                 exportedText?.let { text ->
-                                    pendingExportText.put(text)
-                                    exportFileLauncher.launch("vault-${sanitizedGroup}-${fileDateStamp()}.txt")
+                                    // M-6/AV-A09：与加密备份共用根部 SAF launcher + 一次性短 TTL 授权。
+                                    // 系统 CreateDocument 导致的 onStop 仍会锁定 v3，但不会夺走这次已授权的写盘。
+                                    viewModel.beginSafExport(
+                                        SafExportKind.TEXT,
+                                        "vault-${sanitizedGroup}-${fileDateStamp()}.txt",
+                                        text,
+                                    )
                                 }
                             },
                             modifier = Modifier
@@ -470,7 +492,7 @@ fun TextTransferSheet(
                         OutlinedButton(
                             onClick = {
                                 exportedText?.let { text ->
-                                    viewModel.copyText("账号保险箱（AccountVault）文本导出", text, "导出文本已复制")
+                                    viewModel.copyText("AccountVault 文本导出", text, "导出文本已复制")
                                 }
                             },
                             modifier = Modifier
@@ -499,16 +521,6 @@ fun TextTransferSheet(
         }
     }
 }
-
-private suspend fun writeTransferText(context: Context, uri: Uri, text: String): Boolean =
-    withContext(Dispatchers.IO) {
-        runCatching {
-            context.contentResolver.openOutputStream(uri, "w")?.use { out ->
-                out.write(text.toByteArray(Charsets.UTF_8))
-            } ?: return@runCatching false
-            true
-        }.getOrDefault(false)
-    }
 
 private fun transferDisplayName(context: Context, uri: Uri): String? {
     return runCatching {

@@ -50,10 +50,6 @@ import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 import kotlinx.coroutines.launch
 
-/**
- * 标签管理底部抽屉：创建、重命名、删除标签，并提供常用平台快捷项。
- * 重命名/删除由服务端同步更新关联账号上的标签；操作结果用于刷新抽屉内列表。
- */
 private val PRESET_PLATFORMS = listOf(
     "Google", "GitHub", "X", "Discord", "TikTok",
     "PayPal", "OpenAI", "Apple", "Microsoft", "Telegram",
@@ -66,6 +62,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
     val colors = LocalMuseColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
+    val readOnly = state.readOnly
 
     var newName by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -77,6 +74,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
     val addTag: (String) -> Unit = { raw ->
         val clean = raw.trim().take(32)
         when {
+            readOnly -> error = "离线只读模式下不可修改标签；请联网同步并恢复在线后再试"
             clean.isEmpty() -> error = "请输入标签名称"
             clean == "未分组" || clean == "全部账号" -> error = "不能使用系统保留分组名"
             state.tags.any { it.equals(clean, ignoreCase = true) } -> error = "该标签已存在"
@@ -99,6 +97,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
         val clean = renameValue.trim().take(32)
         when {
             old == null || busy -> Unit
+            readOnly -> error = "离线只读模式下不可修改标签；请联网同步并恢复在线后再试"
             clean.isEmpty() -> error = "新标签名称不能为空"
             clean == "未分组" || clean == "全部账号" -> error = "不能使用系统保留分组名"
             clean.equals(old, ignoreCase = true) -> {
@@ -155,6 +154,10 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             MuseDivider()
             Spacer(Modifier.height(16.dp))
 
+            if (readOnly) {
+                NoticeBox(text = "离线只读模式：标签的新增、重命名与删除已禁用，请联网同步并恢复在线后再操作。", danger = false)
+                Spacer(Modifier.height(12.dp))
+            }
             if (error != null) {
                 NoticeBox(text = error.orEmpty())
                 Spacer(Modifier.height(12.dp))
@@ -169,13 +172,13 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                         onValueChange = { newName = it },
                         label = "标签名称",
                         placeholder = "例如：工作、社交",
-                        enabled = !busy,
+                        enabled = !busy && !readOnly,
                     )
                 }
                 Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = { addTag(newName) },
-                    enabled = !busy && newName.isNotBlank(),
+                    enabled = !busy && !readOnly && newName.isNotBlank(),
                     shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accent,
@@ -199,7 +202,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                     AssistChip(
                         onClick = { addTag(platform) },
                         label = { Text(platform) },
-                        enabled = !busy && !exists,
+                        enabled = !busy && !readOnly && !exists,
                         leadingIcon = if (exists) {
                             {
                                 Icon(
@@ -239,10 +242,10 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                     value = renameValue,
                                     onValueChange = { renameValue = it },
                                     label = "新名称",
-                                    enabled = !busy,
+                                    enabled = !busy && !readOnly,
                                 )
                             }
-                            IconButton(onClick = confirmRename, enabled = !busy) {
+                            IconButton(onClick = confirmRename, enabled = !busy && !readOnly) {
                                 Icon(Icons.Outlined.Check, contentDescription = "确认重命名", tint = colors.accent)
                             }
                             IconButton(
@@ -251,7 +254,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                     renameValue = ""
                                     error = null
                                 },
-                                enabled = !busy,
+                                enabled = !busy && !readOnly,
                             ) {
                                 Icon(Icons.Outlined.Close, contentDescription = "取消重命名", tint = colors.textSecondary)
                             }
@@ -281,7 +284,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                     renamingTag = tag
                                     renameValue = tag
                                 },
-                                enabled = !busy,
+                                enabled = !busy && !readOnly,
                             ) {
                                 Icon(Icons.Outlined.Edit, contentDescription = "重命名 $tag", tint = colors.textSecondary)
                             }
@@ -290,7 +293,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                     error = null
                                     deletingTag = tag
                                 },
-                                enabled = !busy,
+                                enabled = !busy && !readOnly,
                             ) {
                                 Icon(Icons.Outlined.Delete, contentDescription = "删除 $tag", tint = colors.danger)
                             }
@@ -313,6 +316,11 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                 TextButton(
                     onClick = {
                         val target = deletingTag ?: return@TextButton
+                        if (readOnly) {
+                            deletingTag = null
+                            error = "离线只读模式下不可修改标签；请联网同步并恢复在线后再试"
+                            return@TextButton
+                        }
                         busy = true
                         error = null
                         scope.launch {

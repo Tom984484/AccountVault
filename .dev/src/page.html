@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
-  <title>账号保险箱（AccountVault）</title>
+  <title>账号保险箱 · AccountVault</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="shortcut icon" href="/favicon.ico" />
   <style nonce="${nonceAttr}">
@@ -21,7 +21,7 @@
           <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
         </svg>
       </div>
-      <h1 class="login-title">账号保险箱（AccountVault）</h1>
+      <h1 class="login-title brand-lockup"><span class="brand-cn">账号保险箱</span><span class="brand-en">AccountVault</span></h1>
 
       <div class="login-tabs" role="tablist" aria-label="登录方式">
         <button id="loginTabPassword" class="login-tab" type="button" role="tab" aria-selected="true" aria-controls="loginPasswordPane">主密码登录</button>
@@ -63,9 +63,35 @@
         </div>
         <p id="loginQrStatus" class="login-qr-status" aria-live="polite">登录已退出，请重新扫码</p>
         <p id="loginQrCountdown" class="login-qr-countdown" aria-live="polite"></p>
-        <p class="hint">打开已登录的「账号保险箱（AccountVault）」App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
+        <p class="hint">打开已登录的 AccountVault App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
         <button id="loginQrRefreshBtn" class="btn block mt-10" type="button">刷新二维码</button>
       </div>
+    </form>
+  </section>
+
+  <!-- 零知识解锁：v3 active 时管理员密码只建立会话，必须输入用户密钥在浏览器内解封 VaultKey 才显示保险箱 -->
+  <section id="zkUnlockView" class="login hidden">
+    <form id="zkUnlockForm" class="login-card zk-unlock-card" autocomplete="off">
+      <div class="login-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="11" width="16" height="9" rx="2"></rect>
+          <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
+        </svg>
+      </div>
+      <h1 class="login-title brand-lockup"><span class="brand-cn">账号保险箱</span><span class="brand-en">AccountVault</span></h1>
+      <div class="zk-pill">零知识加密已启用</div>
+      <p class="zk-lead">请输入用户密钥，在本机解封加密账号数据的 VaultKey。用户密钥只在本页内存中参与密钥派生，不会上传到服务器。</p>
+      <div id="zkUnlockError" class="notice danger hidden" role="alert"></div>
+      <div class="block">
+        <label class="label" for="zkUnlockInput">用户密钥</label>
+        <div class="input-wrap">
+          <input id="zkUnlockInput" class="input" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入解锁保险箱的用户密钥" required />
+          <button type="button" class="icon-btn in-input" id="toggleZkUnlockPwd" aria-label="显示或隐藏用户密钥" title="显示或隐藏用户密钥"></button>
+        </div>
+      </div>
+      <button id="zkUnlockBtn" class="btn primary block" type="submit">解锁保险箱</button>
+      <button id="zkUnlockLogoutBtn" class="btn ghost block mt-10" type="button">退出登录</button>
+      <p class="hint zk-unlock-foot">VaultKey 只存在于当前页面内存；锁定、退出、切到后台或离开页面都会清除。</p>
     </form>
   </section>
 
@@ -79,7 +105,7 @@
             <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
           </svg>
         </div>
-        <div class="brand-name">账号保险箱（AccountVault）</div>
+        <div class="brand-name brand-lockup"><span class="brand-cn">账号保险箱</span><span class="brand-en">AccountVault</span></div>
       </div>
 
       <nav class="nav" id="sideNav" aria-label="分组导航"></nav>
@@ -89,6 +115,7 @@
         <button class="foot-btn" id="themeToggleBtn" type="button">外观：跟随系统</button>
         <button class="foot-btn" id="settingsModalBtn" type="button">安全设置</button>
         <button class="foot-btn" id="backupModalBtn" type="button">备份与恢复</button>
+        <button class="foot-btn hidden" id="zkMigrateBtn" type="button"></button>
         <button class="foot-btn" id="lockNowBtn" type="button">立即锁定</button>
         <button class="foot-btn" id="logoutBtn" type="button">退出登录</button>
       </div>
@@ -134,6 +161,10 @@
         <div id="legacyV1Banner" class="notice warn hidden">
           <span id="legacyV1Text"></span>
           <button id="upgradeV1Btn" class="btn sm" type="button">升级密文</button>
+        </div>
+        <div id="zkMigratingBanner" class="notice warn hidden">
+          <span id="zkMigratingBannerText"></span>
+          <button id="zkBannerContinueBtn" class="btn sm" type="button">继续迁移</button>
         </div>
         <div id="loadingBanner" class="list hidden" aria-live="polite">
           <div class="skel"></div><div class="skel"></div><div class="skel"></div>
@@ -320,9 +351,12 @@
           <div id="textIoExportPanel" class="block io-panel" role="tabpanel" aria-labelledby="textIoTabExport" aria-hidden="true" inert>
             <form id="textExportForm" autocomplete="off">
               <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
-              <label class="label" for="textExportPwd">导出</label>
-              <input id="textExportPwd" name="admin-password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入管理员密码确认身份" />
-              <p class="hint">导出的是明文文本，请自己保管好。要连标签一起备份全部数据，用「备份与恢复」。</p>
+              <div id="textExportPwdBlock">
+                <label class="label" for="textExportPwd">导出</label>
+                <input id="textExportPwd" name="admin-password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入管理员密码确认身份" />
+              </div>
+              <p id="textExportHint" class="hint">导出的是明文文本，请自己保管好。要连标签一起备份全部数据，用「备份与恢复」。</p>
+              <p id="textExportV3Note" class="hint hidden">零知识模式下，文本由本页已解锁的数据在本地生成，不会上传服务器，也不再要求管理员密码。</p>
               <div class="grid-2 mt-10">
                 <button id="doTextCopyExportBtn" type="button" class="btn">复制到剪贴板</button>
                 <button id="doTextExportBtn" type="submit" class="btn">下载 .txt</button>
@@ -401,6 +435,7 @@
             <option value="60">离开 60 秒后锁定</option>
             <option value="off">不处理</option>
           </select>
+          <p class="hint">零知识加密启用后，切到后台、锁屏或离开页面会立即丢弃内存中的 VaultKey 与明文并锁定，不受此项影响。</p>
         </div>
         <div class="block">
           <label class="label" for="settingClipboardSeconds">复制账号数据后尝试清除剪贴板（尽力而为）</label>
@@ -416,6 +451,11 @@
           <span class="label">绑定手机</span>
           <p class="hint mt-0">生成 60 秒有效的一次性二维码，用 Android App 扫码即可绑定，不必在手机上输入管理员密码。</p>
           <button id="pairPhoneBtn" type="button" class="btn mt-10">绑定手机</button>
+        </div>
+        <div id="zkSettingsBlock" class="block hidden">
+          <span class="label">零知识加密</span>
+          <p id="zkSettingsDesc" class="hint mt-0"></p>
+          <button id="zkSettingsMigrateBtn" type="button" class="btn mt-10"></button>
         </div>
         <div class="divider"></div>
         <div class="block">
@@ -477,7 +517,8 @@
         <form id="backupExportForm" class="block" autocomplete="off">
           <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <span class="label">导出</span>
-          <p class="hint mt-0">备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时优先使用当前 ENCRYPTION_KEY；若备份由旧密钥加密，且服务端在密钥轮换期间仍配置对应的 ENCRYPTION_KEY_OLD，可恢复并自动改用当前主密钥重新保存。导入完成前须保留匹配的旧密钥。</p>
+          <p id="backupExportHint" class="hint mt-0">备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时优先使用当前 ENCRYPTION_KEY；若备份由旧密钥加密，且服务端在密钥轮换期间仍配置对应的 ENCRYPTION_KEY_OLD，可恢复并自动改用当前主密钥重新保存。导入完成前须保留匹配的旧密钥。</p>
+          <p id="backupExportV3Hint" class="hint mt-0 hidden">v3 备份使用你在此单独输入的「备份口令」在浏览器本地加密（PBKDF2 600000 次 + HKDF + AES-256-GCM），包含全部账号与标签。备份口令不上传，也不是管理员密码或用户密钥，请单独妥善保管。</p>
           <input id="backupAdminPassword" name="admin-password" class="input mt-10" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="管理员密码" placeholder="输入管理员密码确认身份" />
           <button id="doExportBackupBtn" type="submit" class="btn primary block mt-10">下载加密备份</button>
         </form>
@@ -488,6 +529,7 @@
           <div class="file-row">
             <input id="backupFileInput" type="file" accept="application/json,.json" aria-label="选择备份文件" />
           </div>
+          <p id="backupRestoreV3Hint" class="hint hidden">在 v3 模式下恢复：输入该备份文件对应的「备份口令」。文件只在浏览器内存中解密，记录会重新加密为新的 v3 密文；恢复不会调用旧服务端备份接口。</p>
           <label class="label mt-12" for="backupConflictMode">遇到已存在的记录时</label>
           <select id="backupConflictMode" class="select">
             <option value="skip">跳过，保留现有记录</option>
@@ -503,7 +545,56 @@
     </div>
   </div>
 
-  <!-- 服务不可用（运行时配置校验 503）：留在原地说明原因，不自动刷新 -->
+  <!-- Web 专属：零知识加密迁移（仅 zk_enabled !== true 时由 JS 显示；active 时永久隐藏且清空文案） -->
+  <div id="zkMigrateModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="zkMigrateTitle">
+    <div class="modal modal-md">
+      <div class="modal-head">
+        <h2 id="zkMigrateTitle" class="modal-title">启用零知识加密</h2>
+        <button type="button" class="icon-btn" id="closeZkMigrateBtn" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <div id="zkMigrateError" class="notice danger hidden" role="alert"></div>
+        <div class="notice warn zk-warn" role="note">
+          <strong>用户密钥永不上传，丢失无法找回，请先备份。</strong>
+          忘记用户密钥后，服务器管理员密码、旧服务端密钥或任何找回流程都无法恢复账号数据；请立即把用户密钥保存在可信的离线位置。
+        </div>
+        <div id="zkMigrateResumeNotice" class="notice hidden" role="status"></div>
+        <form id="zkMigrateForm" autocomplete="off">
+          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+          <div class="block">
+            <label class="label" for="zkMigrateAdminPassword">管理员密码<span class="label-opt">再次验证身份，不用于加密</span></label>
+            <input id="zkMigrateAdminPassword" name="admin-password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入当前管理员密码" />
+          </div>
+          <div class="block">
+            <label class="label" id="zkMigrateUserKeyLabel" for="zkMigrateUserKey">设置用户密钥</label>
+            <input id="zkMigrateUserKey" name="vault-user-key" class="input" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入用户密钥（只在本机参与密钥派生）" />
+            <p id="zkMigrateUserKeyHint" class="hint"></p>
+          </div>
+          <div id="zkMigrateUserKey2Block" class="block">
+            <label class="label" for="zkMigrateUserKey2">再次输入用户密钥</label>
+            <input id="zkMigrateUserKey2" name="vault-user-key-confirm" class="input" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="再输入一次，确认没有输错" />
+          </div>
+          <div id="zkMigrateAckBlock" class="block">
+            <label class="zk-ack" for="zkMigrateAck">
+              <input id="zkMigrateAck" type="checkbox" />
+              <span>我已了解：用户密钥永不上传，丢失无法找回；我已把用户密钥妥善备份。</span>
+            </label>
+          </div>
+          <div id="zkMigrateProgress" class="zk-progress-box hidden" aria-live="polite">
+            <div id="zkMigrateProgressBar" class="zk-progress" role="progressbar" aria-label="迁移进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="zkMigrateProgressFill"></i></div>
+            <p id="zkMigrateProgressText" class="hint mt-0"></p>
+          </div>
+          <p class="hint">迁移会把全部旧记录在浏览器内逐条加密为 v3 密文，再全量解密核对条数、ID 与字段；全部通过后才启用。中途刷新或断网不会丢失进度，可重新输入管理员密码与同一用户密钥续传。</p>
+        </form>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cancelZkMigrateBtn">取消</button>
+        <button type="submit" form="zkMigrateForm" class="btn primary" id="zkMigrateSubmitBtn">生成密钥并开始迁移</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 服务不可用（运行时配置校验 503）：留在原地说明原因，不再自动刷新 -->
   <div id="serviceDown" class="fatal hidden" role="alertdialog" aria-modal="true" aria-labelledby="serviceDownTitle" aria-describedby="serviceDownMsg">
     <div class="fatal-card">
       <div class="fatal-mark" aria-hidden="true">!</div>

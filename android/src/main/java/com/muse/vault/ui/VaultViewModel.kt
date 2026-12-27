@@ -1,6 +1,7 @@
 package com.muse.vault.ui
 
 import android.os.SystemClock
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -16,25 +17,48 @@ import com.muse.vault.core.AuthState
 import com.muse.vault.core.BackupImportResponse
 import com.muse.vault.core.BatchImportResponse
 import com.muse.vault.core.BiometricApprovalProof
+import com.muse.vault.core.BoundedTextResult
 import com.muse.vault.core.GroupFilter
 import com.muse.vault.core.LiveTotp
 import com.muse.vault.core.LoginRequest
 import com.muse.vault.core.LoginUiState
+import com.muse.vault.core.MAX_SENSITIVE_TEXT_BYTES
+import com.muse.vault.core.offline.OfflineCleanupResult
+import com.muse.vault.core.OfflineMeta
 import com.muse.vault.core.PairExchangeRequest
 import com.muse.vault.core.PairQrPayload
 import com.muse.vault.core.PairQrConfirmation
 import com.muse.vault.core.RevealedSecret
 import com.muse.vault.core.SessionDto
 import com.muse.vault.core.ServerAddress
+import com.muse.vault.core.SafExportKind
+import com.muse.vault.core.SafExportRequest
+import com.muse.vault.core.SafImportKind
+import com.muse.vault.core.SafImportPayload
+import com.muse.vault.core.SafImportReadyMeta
+import com.muse.vault.core.SafImportRequest
+import com.muse.vault.core.SessionOrigin
+import com.muse.vault.core.SessionRevocationPolicy
 import com.muse.vault.core.SimpleResponse
 import com.muse.vault.core.SortMode
 import com.muse.vault.core.TextExportResponse
 import com.muse.vault.core.TokenResponse
+import com.muse.vault.core.TotpFetchPolicy
 import com.muse.vault.core.UiEvent
 import com.muse.vault.core.VaultUiState
 import com.muse.vault.core.VaultRepository
 import com.muse.vault.core.ViewMode
 import com.muse.vault.core.WebLoginApproval
+import com.muse.vault.core.ZkModeUi
+import com.muse.vault.core.ZkStatusResponse
+import com.muse.vault.core.ZkUnlockOutcome
+import com.muse.vault.core.formatDateTime
+import com.muse.vault.core.readBoundedUtf8Text
+import com.muse.vault.core.offline.OfflineKeyResult
+import com.muse.vault.core.offline.OfflineWrapFailureKind
+import com.muse.vault.core.offline.OfflineWrapPolicy
+import com.muse.vault.core.zk.UnlockEpochGuard
+import com.muse.vault.core.zk.ZkCryptoException
 import com.muse.vault.core.resolve
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +74,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.floor
@@ -84,6 +109,19 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     private var groupBeforeSearch: GroupFilter? = null
     /** 待用户确认的扫码配对码：只存在于内存，确认前不发请求，取消、失败或登出即丢弃。 */
     private var pendingPairCode: String? = null
+    /** 应用锁（biometricLock）的锁定态；与 v3 的 VaultKey 锁定相互独立。 */
+    private var appLocked: Boolean = false
+    /** H-2：v3 解锁在途代际守卫（纯 JVM 单测见 UnlockEpochGuardTest）。 */
+    private val unlockGate = UnlockEpochGuard()
+    private var zkUnlockJob: Job? = null
+    private var logoutCleanupJob: Job? = null
+    private val _safExportRequests = MutableSharedFlow<SafExportRequest>(extraBufferCapacity = 4)
+    val safExportRequests: SharedFlow<SafExportRequest> = _safExportRequests.asSharedFlow()
+    /** R-M6：根部 OpenDocument launcher 请求与非敏感就绪通知；文件文本只在 importAuthorizer 内存槽位。 */
+    private val _safImportRequests = MutableSharedFlow<SafImportRequest>(extraBufferCapacity = 4)
+    val safImportRequests: SharedFlow<SafImportRequest> = _safImportRequests.asSharedFlow()
+    private val _pendingSafImport = MutableStateFlow<SafImportReadyMeta?>(null)
+    val pendingSafImport: StateFlow<SafImportReadyMeta?> = _pendingSafImport.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -107,12 +145,30 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         if (!store.hasSession()) {
             stopTicker()
             pendingPairCode = null
+            container.session.bumpEpochAndCancel()
+            unlockGate.invalidate()
+            container.exportAuthorizer.cancel()
+            cancelPendingSafImport()
+            val staleCleanup = withContext(Dispatchers.IO) {
+                runCatching { container.repository.wipeOfflineForRevocation() }.getOrNull()
+            }
             _state.value = VaultUiState()
-            val storageNotice = if (store.consumeSessionClearedNotice()) {
+            // 区分「安全存储不可用（检查系统设置）」与「已重建（请重新登录）」两种提示。
+            val baseNotice = if (!store.storageAvailable) {
+                "本机安全存储不可用，请检查系统设置。"
+            } else if (store.consumeSessionClearedNotice()) {
                 "本机安全存储已重建，请重新登录。"
             } else {
                 null
             }
+            val cleanupNotice = if (staleCleanup?.complete == false) {
+                "上次会话的离线副本清除未完成（${staleCleanup.failureSummary()}），请重试清理并检查系统设置。"
+            } else if (staleCleanup == null) {
+                "上次会话的离线副本清除未能确认，请重试清理并检查系统设置。"
+            } else {
+                null
+            }
+            val storageNotice = listOfNotNull(baseNotice, cleanupNotice).joinToString(" ").ifBlank { null }
             _login.value = LoginUiState(
                 checking = false,
                 serverInput = store.baseUrl,
@@ -137,29 +193,23 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         try {
             withContext(Dispatchers.IO) { container.repository.refreshForStartup() }
             enterVault()
-            loadFirstPage(showLoading = true)
+            prepareVaultAfterLogin()
         } catch (e: ApiException) {
-            if (e.status == 401 || e.status == 403) {
-                withContext(Dispatchers.IO) { store.clearCredentials() }
-                stopTicker()
-                _state.value = VaultUiState()
-                _auth.value = AuthState.LoggedOut
-                _login.update {
-                    it.copy(
-                        checking = false,
-                        hasStoredSession = false,
-                        error = "登录状态已失效，请重新登录或使用扫码绑定。",
-                    )
-                }
+            if (SessionRevocationPolicy.isRevocation(e)) {
+                // 仅 401 且非 invalid_password 的明确吊销才擦除离线包；403/429/5xx/断网绝不擦除（AV-A06）。
+                forceRevokedLogout("登录状态已失效，请重新登录或使用扫码绑定。")
             } else {
-                stopTicker()
-                _auth.value = AuthState.LoggedOut
-                _login.update {
-                    it.copy(
-                        checking = false,
-                        hasStoredSession = store.hasSession(),
-                        error = "自动登录暂时失败：${e.message ?: "网络不可用"}",
-                    )
+                // 网络不可用且本机有离线包：进入离线只读数据源（不清凭证、不登出、不暗走旧业务接口）。
+                if (!tryEnterOfflineFromBootstrap(e.message)) {
+                    stopTicker()
+                    _auth.value = AuthState.LoggedOut
+                    _login.update {
+                        it.copy(
+                            checking = false,
+                            hasStoredSession = store.hasSession(),
+                            error = "自动登录暂时失败：${e.message ?: "网络不可用"}",
+                        )
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -177,6 +227,627 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    /** 启动刷新因网络失败时尝试进入离线只读（仅当离线快照存在且可读）；成功返回 true。 */
+    private suspend fun tryEnterOfflineFromBootstrap(cause: String?): Boolean {
+        val meta = withContext(Dispatchers.IO) {
+            runCatching {
+                val m = container.repository.offlineMeta()
+                if (m.enabled) m to container.repository.hasOfflineKeyWrap() else null
+            }.getOrNull()
+        } ?: return false
+        val store = container.store
+        stopTicker()
+        _login.update { it.copy(checking = false, busy = false, error = null, hasStoredSession = false, pairConfirmation = null) }
+        _state.value = VaultUiState(
+            currentDeviceId = store.deviceId,
+            currentDeviceName = store.deviceName,
+            zkMode = ZkModeUi.Active,
+            zkUnlocked = false,
+            offlineMode = true,
+            offlineEnabled = true,
+            offlineLastSyncAt = meta.first.lastSyncAt,
+            offlineHardwareWrap = meta.second,
+            offlineNotice = "无法连接服务器（${cause ?: "网络不可用"}），已进入离线只读模式。上次同步：${formatDateTime(meta.first.lastSyncAt)}",
+        )
+        _auth.value = AuthState.LoggedIn
+        return true
+    }
+
+    /* ==================== v3 零知识状态机：查询 → 用户密钥解锁 → 在线/离线 ==================== */
+
+    private fun isV3(): Boolean = _state.value.zkMode == ZkModeUi.Active
+
+    /**
+     * 所有写入/导出/恢复在 ViewModel 层的集中守卫（不只是隐藏按钮）：
+     * - 离线只读：拒绝任何新增/编辑/删除账号、标签修改、导入导出与恢复；
+     * - v3 未解锁：拒绝；
+     * - 状态尚未确认或正在迁移：拒绝，避免误调用旧业务接口。
+     */
+    private fun writeBlocked(): ApiException? {
+        val current = _state.value
+        return when {
+            current.offlineMode -> ApiException("离线只读模式下不可新增、编辑、删除账号或修改标签，也不可导入导出；请连接网络并同步后再试", 0, "offline_read_only")
+            current.zkMode == ZkModeUi.Active && !current.zkUnlocked -> ApiException("保险箱已锁定，请先输入用户密钥或完成生物识别解锁", 423, "vault_locked")
+            current.zkMode == ZkModeUi.Unknown || current.zkMode == ZkModeUi.Migrating ->
+                ApiException("当前保险箱状态不可修改数据，请刷新或完成迁移后重试", 0, "vault_not_ready")
+            else -> null
+        }
+    }
+
+    private suspend fun readOfflineMeta(): Pair<OfflineMeta, Boolean> = withContext(Dispatchers.IO) {
+        val meta = runCatching { container.repository.offlineMeta() }.getOrNull() ?: OfflineMeta()
+        val wrap = runCatching { container.repository.hasOfflineKeyWrap() }.getOrDefault(false)
+        meta to wrap
+    }
+
+    /** 远端吊销后的统一擦除：离线包、硬件封装 VaultKey、Keystore 别名、内存 VaultKey/明文、凭证。调用方随后回到登录页。 */
+    private suspend fun wipeRevokedOffline(): OfflineCleanupResult {
+        stopTicker()
+        pendingPairCode = null
+        // 先作废所有在途解锁/导出，再尽力执行全部清除步骤并拿到逐步结果（L-7）。
+        unlockGate.invalidate()
+        zkUnlockJob?.cancel()
+        zkUnlockJob = null
+        pageGeneration++
+        container.exportAuthorizer.cancel()
+        cancelPendingSafImport()
+        val cleanup = withContext(Dispatchers.IO) {
+            val result: OfflineCleanupResult = try {
+                container.repository.wipeOfflineForRevocation()
+            } catch (_: Exception) {
+                OfflineCleanupResult(false, false, false, false, false)
+            }
+            // L-7：凭证清除同样实际尝试两轮并校验，返回值忽略不得宣称已清除。
+            var credentialsOk = false
+            repeat(2) {
+                if (!credentialsOk) {
+                    val committed = runCatching { container.store.clearCredentials() }.getOrDefault(false)
+                    val gone = runCatching {
+                        container.store.accessToken.isBlank() && container.store.refreshToken.isBlank()
+                    }.getOrDefault(false)
+                    credentialsOk = committed && gone
+                }
+            }
+            result.copy(credentialsCleared = credentialsOk)
+        }
+        container.clipboard.clearIfOwned()
+        return cleanup
+    }
+
+    private suspend fun forceRevokedLogout(message: String) {
+        val cleanup = wipeRevokedOffline()
+        _state.value = VaultUiState()
+        _auth.value = AuthState.LoggedOut
+        val finalMessage = if (cleanup.complete) {
+            "$message 本机离线包与硬件封装密钥已清除。"
+        } else {
+            "$message 警告：本机离线副本清除未完成（${cleanup.failureSummary()}），请重试清理并检查系统设置。"
+        }
+        _login.update {
+            it.copy(
+                checking = false,
+                busy = false,
+                hasStoredSession = false,
+                serverInput = container.store.baseUrl,
+                error = finalMessage,
+                pairConfirmation = null,
+            )
+        }
+    }
+
+    /** 登录/绑定/自动刷新成功后：先查询 /api/zk/status，再决定 legacy、迁移提示或零知识解锁。 */
+    private suspend fun prepareVaultAfterLogin() {
+        _state.update { it.copy(loading = true, zkBusy = true, zkError = null, zkStatusError = null) }
+        val status = try {
+            withContext(Dispatchers.IO) { container.repository.fetchZkStatus() }
+        } catch (e: ApiException) {
+            if (SessionRevocationPolicy.isRevocation(e)) {
+                forceRevokedLogout("登录状态已失效，请重新登录或使用扫码绑定。")
+                return
+            }
+            // 403/429/5xx/断网/其它非吊销错误：若本机有离线包则进入离线只读，绝不擦除离线副本。
+            val (meta, wrap) = readOfflineMeta()
+            if (meta.enabled) {
+                stopTicker()
+                _state.update {
+                    it.copy(
+                        zkMode = ZkModeUi.Active, zkUnlocked = false, zkBusy = false, zkError = null, zkStatusError = null,
+                        loading = false, loadingMore = false, refreshing = false,
+                        accounts = emptyList(), tags = emptyList(), totp = emptyMap(), revealed = emptyMap(),
+                        offlineMode = true, offlineEnabled = true, offlineLastSyncAt = meta.lastSyncAt, offlineHardwareWrap = wrap,
+                        offlineNotice = "无法连接服务器（${e.message ?: "网络不可用"}），已进入离线只读模式。上次同步：${formatDateTime(meta.lastSyncAt)}",
+                    )
+                }
+                return
+            }
+            if (e.status == 404 || e.status == 405) {
+                // 真正未升级的旧 v2 Worker 没有 /api/zk/status 路由：回退 legacy 旧接口路径（仅此两种状态）。
+                applyZkStatus(ZkStatusResponse(ok = false, zkEnabled = false, zkState = "legacy"))
+                return
+            }
+            _state.update {
+                it.copy(
+                    loading = false, zkBusy = false, zkMode = ZkModeUi.Unknown,
+                    zkStatusError = "查询零知识加密状态失败：${e.message ?: "请检查网络后重试"}",
+                )
+            }
+            return
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _state.update {
+                it.copy(loading = false, zkBusy = false, zkMode = ZkModeUi.Unknown, zkStatusError = "查询零知识加密状态失败，请重试")
+            }
+            return
+        }
+        if (_auth.value !is AuthState.LoggedIn) return
+        applyZkStatus(status)
+    }
+
+    private suspend fun applyZkStatus(status: ZkStatusResponse) {
+        val active = status.zkEnabled || status.zkState.equals("active", ignoreCase = true)
+        val migrating = !active && status.zkState.equals("migrating", ignoreCase = true)
+        when {
+            active -> {
+                stopTicker()
+                val (meta, wrap) = readOfflineMeta()
+                _state.update {
+                    it.copy(
+                        zkMode = ZkModeUi.Active, zkUnlocked = false, zkBusy = false, zkError = null, zkStatusError = null,
+                        loading = false, loadingMore = false, refreshing = false,
+                        accounts = emptyList(), tags = emptyList(), totp = emptyMap(), revealed = emptyMap(),
+                        offlineMode = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
+                        offlineHardwareWrap = wrap, offlineNotice = null,
+                    )
+                }
+            }
+            migrating -> {
+                stopTicker()
+                _state.update {
+                    it.copy(
+                        zkMode = ZkModeUi.Migrating, zkUnlocked = false, zkBusy = false, zkError = null, zkStatusError = null,
+                        loading = false, loadingMore = false, refreshing = false,
+                        accounts = emptyList(), tags = emptyList(), totp = emptyMap(), revealed = emptyMap(),
+                        offlineMode = false,
+                    )
+                }
+            }
+            else -> {
+                _state.update {
+                    it.copy(
+                        zkMode = ZkModeUi.Legacy, zkUnlocked = false, zkBusy = false, zkError = null, zkStatusError = null,
+                        offlineMode = false, offlineEnabled = false, offlineLastSyncAt = 0L, offlineHardwareWrap = false,
+                    )
+                }
+                startTickerIfNeeded()
+                loadFirstPage(showLoading = true)
+            }
+        }
+    }
+
+    /** 状态查询失败（Unknown）时由解锁/重试弹窗手动重试。 */
+    fun retryZkStatus() {
+        if (_state.value.zkBusy || _auth.value !is AuthState.LoggedIn) return
+        viewModelScope.launch {
+            _state.update { it.copy(zkBusy = true, zkStatusError = null, zkError = null) }
+            prepareVaultAfterLogin()
+        }
+    }
+
+    /**
+     * 输入「用户密钥」解锁 v3 服务器 key bundle（在线）或离线快照内嵌 key bundle。
+     * 用户密钥只作为本次 PBKDF2 的瞬时参数；不进入 StateFlow、不写盘、不写日志。
+     */
+    fun unlockZk(userKey: String) {
+        val current = _state.value
+        if (current.zkMode != ZkModeUi.Active || current.zkBusy) return
+        if (userKey.isEmpty()) {
+            _state.update { it.copy(zkError = "请输入用户密钥") }
+            return
+        }
+        val offline = current.offlineMode
+        val generation = unlockGate.begin()
+        // 新尝试立刻取得内存所有权：清掉前一次已取消但 IO 可能尚未返回的尝试留下的 VaultKey。
+        zkUnlockJob?.cancel()
+        container.repository.lockZk()
+        _state.update { it.copy(zkBusy = true, zkError = null) }
+        zkUnlockJob = viewModelScope.launch {
+            var savedAt = 0L
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    if (offline) {
+                        savedAt = container.repository.unlockOfflineWithUserKey(userKey)
+                        ZkUnlockOutcome.OFFLINE_FALLBACK
+                    } else {
+                        container.repository.unlockZkWithUserKey(userKey)
+                    }
+                }
+                onZkUnlocked(outcome, savedAt, generation)
+            } catch (e: CancellationException) {
+                // 被 onStop / 新尝试 / 退出取消：IO 可能已装入 VaultKey，立即清零，绝不留在内存。
+                if (unlockGate.ownsCleanup(generation)) runCatching { container.repository.lockZk() }
+                throw e
+            } catch (e: ZkCryptoException) {
+                finishUnlockError(
+                    generation,
+                    if (e.kind == ZkCryptoException.Kind.WRONG_KEY) "用户密钥不正确，请重新输入"
+                    else "解锁失败：${e.message ?: "密钥包校验失败"}",
+                )
+            } catch (e: ApiException) {
+                finishUnlockError(
+                    generation,
+                    if (SessionRevocationPolicy.isRevocation(e)) "登录状态已失效，请重新登录"
+                    else "解锁失败：${e.message ?: "请稍后重试"}",
+                )
+            } catch (e: Exception) {
+                finishUnlockError(generation, "解锁失败，请稍后重试")
+            }
+        }
+    }
+
+    /** 仅当仍是当前解锁代际且处于登录态时才写回失败提示；后台/新尝试/退出后的迟到失败不得改 UI。 */
+    private fun finishUnlockError(generation: Long, message: String) {
+        if (unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn)) {
+            _state.update { it.copy(zkBusy = false, zkError = message) }
+        } else if (unlockGate.ownsCleanup(generation)) {
+            // 仍由本次尝试拥有内存但已不满足前台/登录/代际条件：清零残留 Key，不把失败提示写回已锁定的 UI。
+            // 已被更新尝试取代则完全静默。
+            runCatching { container.repository.lockZk() }
+        }
+    }
+
+    /**
+     * 生物识别/设备凭据回退：raw 是独立 Keystore 密钥通过 BiometricPrompt(CryptoObject) 解封出的
+     * VaultKey（32 字节）；只用于本次解锁，随后立即清零，不进入任何 UI 状态。
+     */
+    fun unlockZkWithVaultKey(raw: ByteArray) {
+        val current = _state.value
+        if (current.zkMode != ZkModeUi.Active || current.zkBusy) {
+            raw.fill(0)
+            return
+        }
+        val offline = current.offlineMode
+        val generation = unlockGate.begin()
+        zkUnlockJob?.cancel()
+        container.repository.lockZk()
+        _state.update { it.copy(zkBusy = true, zkError = null) }
+        zkUnlockJob = viewModelScope.launch {
+            var savedAt = 0L
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    if (offline) {
+                        savedAt = container.repository.unlockOfflineWithVaultKey(raw)
+                        ZkUnlockOutcome.OFFLINE_FALLBACK
+                    } else {
+                        container.repository.unlockZkWithVaultKey(raw)
+                    }
+                }
+                onZkUnlocked(outcome, savedAt, generation)
+            } catch (e: CancellationException) {
+                if (unlockGate.ownsCleanup(generation)) runCatching { container.repository.lockZk() }
+                throw e
+            } catch (e: ZkCryptoException) {
+                if (!unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn)) {
+                    if (unlockGate.ownsCleanup(generation)) runCatching { container.repository.lockZk() }
+                    return@launch
+                }
+                if (e.kind == ZkCryptoException.Kind.WRONG_KEY || offline) {
+                    // 硬件封装解出的 VaultKey 未通过 keyCheck（或与离线快照不匹配）：清除封装并回退用户密钥，绝不放行。
+                    withContext(Dispatchers.IO) { runCatching { container.repository.discardOfflineHardwareWrap() } }
+                    // 清理封装的 IO 期间可能已切后台/锁定/开始更新尝试：此时不得再写 UI（更不能把旧失败提示盖到新尝试上）。
+                    if (!unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn)) {
+                        if (unlockGate.ownsCleanup(generation)) runCatching { container.repository.lockZk() }
+                        return@launch
+                    }
+                    _state.update {
+                        it.copy(
+                            zkBusy = false, offlineHardwareWrap = false,
+                            zkError = "本机生物识别封装的 VaultKey 未通过密钥包 keyCheck 校验或无法解密离线包，已清除硬件封装；请输入用户密钥解锁",
+                        )
+                    }
+                } else {
+                    _state.update { it.copy(zkBusy = false, zkError = "云端记录无法解密，请重新登录或检查服务器密钥包") }
+                }
+            } catch (e: ApiException) {
+                finishUnlockError(
+                    generation,
+                    if (SessionRevocationPolicy.isRevocation(e)) "登录状态已失效，请重新登录"
+                    else "解锁失败：${e.message ?: "请稍后重试"}",
+                )
+            } catch (e: Exception) {
+                finishUnlockError(generation, "解锁失败，请稍后重试")
+            } finally {
+                raw.fill(0)
+            }
+        }
+    }
+
+    /**
+     * 解锁 IO 完成后的唯一状态提交点（H-2）：
+     * 必须同时满足 代际仍为当前 + 应用在前台 + 未被应用锁锁定 + 仍登录 + 模式仍为 Active。
+     * 任一不满足（最典型：PBKDF2/下载/硬件解封在途时切后台）立即清零 VaultKey 与缓存并保持锁定，
+     * 回前台后必须重新验证。readOfflineMeta 挂起恢复后再次校验同一条件。
+     */
+    private suspend fun onZkUnlocked(outcome: ZkUnlockOutcome, savedAt: Long, generation: Long) {
+        fun stillValid(): Boolean =
+            unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn) &&
+                _state.value.zkMode == ZkModeUi.Active && !_state.value.zkUnlocked
+
+        fun rejectStaleUnlock() {
+            // 更新的一次解锁已开始：旧尝试不再拥有内存/UI，不能清掉新尝试的 VaultKey 或改 zkBusy。
+            if (!unlockGate.ownsCleanup(generation)) return
+            container.repository.lockZk()
+            _state.update {
+                it.copy(
+                    zkUnlocked = false, zkBusy = false, accounts = emptyList(), tags = emptyList(),
+                    totp = emptyMap(), revealed = emptyMap(), tickElapsedMs = 0L,
+                    loading = false, loadingMore = false, hasMore = false, nextOffset = 0, totalFiltered = 0,
+                    summaryTotal = 0, summaryWithTotp = 0, summaryUntagged = 0, tagCounts = emptyList(),
+                )
+            }
+        }
+
+        if (!stillValid()) {
+            rejectStaleUnlock()
+            return
+        }
+        val (meta, wrap) = readOfflineMeta()
+        if (!stillValid()) {
+            rejectStaleUnlock()
+            return
+        }
+        val offlineFallback = outcome == ZkUnlockOutcome.OFFLINE_FALLBACK
+        _state.update { old ->
+            old.copy(
+                zkMode = ZkModeUi.Active, zkUnlocked = true, zkBusy = false, zkError = null, zkStatusError = null,
+                offlineMode = offlineFallback || old.offlineMode,
+                offlineEnabled = meta.enabled || offlineFallback,
+                offlineLastSyncAt = if (offlineFallback) savedAt else meta.lastSyncAt,
+                offlineHardwareWrap = wrap,
+                offlineNotice = if (offlineFallback) "无法连接服务器，已切换为离线只读模式。上次同步：${formatDateTime(savedAt)}" else null,
+                tickElapsedMs = SystemClock.elapsedRealtime(),
+                revealed = emptyMap(), totp = emptyMap(),
+            )
+        }
+        startTickerIfNeeded()
+        loadFirstPage(showLoading = true)
+    }
+
+    /** 硬件封装失效（Keystore 密钥被永久失效/无法恢复/密文不匹配）时清除封装与别名，回退用户密钥。 */
+    fun discardOfflineHardwareWrap(message: String? = null) {
+        viewModelScope.launch {
+            val cleared = withContext(Dispatchers.IO) {
+                runCatching {
+                    container.repository.discardOfflineHardwareWrap() && !container.repository.hasOfflineKeyWrap()
+                }.getOrDefault(false)
+            }
+            _state.update {
+                if (cleared) {
+                    it.copy(offlineHardwareWrap = false, zkError = message ?: it.zkError)
+                } else {
+                    // L-7：别名/封装记录删除失败时绝不能宣称“已清除”，保留硬件封装标记供用户重试。
+                    it.copy(zkError = "本机硬件封装清除未完成，可能残留失效的密钥别名或封装记录；请再次尝试或检查系统设置。")
+                }
+            }
+        }
+    }
+
+    /**
+     * 立即锁定 v3：清零 VaultKey 与解密缓存、TOTP、reveal 与列表明文，并让在途请求结果失效。
+     * 仅主线程调用；真正的密钥清零/缓存丢弃在 repository 内部同步完成，不阻塞网络。
+     */
+    private fun lockZkVaultNow() {
+        // H-2：递增解锁代际并取消在途解锁 Job，任何迟到的 PBKDF2/下载/硬件解封结果都将被 onZkUnlocked 拒绝。
+        // 无论当前 UI 模式/是否已 unlocked，都先无条件作废代际并清零引擎内可能已装载的 Key。
+        unlockGate.invalidate()
+        zkUnlockJob?.cancel()
+        zkUnlockJob = null
+        stopTicker()
+        container.repository.lockZk()
+        pageGeneration++
+        if (!isV3()) return
+        searchJob?.cancel()
+        totpFetching = false
+        _state.update {
+            it.copy(
+                accounts = emptyList(), tags = emptyList(), totp = emptyMap(), revealed = emptyMap(), tickElapsedMs = 0L,
+                zkUnlocked = false, zkBusy = false, zkError = null,
+                loading = false, loadingMore = false, hasMore = false, nextOffset = 0, totalFiltered = 0,
+                summaryTotal = 0, summaryWithTotp = 0, summaryUntagged = 0, tagCounts = emptyList(),
+                group = if (it.group is GroupFilter.Overview) it.group else GroupFilter.Overview,
+                searchQuery = "", searchExpanded = false,
+            )
+        }
+    }
+
+    /* ==================== 离线包：启用 / 同步 / 删除 ==================== */
+
+    fun readOfflineKeyWrap(): Pair<String, String>? = container.repository.readOfflineKeyWrap()
+
+    val offlineBaseUrl: String get() = container.store.baseUrl
+
+    /**
+     * BiometricPrompt(CryptoObject) 成功回调里调用：校验 Cipher 实例并封装 VaultKey，成功后自动进入
+     * enableOfflinePackage（拉全量密文→包密钥加密→原子写快照→保存硬件封装密文）。
+     */
+    fun completeOfflineHardwareWrap(resultCipher: javax.crypto.Cipher?, expectedCipher: javax.crypto.Cipher): Boolean {
+        val result = container.repository.finishOfflineKeyWrap(resultCipher, expectedCipher)
+        return when (result) {
+            is OfflineKeyResult.Wrapped -> {
+                enableOfflinePackage(result.ivB64, result.ciphertextB64)
+                true
+            }
+            is OfflineKeyResult.Failure -> {
+                if (OfflineWrapPolicy.shouldClearStoredWrap(result.kind)) {
+                    discardOfflineHardwareWrap("硬件封装失败：${result.message}")
+                } else {
+                    _state.update { it.copy(offlineBusy = false, offlineNotice = "硬件封装失败：${result.message}，离线包未更新") }
+                }
+                false
+            }
+            else -> false
+        }
+    }
+
+    /** 界面完成硬件封装（BiometricPrompt CryptoObject）后调用：下载全量密文→设备包密钥加密→原子写离线包→保存封装。 */
+    fun enableOfflinePackage(wrapIvB64: String, wrapCiphertextB64: String) {
+        val current = _state.value
+        if (current.offlineBusy) return
+        if (current.zkMode != ZkModeUi.Active || !current.zkUnlocked || current.offlineMode) {
+            emitToast("请先联网并解锁保险箱，再启用离线包")
+            return
+        }
+        _state.update { it.copy(offlineBusy = true, offlineNotice = null) }
+        viewModelScope.launch {
+            try {
+                val savedAt = withContext(Dispatchers.IO) { container.repository.enableOfflinePackage(wrapIvB64, wrapCiphertextB64) }
+                _state.update {
+                    it.copy(
+                        offlineBusy = false, offlineEnabled = true, offlineLastSyncAt = savedAt, offlineHardwareWrap = true,
+                        offlineNotice = "离线包已启用。上次同步：${formatDateTime(savedAt)}",
+                    )
+                }
+                emitToast("离线包已启用")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiException) {
+                val (meta, wrap) = readOfflineMeta()
+                _state.update {
+                    it.copy(
+                        offlineBusy = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
+                        offlineHardwareWrap = wrap, offlineNotice = "启用离线包失败：${e.message ?: "请稍后重试"}",
+                    )
+                }
+            } catch (e: Exception) {
+                val (meta, wrap) = readOfflineMeta()
+                _state.update {
+                    it.copy(
+                        offlineBusy = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
+                        offlineHardwareWrap = wrap, offlineNotice = "启用离线包失败，请稍后重试",
+                    )
+                }
+            }
+        }
+    }
+
+    /** 更新/启用离线包流程中，硬件封装步骤失败或取消（不改变已有离线包与封装）。 */
+    fun notifyOfflineEnableFailure(message: String) {
+        _state.update { it.copy(offlineBusy = false, offlineNotice = message) }
+    }
+
+    /** 主动「删除离线包」：清除快照、硬件封装 VaultKey、Keystore 别名与 SecureStore 记录。 */
+    fun deleteOfflinePackage() {
+        if (_state.value.offlineBusy) return
+        _state.update { it.copy(offlineBusy = true) }
+        viewModelScope.launch {
+            val wasOffline = _state.value.offlineMode
+            val cleanup: OfflineCleanupResult = withContext(Dispatchers.IO) {
+                try {
+                    container.repository.deleteOfflinePackage()
+                } catch (_: Exception) {
+                    OfflineCleanupResult(false, false, false, false, false)
+                }
+            }
+            if (wasOffline) {
+                // 离线只读数据源已删除：清除凭证、退出离线，避免保留任何可用离线副本。
+                val second = wipeRevokedOffline()
+                val combined = OfflineCleanupResult(
+                    cleanup.snapshotDeleted && second.snapshotDeleted,
+                    cleanup.tempFilesCleared && second.tempFilesCleared,
+                    cleanup.hardwareAliasDeleted && second.hardwareAliasDeleted,
+                    cleanup.packageKeyDeleted && second.packageKeyDeleted,
+                    cleanup.secureStoreCleared && second.secureStoreCleared,
+                    second.credentialsCleared,
+                )
+                _state.value = VaultUiState()
+                _auth.value = AuthState.LoggedOut
+                _login.value = LoginUiState(
+                    checking = false, serverInput = container.store.baseUrl, busy = false,
+                    error = if (combined.complete) "离线包已删除，请联网后重新登录。"
+                    else "已退出登录，但离线副本清除未完成（${combined.failureSummary()}）；请重试清理并检查系统设置。",
+                    hasStoredSession = false,
+                )
+                emitToast(if (combined.complete) "离线包与硬件封装密钥已删除，已退出离线模式" else "离线副本清除未完成，请重试")
+            } else {
+                val (meta, wrap) = readOfflineMeta()
+                if (cleanup.complete) {
+                    _state.update {
+                        it.copy(
+                            offlineBusy = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
+                            offlineHardwareWrap = wrap, offlineNotice = "离线包与硬件封装密钥已删除",
+                        )
+                    }
+                    emitToast("离线包与硬件封装密钥已删除")
+                } else {
+                    _state.update {
+                        it.copy(
+                            offlineBusy = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
+                            offlineHardwareWrap = wrap,
+                            offlineNotice = "离线包清除未完成（${cleanup.failureSummary()}）。已自动重试仍失败，请再次点击删除或检查系统设置。",
+                        )
+                    }
+                    emitToast("离线包清除未完成，请重试")
+                }
+            }
+        }
+    }
+
+    /** v3 联网同步：增量拉取（hasMore/删除 ID/tags/失效全量回退），成功后原子刷新离线密文快照并恢复可编辑。 */
+    private suspend fun refreshV3() {
+        val wasOffline = _state.value.offlineMode
+        val generation = unlockGate.current()
+        try {
+            val savedAt = withContext(Dispatchers.IO) { container.repository.syncCloudAndPersistOffline() }
+            // 同步在途期间切后台/锁定/新解锁尝试：丢弃迟到结果，不修改状态、不重新加载。
+            if (!unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn) ||
+                !_state.value.zkUnlocked || _state.value.zkMode != ZkModeUi.Active
+            ) return
+            val (meta, wrap) = readOfflineMeta()
+            if (!unlockGate.isCurrent(generation) || !_state.value.zkUnlocked) return
+            _state.update {
+                it.copy(
+                    offlineMode = false, offlineEnabled = meta.enabled || it.offlineEnabled,
+                    offlineLastSyncAt = if (savedAt > 0L) savedAt else meta.lastSyncAt,
+                    offlineHardwareWrap = wrap, offlineNotice = null, zkError = null, zkStatusError = null,
+                )
+            }
+            loadFirstPage(showLoading = false)
+            emitToast(if (wasOffline) "同步成功，已恢复在线可编辑" else "已与云端同步")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            if (_auth.value !is AuthState.LoggedIn || !unlockGate.isCurrent(generation)) return
+            if (e.status == 401 && e.code == SessionRevocationPolicy.INVALID_PASSWORD_CODE) {
+                emitToast("请求被拒绝，请重试")
+                return
+            }
+            if (SessionRevocationPolicy.isRevocation(e)) {
+                emitToast("登录状态已失效，请重新登录")
+                return
+            }
+            if (e.status == 0) {
+                if (_state.value.offlineMode) {
+                    _state.update {
+                        it.copy(offlineNotice = "仍无法连接服务器，继续使用离线只读数据。上次同步：${formatDateTime(it.offlineLastSyncAt)}")
+                    }
+                    emitToast("无法连接服务器，继续离线只读")
+                } else if (_state.value.offlineEnabled && _state.value.zkUnlocked) {
+                    _state.update {
+                        it.copy(offlineMode = true, offlineNotice = "网络不可用，已切换为离线只读模式。上次同步：${formatDateTime(it.offlineLastSyncAt)}；恢复联网后点击「同步」")
+                    }
+                    emitToast("网络不可用，已切换为离线只读模式")
+                } else {
+                    emitToast("无法连接服务器，请检查网络后重试")
+                }
+            } else {
+                emitToast("同步失败：${e.message ?: "请稍后重试"}")
+            }
+        } catch (e: Exception) {
+            if (_auth.value !is AuthState.LoggedIn || !unlockGate.isCurrent(generation)) return
+            emitToast("同步失败，请稍后重试")
+        }
+    }
+
     fun retryBootstrap() {
         if (container.store.hasSession()) bootstrap() else _auth.value = AuthState.LoggedOut
     }
@@ -187,6 +858,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     fun login(serverInput: String, password: String) {
         if (_login.value.busy) return
+        if (logoutCleanupJob?.isActive == true) {
+            _login.update { it.copy(error = "正在清除本机旧会话数据，请稍候重试") }
+            return
+        }
         val normalized = try {
             ServerAddress.normalize(serverInput)
         } catch (e: IllegalArgumentException) {
@@ -205,8 +880,9 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                         LoginRequest(password = password, deviceId = deviceId, deviceName = deviceName),
                     )
                 }
+                // AV-A02：整组新凭据保存与代际递增/取消旧调用在同一凭据锁内完成。
                 val saved = withContext(Dispatchers.IO) {
-                    container.store.saveSession(normalized, deviceId, deviceName, tokens)
+                    container.session.saveNewSessionAndActivate(normalized, deviceId, deviceName, tokens)
                 }
                 if (!saved) {
                     _login.update { it.copy(busy = false, error = "本机安全存储写入失败，登录凭证未保存，请重试") }
@@ -214,7 +890,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 }
                 _login.update { it.copy(busy = false, error = null, serverInput = normalized) }
                 enterVault()
-                loadFirstPage(showLoading = true)
+                prepareVaultAfterLogin()
             } catch (e: ApiException) {
                 _login.update { it.copy(busy = false, error = e.message ?: "登录失败") }
             } catch (e: CancellationException) {
@@ -232,7 +908,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             AppJson.decodeFromString<PairQrPayload>(rawPayload)
         }.getOrNull()
         if (payload == null || payload.serverUrl.isBlank() || payload.pairCode.isBlank()) {
-            emitToast("二维码内容无法识别，请使用账号保险箱（AccountVault）网页端生成的绑定二维码")
+            emitToast("二维码内容无法识别，请使用 AccountVault 网页端生成的绑定二维码")
             return
         }
         val normalized = try {
@@ -243,7 +919,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
         val pairCode = payload.pairCode.trim()
         if (pairCode.isEmpty()) {
-            emitToast("二维码内容无法识别，请使用账号保险箱（AccountVault）网页端生成的绑定二维码")
+            emitToast("二维码内容无法识别，请使用 AccountVault 网页端生成的绑定二维码")
             return
         }
         val host = normalized.toHttpUrlOrNull()?.host ?: normalized
@@ -274,6 +950,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
      */
     fun confirmQrLogin() {
         if (_login.value.busy) return
+        if (logoutCleanupJob?.isActive == true) {
+            _login.update { it.copy(error = "正在清除本机旧会话数据，请稍候重试") }
+            return
+        }
         val confirmation = _login.value.pairConfirmation ?: return
         val pairCode = pendingPairCode
         pendingPairCode = null
@@ -300,8 +980,9 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                         PairExchangeRequest(pairCode, deviceId, deviceName),
                     )
                 }
+                // AV-A02：整组新凭据保存与代际递增/取消旧调用在同一凭据锁内完成。
                 val saved = withContext(Dispatchers.IO) {
-                    container.store.saveSession(confirmation.origin, deviceId, deviceName, tokens)
+                    container.session.saveNewSessionAndActivate(confirmation.origin, deviceId, deviceName, tokens)
                 }
                 if (!saved) {
                     _login.update { it.copy(busy = false, error = "本机安全存储写入失败，登录凭证未保存，请重新扫码绑定") }
@@ -309,7 +990,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 }
                 _login.update { it.copy(busy = false, error = null, serverInput = confirmation.origin) }
                 enterVault()
-                loadFirstPage(showLoading = true)
+                prepareVaultAfterLogin()
                 emitToast("扫码绑定成功，已进入保险箱")
             } catch (e: ApiException) {
                 _login.update { it.copy(busy = false, error = e.message ?: "扫码绑定失败") }
@@ -327,6 +1008,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     private suspend fun enterVault() {
         val store = container.store
+        // 新会话/重新进入：递增分页与 TOTP 代际，旧会话的迟到响应一律失效。
+        pageGeneration++
         _login.update { it.copy(checking = false, hasStoredSession = false, error = null) }
         _state.update {
             it.copy(
@@ -341,65 +1024,152 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     private fun handleSessionExpired() {
         stopTicker()
         pendingPairCode = null
-        _state.value = VaultUiState()
-        _auth.value = AuthState.LoggedOut
-        _login.update {
-            it.copy(
-                checking = false,
-                busy = false,
-                hasStoredSession = false,
-                serverInput = container.store.baseUrl,
-                error = "登录状态已失效，请重新登录或扫码绑定。",
-                pairConfirmation = null,
-            )
+        // AV-A03：收到明确吊销事件后先同步作废解锁/导出并清零内存，再异步擦除磁盘与凭据，避免等待清理期间仍可查看。
+        unlockGate.invalidate()
+        zkUnlockJob?.cancel()
+        zkUnlockJob = null
+        container.exportAuthorizer.cancel()
+        cancelPendingSafImport()
+        pageGeneration++
+        container.repository.lockZk()
+        container.clipboard.clearIfOwned()
+        // 令牌被吊销（refresh 401 / 明确 401）：擦除离线包、硬件封装 VaultKey、Keystore 别名与内存明文，再回登录页。
+        viewModelScope.launch {
+            forceRevokedLogout("登录状态已失效，请重新登录或扫码绑定。")
         }
     }
 
     fun logout() {
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) { container.repository.logout() }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 网络不可达时仍然清除本机凭证；服务端设备可稍后在网页端撤销
+        if (logoutCleanupJob?.isActive == true) return
+        // AV-A08 / L-6：先同步完成本地锁定（不等待任何网络），立即进入锁态/登录页。
+        val capturedBaseUrl = container.store.baseUrl
+        val capturedAuthorization = container.store.accessToken.takeIf { it.isNotBlank() }?.let { "Bearer $it" }
+        container.session.bumpEpochAndCancel() // 递增代际并取消所有旧会话/旧服务器在途请求
+        container.exportAuthorizer.cancel()
+        cancelPendingSafImport()
+        unlockGate.invalidate()
+        zkUnlockJob?.cancel()
+        zkUnlockJob = null
+        stopTicker()
+        pendingPairCode = null
+        appLocked = false
+        container.repository.lockZk() // 立即清零 VaultKey/解密缓存/TOTP/reveal
+        container.clipboard.clearIfOwned()
+        pageGeneration++
+        searchJob?.cancel()
+        _state.value = VaultUiState()
+        _login.value = LoginUiState(
+            checking = false,
+            serverInput = capturedBaseUrl,
+            busy = false,
+            error = null,
+            hasStoredSession = false,
+        )
+        _auth.value = AuthState.LoggedOut
+
+        // 本地磁盘/Keystore/SecureStore 清除在后台尽快完成并校验；结果未完全确认时绝不宣称已清除。
+        logoutCleanupJob = viewModelScope.launch {
+            val cleanup = withContext(Dispatchers.IO) {
+                val wipe: OfflineCleanupResult = try {
+                    container.repository.wipeOfflineForRevocation()
+                } catch (_: Exception) {
+                    OfflineCleanupResult(false, false, false, false, false)
+                }
+                val credsCleared = runCatching { container.store.clearCredentials() }.getOrDefault(false)
+                val credsGone = runCatching {
+                    container.store.accessToken.isBlank() && container.store.refreshToken.isBlank()
+                }.getOrDefault(false)
+                val wrapGone = runCatching { container.store.loadOfflineKeyWrap() == null }.getOrDefault(false)
+                Triple(wipe, credsCleared && credsGone, wrapGone)
             }
-            pendingPairCode = null
-            val cleared = withContext(Dispatchers.IO) { container.store.clearCredentials() }
-            container.clipboard.clearIfOwned()
-            stopTicker()
-            _state.value = VaultUiState()
-            _login.value = LoginUiState(
-                checking = false,
-                serverInput = container.store.baseUrl,
-                busy = false,
-                error = null,
-                hasStoredSession = false,
-            )
-            _auth.value = AuthState.LoggedOut
-            emitToast(
-                if (cleared) "已退出当前设备"
-                else "已退出当前设备；本机凭证清除未完成，请重新登录"
-            )
+            val wipe = cleanup.first
+            val credsOk = cleanup.second
+            val wrapGone = cleanup.third
+            if (_auth.value is AuthState.LoggedOut) {
+                if (wipe.complete && credsOk && wrapGone) {
+                    _login.update { it.copy(error = null) }
+                    emitToast("已退出当前设备，本机离线包与硬件封装密钥已清除")
+                } else {
+                    val reasons = ArrayList<String>()
+                    if (!wipe.complete) reasons.add(wipe.failureSummary())
+                    if (!credsOk) reasons.add("本机登录凭证")
+                    if (!wrapGone) reasons.add("SecureStore 中的离线封装记录")
+                    _login.update {
+                        it.copy(error = "已退出登录，但本机清除未完全确认（${reasons.joinToString("、")}）；请重试退出或清理并检查系统设置。")
+                    }
+                    emitToast("已退出登录，但本机数据清除未完成，请重试")
+                }
+            }
+            logoutCleanupJob = null
+            // best-effort 服务端撤销：使用退出前捕获的 token，在本地清除完成后异步执行且不影响新登录。
+            if (capturedAuthorization != null && capturedBaseUrl.isNotBlank()) {
+                viewModelScope.launch {
+                    withTimeoutOrNull(10_000L) {
+                        runCatching { container.repository.logoutWithCapturedToken(capturedBaseUrl, capturedAuthorization) }
+                    }
+                }
+            }
         }
     }
 
     fun setForeground(active: Boolean) {
+        val wasForeground = foreground
         foreground = active
         if (active) {
+            appLocked = false
             if (_auth.value is AuthState.LoggedIn) {
                 startTickerIfNeeded()
-                viewModelScope.launch { fetchTotpIfNeeded(force = true) }
+                if (!isV3() || _state.value.zkUnlocked) {
+                    viewModelScope.launch { fetchTotpIfNeeded(force = true) }
+                }
             }
         } else {
+            // H-2：任何 setForeground(false)（即使重复调用）都无条件作废解锁代际并取消在途 Job。
+            unlockGate.invalidate()
+            zkUnlockJob?.cancel()
+            zkUnlockJob = null
+            // 已处于后台时的重复通知（如 onStart 且仍被应用锁遮挡）不是新的 onStop：
+            // 不重复消耗 SAF 的一次性 picker onStop 容忍，也不重复清理由第一次已经清过的状态。
+            if (!wasForeground) return
             stopTicker()
+            clearRevealedSecrets()
+            if (_state.value.totp.isNotEmpty()) _state.update { it.copy(totp = emptyMap()) }
+            // L-8：后台切换也推进分页/预取代际，legacy TOTP 在途响应回前台后仍因代际不符被丢弃。
+            pageGeneration++
+            // M-6：普通后台立即丢弃待导出载荷；仅刚声明启动的系统文件选择器所导致的一次 onStop 可保留一次性授权。
+            container.exportAuthorizer.onHostStop()
+            // R-M6：导入只容忍已声明 picker 的第一次 onStop；READY 后再遇普通后台/二次 onStop 立即清槽。
+            container.importAuthorizer.onHostStop()
+            if (container.importAuthorizer.readyMeta() == null) {
+                _pendingSafImport.value = null
+            }
+            // H-2：v3 任何切后台/锁屏/onStop 都无条件锁定——包括 PKBDF2/下载/硬件解封仍在途（zkBusy / zkUnlockJob）。
+            // 不依赖 zkUnlocked：在途解锁的结果会因代际失效、取消与前台校验而被拒绝并清零。
+            if (isV3() || _state.value.zkBusy || _state.value.zkUnlocked) {
+                lockZkVaultNow()
+            }
+            // 即使 UI 模式已不是 Active，也确保共享引擎中不残留任何密钥。
+            container.repository.lockZk()
         }
     }
 
     /** 生物识别锁生效时清空应用内的敏感缓存。 */
     fun onAppLocked() {
+        appLocked = true
         container.clipboard.clearIfOwned()
+        lockZkVaultNow()
         _state.update { it.copy(revealed = emptyMap(), totp = emptyMap()) }
+    }
+
+    /**
+     * 供导出 SAF 往返（OneShotPayload）判断：应用已锁定时必须拒绝写盘并提示重新解锁后再导出。
+     * - v3：切后台即锁，VaultKey 不在内存即视为锁定；
+     * - legacy：仅在启用生物识别锁且尚未通过本机认证时为锁定。
+     */
+    fun isSensitiveLocked(): Boolean {
+        if (_auth.value !is AuthState.LoggedIn) return true
+        if (isV3()) return !_state.value.zkUnlocked
+        return appLocked
     }
 
     /** 退到后台（即便未启用生物识别）时也丢弃已显示的明文。 */
@@ -413,7 +1183,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         if (_state.value.refreshing) return
         viewModelScope.launch {
             _state.update { it.copy(refreshing = true) }
-            loadFirstPage(showLoading = false)
+            if (isV3()) refreshV3() else loadFirstPage(showLoading = false)
             _state.update { it.copy(refreshing = false) }
         }
     }
@@ -508,6 +1278,16 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         return _state.value.accounts
     }
 
+    fun groupCount(group: GroupFilter): Int {
+        val current = _state.value
+        return when (group) {
+            GroupFilter.Overview, GroupFilter.All -> current.summaryTotal
+            GroupFilter.Untagged -> current.summaryUntagged
+            is GroupFilter.Tag -> current.tagCounts
+                .firstOrNull { it.name.equals(group.name, ignoreCase = true) }?.count ?: 0
+        }
+    }
+
     fun suggestedTagsForNewAccount(): List<String> {
         return when (val group = _state.value.group) {
             is GroupFilter.Tag -> listOf(group.name)
@@ -535,6 +1315,12 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
      * 通过 generation 丢弃切换分组/搜索后迟到的旧响应，避免串页。
      */
     private suspend fun loadFirstPage(showLoading: Boolean) {
+        val modeNow = _state.value.zkMode
+        if (modeNow != ZkModeUi.Legacy && (modeNow != ZkModeUi.Active || !_state.value.zkUnlocked)) {
+            // Unknown / Migrating / 已锁定的 Active：禁止调用任何业务接口，也不展示残留明文。
+            _state.update { it.copy(loading = false, loadingMore = false) }
+            return
+        }
         val generation = ++pageGeneration
         if (showLoading) {
             _state.update {
@@ -609,6 +1395,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     fun loadMore() {
         val current = _state.value
+        if (current.zkMode != ZkModeUi.Legacy && !current.zkUnlocked) return
         if (current.loading || current.loadingMore || !current.hasMore) return
         if (current.group is GroupFilter.Overview) return
         val generation = pageGeneration
@@ -667,6 +1454,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     private fun startTickerIfNeeded() {
         if (!foreground) return
+        // v3 仅在已解锁时运行每秒倒计时；legacy（或尚未判定）不启动。
+        val modeNow = _state.value.zkMode
+        if (modeNow == ZkModeUi.Active && !_state.value.zkUnlocked) return
+        if (modeNow == ZkModeUi.Unknown || modeNow == ZkModeUi.Migrating) return
         if (tickerJob?.isActive == true) return
         tickerJob = viewModelScope.launch {
             while (isActive) {
@@ -709,40 +1500,85 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     private suspend fun fetchTotpIfNeeded(force: Boolean) {
         if (_auth.value !is AuthState.LoggedIn) return
         if (!force && !foreground) return
+        val initial = _state.value
+        val expectedMode = initial.zkMode
+        val generation = pageGeneration
+        fun stillCurrent(): Boolean = TotpFetchPolicy.isStillCurrent(
+            capturedGeneration = generation,
+            currentGeneration = pageGeneration,
+            loggedIn = _auth.value is AuthState.LoggedIn,
+            foreground = foreground,
+            expectedMode = expectedMode,
+            currentMode = _state.value.zkMode,
+            unlocked = _state.value.zkUnlocked,
+        )
+        if (!stillCurrent()) return
         if (totpFetching) return
-        val ids = _state.value.accounts.filter { it.hasTotp }.map { it.id }
+        val ids = initial.accounts.filter { it.hasTotp }.map { it.id }
         if (ids.isEmpty()) {
             if (_state.value.totp.isNotEmpty()) _state.update { it.copy(totp = emptyMap()) }
             return
         }
         totpFetching = true
-        val startElapsed = SystemClock.elapsedRealtime()
         try {
-            val response = withContext(Dispatchers.IO) {
-                container.repository.getTotp(ids.joinToString(","), windows = 4)
-            }
-            val endElapsed = SystemClock.elapsedRealtime()
-            val midpointElapsed = startElapsed + (endElapsed - startElapsed) / 2
             val entries = LinkedHashMap<String, LiveTotp>()
-            for ((id, dto) in response.codes) {
-                if (dto.error == true || dto.codes.isEmpty()) continue
-                entries[id] = LiveTotp(
-                    window = dto.window,
-                    period = dto.period.coerceAtLeast(1),
-                    digits = dto.digits,
-                    codes = dto.codes,
-                    serverNowMs = response.serverNow,
-                    baseElapsedMs = midpointElapsed,
-                )
+            var endElapsed = SystemClock.elapsedRealtime()
+            if (expectedMode == ZkModeUi.Active) {
+                // v3：本机校准时钟计算，无网络请求。
+                val startElapsed = SystemClock.elapsedRealtime()
+                val response = withContext(Dispatchers.IO) {
+                    container.repository.getTotp(ids.joinToString(","), windows = 4)
+                }
+                endElapsed = SystemClock.elapsedRealtime()
+                if (!stillCurrent()) return
+                val midpointElapsed = startElapsed + (endElapsed - startElapsed) / 2
+                for ((id, dto) in response.codes) {
+                    if (dto.error == true || dto.codes.isEmpty()) continue
+                    entries[id] = LiveTotp(
+                        window = dto.window, period = dto.period.coerceAtLeast(1), digits = dto.digits,
+                        codes = dto.codes, serverNowMs = response.serverNow, baseElapsedMs = midpointElapsed,
+                    )
+                }
+            } else {
+                // legacy（L-8）：按 40 个 ID 分批请求 /api/totp；每片请求前后校验代际/登录/前台/模式，
+                // 任一片失败则整批不写回（保留上一批窗口，下一 tick 重试），不会用迟到或部分结果覆盖当前分组。
+                val batches = TotpFetchPolicy.batches(ids, TotpFetchPolicy.LEGACY_BATCH_SIZE)
+                for (batch in batches) {
+                    if (!stillCurrent()) return
+                    val startElapsed = SystemClock.elapsedRealtime()
+                    val response = withContext(Dispatchers.IO) {
+                        container.repository.getTotp(batch.joinToString(","), windows = 4)
+                    }
+                    val batchEnd = SystemClock.elapsedRealtime()
+                    if (!stillCurrent()) return
+                    endElapsed = batchEnd
+                    val midpointElapsed = startElapsed + (batchEnd - startElapsed) / 2
+                    val batchIds = batch.toHashSet()
+                    for ((id, dto) in response.codes) {
+                        if (dto.error == true || dto.codes.isEmpty() || id !in batchIds) continue
+                        entries[id] = LiveTotp(
+                            window = dto.window, period = dto.period.coerceAtLeast(1), digits = dto.digits,
+                            codes = dto.codes, serverNowMs = response.serverNow, baseElapsedMs = midpointElapsed,
+                        )
+                    }
+                }
             }
+            // 最终写回前最后一次校验（合并期间可能已锁屏/切组/退出/重登）。
+            if (!stillCurrent()) return
             lastTotpFetchElapsed = endElapsed
-            _state.update { it.copy(totp = entries, tickElapsedMs = endElapsed) }
+            _state.update { current ->
+                val ok = TotpFetchPolicy.isStillCurrent(
+                    generation, pageGeneration, _auth.value is AuthState.LoggedIn, foreground,
+                    expectedMode, current.zkMode, current.zkUnlocked,
+                )
+                if (!ok) current else current.copy(totp = entries, tickElapsedMs = endElapsed)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: ApiException) {
-            if (e.status == 401 || e.status == 403) return
+            // 401 吊销由引擎/会话事件处理；其它临时错误保留上一批窗口。
         } catch (e: Exception) {
-            // 临时网络错误：界面继续显示上一批预取窗口，下一次 tick 会自动重试
+            // 临时网络错误：保留上一批预取窗口，下一次 tick 自动重试。
         } finally {
             totpFetching = false
         }
@@ -755,7 +1591,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             emitToast("验证码正在加载，请稍候")
             return
         }
-        copyText("账号保险箱（AccountVault）验证码", display.code, "验证码已复制")
+        copyText("AccountVault 验证码", display.code, "验证码已复制")
     }
 
     fun copyText(label: String, text: String, successMessage: String) {
@@ -780,6 +1616,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             }
             try {
                 val response = withContext(Dispatchers.IO) { container.repository.reveal(accountId) }
+                // 在途期间已锁定/退出：不缓存迟到的明文。
+                if (_auth.value !is AuthState.LoggedIn || (isV3() && !_state.value.zkUnlocked)) {
+                    onDone(Result.failure(ApiException("保险箱已锁定，请重新解锁后再查看", 423)))
+                    return@launch
+                }
                 val secret = RevealedSecret(
                     password = response.password.orEmpty(),
                     totpSecret = response.totpSecret.orEmpty(),
@@ -808,20 +1649,31 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             emitToast("该账号没有保存密码")
             return
         }
-        val existing = _state.value.revealed[accountId]
-        if (existing != null) {
-            copyText("账号保险箱（AccountVault）密码", existing.password, "密码已复制")
+        if (isV3() && !_state.value.zkUnlocked) {
+            emitToast("保险箱已锁定，请重新解锁")
             return
         }
-        revealSecret(accountId) { result ->
-            result.onSuccess { copyText("账号保险箱（AccountVault）密码", it.password, "密码已复制") }
-                .onFailure { emitToast("读取密码失败：${it.message ?: "请稍后重试"}") }
+        // 独立复制路径：直接读取并写入剪贴板，不把密码放进 _state.revealed（避免为了复制而暴露在 UI 状态）。
+        viewModelScope.launch {
+            try {
+                val response = withContext(Dispatchers.IO) { container.repository.reveal(accountId) }
+                if (_auth.value !is AuthState.LoggedIn || (isV3() && !_state.value.zkUnlocked)) {
+                    emitToast("保险箱已锁定，未复制密码")
+                    return@launch
+                }
+                copyText("AccountVault 密码", response.password.orEmpty(), "密码已复制")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emitToast("读取密码失败：${e.message ?: "请稍后重试"}")
+            }
         }
     }
 
     /* ==================== 账号与标签 ==================== */
 
     suspend fun saveAccount(editId: String?, request: AccountWriteRequest): Result<AccountMeta> {
+        writeBlocked()?.let { return Result.failure(it) }
         return try {
             val saved = withContext(Dispatchers.IO) {
                 if (editId == null) container.repository.createAccount(request)
@@ -839,6 +1691,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     suspend fun deleteAccount(accountId: String): Result<Unit> {
+        writeBlocked()?.let { return Result.failure(it) }
         return try {
             withContext(Dispatchers.IO) { container.repository.deleteAccount(accountId) }
             _state.update {
@@ -856,6 +1709,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     suspend fun createTag(name: String): Result<Unit> {
+        writeBlocked()?.let { return Result.failure(it) }
         return try {
             withContext(Dispatchers.IO) { container.repository.createTag(name) }
             loadFirstPage(showLoading = false)
@@ -870,6 +1724,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     suspend fun renameTag(oldName: String, newName: String): Result<Unit> {
+        writeBlocked()?.let { return Result.failure(it) }
         return try {
             withContext(Dispatchers.IO) { container.repository.renameTag(oldName, newName) }
             val group = _state.value.group
@@ -888,6 +1743,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     suspend fun deleteTag(name: String): Result<Unit> {
+        writeBlocked()?.let { return Result.failure(it) }
         return try {
             withContext(Dispatchers.IO) { container.repository.deleteTag(name) }
             val group = _state.value.group
@@ -908,11 +1764,13 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     /* ==================== 分组文本导入 / 导出 ==================== */
 
     suspend fun importText(text: String): Result<BatchImportResponse> {
+        writeBlocked()?.let { return Result.failure(it) }
         val tag = _state.value.group.apiTag()
             ?: return Result.failure(ApiException("文本导入仅在具体标签或未分组内可用", 0))
         return try {
             val response = withContext(Dispatchers.IO) { container.repository.batchImport(tag, text) }
             loadFirstPage(showLoading = false)
+            // M-4：部分成功/版本冲突也是一份真实结果，返回计数与 errors 供界面如实展示，不能吞成单一异常。
             Result.success(response)
         } catch (e: CancellationException) {
             throw e
@@ -924,6 +1782,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     suspend fun exportText(password: String): Result<TextExportResponse> {
+        writeBlocked()?.let { return Result.failure(it) }
         val tag = _state.value.group.apiTag()
             ?: return Result.failure(ApiException("文本导出仅在具体标签或未分组内可用", 0))
         return try {
@@ -940,6 +1799,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     /* ==================== 加密 JSON 备份与恢复 ==================== */
 
     suspend fun exportBackup(password: String): Result<String> {
+        writeBlocked()?.let { return Result.failure(it) }
         return try {
             val backup = withContext(Dispatchers.IO) { container.repository.exportBackup(password) }
             // JsonObject 的最外层结构已完整保留；紧凑格式体积更小，适合保存和复制
@@ -954,6 +1814,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     suspend fun importBackup(password: String, conflictMode: String, jsonText: String): Result<BackupImportResponse> {
+        writeBlocked()?.let { return Result.failure(it) }
         val root = try {
             AppJson.parseToJsonElement(jsonText) as? JsonObject
                 ?: return Result.failure(ApiException("备份文件不是有效的 JSON 对象", 0))
@@ -970,6 +1831,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 container.repository.importBackup(password, conflictMode, backup)
             }
             loadFirstPage(showLoading = false)
+            // M-5/R-M1：恢复可能是部分结果（记录已导入但标签目录未完整同步、创建提交待确认、版本冲突）。
+            // 计数、warnings 与待确认必须如实返回界面展示，不能再吞成单一的 409 异常。
             Result.success(response)
         } catch (e: CancellationException) {
             throw e
@@ -999,6 +1862,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                     onDone(Result.failure(ApiException("二维码无效或已过期", 0)))
                     return@launch
                 }
+                if (response.zkRequired && response.zkPublicKey.isBlank()) {
+                    onDone(Result.failure(ApiException("该网页登录二维码缺少零知识公钥，无法安全确认，请在网页端重新生成", 0)))
+                    return@launch
+                }
                 onDone(
                     Result.success(
                         WebLoginApproval(
@@ -1009,6 +1876,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                             createdAt = response.createdAt,
                             scannedAt = response.scannedAt,
                             expiresAt = response.expiresAt,
+                            zkRequired = response.zkRequired,
+                            zkPublicKey = response.zkPublicKey,
                         )
                     )
                 )
@@ -1056,7 +1925,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
      * 生物识别/设备凭据路径：只接受 [com.muse.vault.core.BiometricGate] 在 Keystore CryptoObject
      * 挑战真实完成后签发的一次性凭据。凭据被消费后立即作废；过期或非登录态不会提交 approve。
      */
-    fun approveWebLoginWithBiometric(proof: BiometricApprovalProof, onDone: (Result<Unit>) -> Unit) {
+    fun approveWebLoginWithBiometric(
+        proof: BiometricApprovalProof,
+        approval: WebLoginApproval,
+        onDone: (Result<Unit>) -> Unit,
+    ) {
         if (!proof.consume()) {
             onDone(Result.failure(ApiException("身份验证已失效，请重新验证", 401)))
             return
@@ -1069,7 +1942,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             onDone(Result.failure(ApiException("二维码已过期，请重新扫码", 0)))
             return
         }
-        viewModelScope.launch { onDone(performQrApproval(proof.qrToken)) }
+        if (proof.qrToken != approval.qrToken) {
+            onDone(Result.failure(ApiException("身份验证与当前二维码不匹配，请重新扫码", 0)))
+            return
+        }
+        viewModelScope.launch { onDone(performQrApproval(approval)) }
     }
 
     /**
@@ -1077,8 +1954,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
      * 密码错误、限流、网络失败或二维码过期都不会调用 approve；密码不进入任何状态。
      */
     fun approveWebLoginWithPassword(
-        qrToken: String,
-        expiresAt: Long,
+        approval: WebLoginApproval,
         password: String,
         onDone: (Result<Unit>) -> Unit,
     ) {
@@ -1090,7 +1966,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             onDone(Result.failure(ApiException("请输入管理员密码", 400)))
             return
         }
-        if (System.currentTimeMillis() >= expiresAt) {
+        if (System.currentTimeMillis() >= approval.expiresAt) {
             onDone(Result.failure(ApiException("二维码已过期，请重新扫码", 0)))
             return
         }
@@ -1100,17 +1976,42 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 onDone(verified)
                 return@launch
             }
-            if (System.currentTimeMillis() >= expiresAt) {
+            if (System.currentTimeMillis() >= approval.expiresAt) {
                 onDone(Result.failure(ApiException("二维码已过期，请重新扫码", 0)))
                 return@launch
             }
-            onDone(performQrApproval(qrToken))
+            onDone(performQrApproval(approval))
         }
     }
 
-    private suspend fun performQrApproval(qrToken: String): Result<Unit> {
+    /**
+     * v3 零知识扫码审批：先在本机封装 VaultKey（临时 ECDH P-256 → HKDF → AES-GCM，AAD 绑定 qr_token），
+     * 提交 `zk_sealed_key`；临时私钥/共享秘密只在 [container.repository.sealQrVaultKey] 本次调用内存在并用后清零。
+     * 旧 QR 模式（zk_required=false 且服务端为 legacy）保持不带 zk_sealed_key 的原行为。
+     */
+    private suspend fun performQrApproval(approval: WebLoginApproval): Result<Unit> {
+        val needsSeal = approval.zkRequired || isV3()
+        var sealed: String? = null
+        if (needsSeal) {
+            if (isV3() && !_state.value.zkUnlocked) {
+                return Result.failure(ApiException("零知识保险箱已锁定，请重新解锁后再确认网页登录", 423, "vault_locked"))
+            }
+            if (approval.zkPublicKey.isBlank()) {
+                return Result.failure(ApiException("二维码缺少零知识公钥，无法安全确认，请在网页端重新生成二维码", 0))
+            }
+            sealed = try {
+                withContext(Dispatchers.IO) { container.repository.sealQrVaultKey(approval.qrToken, approval.zkPublicKey) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            if (sealed.isNullOrBlank()) {
+                return Result.failure(ApiException("无法封装零知识密钥（保险箱可能已锁定或二维码公钥无效），请重新解锁后再次扫码", 0))
+            }
+        }
         return try {
-            val response = withContext(Dispatchers.IO) { container.repository.approveQrLogin(qrToken) }
+            val response = withContext(Dispatchers.IO) { container.repository.approveQrLogin(approval.qrToken, sealed) }
             if (response.ok && response.status == "approved") {
                 Result.success(Unit)
             } else {
@@ -1119,7 +2020,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: ApiException) {
-            Result.failure(e)
+            when {
+                e.status == 426 || e.code == "client_upgrade_required" ->
+                    Result.failure(ApiException("服务端已启用零知识加密并要求 zk_sealed_key，当前审批未包含有效的密钥封装，旧版审批已被拒绝；请重新解锁并重新扫码", 426, e.code ?: "client_upgrade_required"))
+                else -> Result.failure(e)
+            }
         } catch (e: Exception) {
             Result.failure(ApiException("确认登录网页失败，请稍后重试", 0))
         }
@@ -1167,6 +2072,190 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     private fun emitToast(text: String) {
         _events.tryEmit(UiEvent.Toast(text))
+    }
+
+    /* ==================== M-6：SAF 导出的一次性、短 TTL、绑定请求/URI 授权 ==================== */
+
+    /**
+     * 用户点击「保存为文件」时调用：把已生成的导出内容放入 [com.muse.vault.core.ExportWriteAuthorizer]
+     * （不进入 StateFlow/Bundle/remember），并向根部 SAF launcher 发出一次请求。随后系统 CreateDocument
+     * 导致的 onStop 仍会清零 VaultKey，但仅这一次已声明启动的选择器返回时允许写盘（普通切后台立即作废）。
+     */
+    fun beginSafExport(kind: String, suggestedName: String, payload: String) {
+        if (kind != SafExportKind.BACKUP && kind != SafExportKind.TEXT) return
+        writeBlocked()?.let { emitToast(it.message ?: "当前不可导出"); return }
+        if (payload.isEmpty()) {
+            emitToast("没有可保存的导出内容")
+            return
+        }
+        val token = container.exportAuthorizer.begin(kind, payload)
+        if (!_safExportRequests.tryEmit(SafExportRequest(token = token, kind = kind, suggestedName = suggestedName))) {
+            container.exportAuthorizer.cancel()
+            emitToast("无法发起导出，请重试")
+        }
+    }
+
+    /** 根部 launcher 在实际 launch 前声明“本次 onStop 来自系统文件选择器”；只能成功声明一次。 */
+    fun markSafPickerLaunched(token: String): Boolean = container.exportAuthorizer.markPickerLaunched(token)
+
+    fun onSafPickerLaunchFailed() {
+        container.exportAuthorizer.cancel()
+        emitToast("无法打开系统文件选择器，导出未开始")
+    }
+
+    /**
+     * 根部 CreateDocument launcher 的结果回调（即使 v3 已因 onStop 锁定、原 Sheet 已关闭，此回调仍在 VaultScreen
+     * 根部注册并触发）。只有同一 kind、picker 已声明启动、未过期、未经历普通后台的待授权请求才返回载荷；
+     * 写入仅针对系统本次返回的 URI 一次，写后立即失效。
+     */
+    fun onSafExportResult(kind: String, uri: Uri?) {
+        val payload = container.exportAuthorizer.onPickerResult(kind, uri?.toString())
+        if (uri == null) {
+            emitToast("已取消导出")
+            return
+        }
+        if (payload == null) {
+            emitToast("导出授权已失效（应用离开导出流程、已锁定或暂存超过 2 分钟），未写入文件；请重新解锁后再次导出")
+            return
+        }
+        viewModelScope.launch {
+            val saved = container.exportSink.writeText(uri, payload)
+            emitToast(if (saved) "导出文件已保存" else "写入导出文件失败，请重试或重新导出")
+        }
+    }
+
+    /* ==================== M-6（R-M6）：根部 OpenDocument 导入选择与跨自锁恢复 ==================== */
+
+    private fun cancelPendingSafImport() {
+        container.importAuthorizer.cancel()
+        _pendingSafImport.value = null
+    }
+
+    /**
+     * v3 用户点击选择备份/文本文件时调用：创建一次性 token 并绑定 kind、当前服务器 origin、文本导入目标分组，
+     * 然后请求 VaultScreen 根部 launcher 启动。token/文本不进入 Compose remember 或 StateFlow。
+     */
+    fun beginSafImport(kind: String) {
+        if (!isV3() || !SafImportKind.isValid(kind)) return
+        writeBlocked()?.let { emitToast(it.message ?: "当前不可导入"); return }
+        val targetTag = if (kind == SafImportKind.TEXT) _state.value.group.apiTag() else null
+        if (kind == SafImportKind.TEXT && targetTag.isNullOrBlank()) {
+            emitToast("文本导入仅在具体标签或未分组内可用")
+            return
+        }
+        val expectedUrl = SessionOrigin.baseOrigin(container.store.baseUrl)
+        if (expectedUrl.isBlank()) {
+            emitToast("当前服务器地址无效，无法发起导入")
+            return
+        }
+        val token = container.importAuthorizer.begin(kind, expectedUrl, targetTag)
+        if (token == null) {
+            emitToast("无法发起导入，请重试")
+            return
+        }
+        _pendingSafImport.value = null
+        if (!_safImportRequests.tryEmit(SafImportRequest(token, kind))) {
+            container.importAuthorizer.cancel()
+            emitToast("无法发起导入，请重试")
+        }
+    }
+
+    fun markSafImportPickerLaunched(token: String): Boolean = container.importAuthorizer.markPickerLaunched(token)
+
+    fun onSafImportPickerLaunchFailed() {
+        cancelPendingSafImport()
+        emitToast("无法打开系统文件选择器，导入未开始")
+    }
+
+    /**
+     * 根部 OpenDocument 的结果回调。即使系统选择器导致 v3 已自锁、Sheet 已关闭，根部 launcher 仍存活：
+     * 这里只把授权推进到 READING/READY，文本仅暂存在 importAuthorizer；不会在锁定时写入保险箱或任何 StateFlow。
+     */
+    fun onSafImportPickerResult(kind: String, uri: Uri?) {
+        val grant = container.importAuthorizer.onPickerResult(kind, uri?.toString())
+        if (grant == null) {
+            _pendingSafImport.value = null
+            emitToast(
+                if (uri == null) "已取消导入文件选择"
+                else "导入文件授权已失效（类型不符、重复返回或暂存过期），请重新解锁后再次选择",
+            )
+            return
+        }
+        viewModelScope.launch {
+            val loaded = readBoundedUtf8Text(container.appContext, uri!!)
+            when (loaded) {
+                is BoundedTextResult.Loaded -> {
+                    val fileName = safImportDisplayName(uri).orEmpty().ifBlank {
+                        if (kind == SafImportKind.BACKUP) "已选择的备份文件" else "已选择的 .txt 文件"
+                    }
+                    if (!container.importAuthorizer.completeRead(grant.token, fileName, loaded.text)) {
+                        if (container.importAuthorizer.pendingKind() == null) _pendingSafImport.value = null
+                        emitToast("导入文件授权已失效（已登出、会话切换或暂存过期），请重新选择文件")
+                        return@launch
+                    }
+                    val meta = container.importAuthorizer.readyMeta()
+                    _pendingSafImport.value = meta
+                    if (!(_state.value.zkMode == ZkModeUi.Active && _state.value.zkUnlocked)) {
+                        emitToast("文件已载入，请解锁保险箱后继续导入")
+                    }
+                }
+                BoundedTextResult.TooLarge -> {
+                    if (container.importAuthorizer.failRead(grant.token)) _pendingSafImport.value = null
+                    emitToast(
+                        if (kind == SafImportKind.BACKUP) "备份文件过大，最大允许 2 MiB 的加密备份，请重新选择"
+                        else "文本文件过大，最大允许 2 MiB（$MAX_SENSITIVE_TEXT_BYTES 字节）的 UTF-8 文本，请拆分后重试",
+                    )
+                }
+                BoundedTextResult.Unreadable -> {
+                    if (container.importAuthorizer.failRead(grant.token)) _pendingSafImport.value = null
+                    emitToast("读取导入文件失败，请确认文件可访问后重新选择")
+                }
+                BoundedTextResult.InvalidEncoding -> {
+                    if (container.importAuthorizer.failRead(grant.token)) _pendingSafImport.value = null
+                    emitToast("导入文件不是合法的 UTF-8 文本（包含非法字节），已拒绝读取")
+                }
+            }
+        }
+    }
+
+    /**
+     * 解锁后由重新打开的对应 Sheet 调用：再次检查已解锁/在线、同一 token/kind 与当前服务器 origin，
+     * 一次性取走文本并立即清槽。锁定时返回 null 但保留槽位；过期、切服务器、登出或普通后台后 fail-closed。
+     */
+    fun takePendingSafImport(kind: String): SafImportPayload? {
+        val meta = _pendingSafImport.value ?: return null
+        if (meta.kind != kind) return null
+        if (_state.value.zkMode == ZkModeUi.Active && !_state.value.zkUnlocked) return null
+        writeBlocked()?.let {
+            cancelPendingSafImport()
+            emitToast(it.message ?: "当前不可导入")
+            return null
+        }
+        val currentOrigin = SessionOrigin.baseOrigin(container.store.baseUrl)
+        val payload = container.importAuthorizer.takeReady(meta.token, kind, currentOrigin)
+        _pendingSafImport.value = null
+        if (payload == null) {
+            emitToast("导入文件授权已失效（服务器/会话已切换、已登出或暂存过期），请重新选择文件")
+        }
+        return payload
+    }
+
+    private fun safImportDisplayName(uri: Uri): String? = runCatching {
+        container.appContext.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (index >= 0) cursor.getString(index) else null
+                } else null
+            }
+    }.getOrNull()
+
+    /** 页面/ViewModel 真正销毁（非配置变更）时也不把导入明文或待用授权留给应用级容器，立即丢弃。 */
+    override fun onCleared() {
+        container.importAuthorizer.cancel()
+        container.exportAuthorizer.cancel()
+        _pendingSafImport.value = null
+        super.onCleared()
     }
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {

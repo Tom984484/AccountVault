@@ -37,11 +37,6 @@ import com.muse.vault.ui.components.TotpRing
 import com.muse.vault.ui.theme.LocalMuseColors
 import com.muse.vault.ui.theme.MonoNumeric
 
-/**
- * 账号行/卡片的展示组件。
- * 只接收账号元数据与当前 TOTP 展示状态，点击与复制通过回调交给上层；
- * 不在本文件发起网络请求或读取明文。
- */
 private fun displayTitle(account: AccountMeta): String =
     account.account.ifBlank { account.email }.ifBlank { "（无法读取的记录）" }
 

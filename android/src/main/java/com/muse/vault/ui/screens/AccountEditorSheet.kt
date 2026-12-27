@@ -68,16 +68,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/**
- * 新增 / 编辑账号底部抽屉。
- *
- * @param editing 为 null 表示新增，否则为被编辑的账号
- * @param initialTags 打开时预置的标签候选（来自当前分组）
- * @param onDismiss 关闭抽屉
- * @param onSaved 保存成功后通知上层
- *
- * 标签可在此即时创建并自动勾选；服务端创建失败时回滚选中态。
- */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AccountEditorSheet(
@@ -88,6 +78,7 @@ fun AccountEditorSheet(
     onSaved: () -> Unit,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val readOnly = state.readOnly
     val colors = LocalMuseColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
@@ -137,7 +128,8 @@ fun AccountEditorSheet(
     }
 
     val submit: () -> Unit = submit@{
-        if (saving) return@submit
+        // tagBusy 期间禁止保存（标签创建请求仍在途）；离线只读也在此兜底拒绝。
+        if (saving || tagBusy || readOnly) return@submit
         error = null
         val cleanAccount = account.trim()
         val cleanEmail = email.trim()
@@ -145,6 +137,10 @@ fun AccountEditorSheet(
         val finalTags = (selectedTags + if (cleanNewTag.isNotEmpty()) listOf(cleanNewTag) else emptyList())
             .distinctBy { it.lowercase() }
         val parsedPeriod = periodText.toIntOrNull()
+        // 复用同一次解析结果（原实现最多重复调用 3 次 PBKDF2 无关但较重的 Base32/URI 解析）。
+        val parsedTotp: TotpParseOutcome? = if (!clearTotp && totpSecret.isNotBlank()) {
+            TotpMath.parse(totpSecret, algorithm, digits, parsedPeriod ?: 30)
+        } else null
 
         when {
             cleanAccount.isEmpty() && cleanEmail.isEmpty() -> error = "账号和邮箱至少填写一项"
@@ -152,11 +148,8 @@ fun AccountEditorSheet(
             cleanEmail.length > 254 -> error = "邮箱长度不能超过 254 个字符"
             editing == null && password.isEmpty() -> error = "请输入账号密码"
             password.length > 512 -> error = "密码长度不能超过 512 个字符"
-            !clearTotp && totpSecret.isNotBlank() && run {
-                val parsed = TotpMath.parse(totpSecret, algorithm, digits, parsedPeriod ?: 30)
-                parsed is TotpParseOutcome.Invalid
-            } -> {
-                error = (TotpMath.parse(totpSecret, algorithm, digits, parsedPeriod ?: 30) as TotpParseOutcome.Invalid).message
+            !clearTotp && parsedTotp is TotpParseOutcome.Invalid -> {
+                error = parsedTotp.message
             }
             !clearTotp && (hasExistingTotp || totpSecret.isNotBlank()) && (parsedPeriod == null || parsedPeriod !in 15..300) -> {
                 error = "TOTP 刷新周期须为 15 至 300 秒之间的整数"
@@ -167,7 +160,7 @@ fun AccountEditorSheet(
                 var finalPeriod = parsedPeriod ?: 30
                 var finalSecret = if (clearTotp) "" else totpSecret.trim()
                 if (!clearTotp && finalSecret.isNotEmpty()) {
-                    when (val parsed = TotpMath.parse(finalSecret, finalAlgorithm, finalDigits, finalPeriod)) {
+                    when (val parsed = parsedTotp ?: TotpMath.parse(finalSecret, finalAlgorithm, finalDigits, finalPeriod)) {
                         is TotpParseOutcome.Invalid -> {
                             error = parsed.message
                             return@submit
@@ -491,7 +484,7 @@ fun AccountEditorSheet(
                 }
                 Button(
                     onClick = submit,
-                    enabled = !saving,
+                    enabled = !saving && !tagBusy && !readOnly,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp),
@@ -499,6 +492,8 @@ fun AccountEditorSheet(
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accent,
                         contentColor = colors.onAccent,
+                        disabledContainerColor = colors.accent.copy(alpha = 0.35f),
+                        disabledContentColor = colors.onAccent.copy(alpha = 0.75f),
                     ),
                 ) {
                     if (saving) {

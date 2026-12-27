@@ -3,17 +3,13 @@ package com.muse.vault.core
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
+import retrofit2.http.Header
 import retrofit2.http.HTTP
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
 import retrofit2.http.Query
-
-/**
- * Retrofit 接口声明（路径为相对根地址的写法）。
- * - [MobileAuthApi]：登录、刷新、配对兑换，不带 Authorization，由 NetworkHub 的无认证客户端调用；
- * - [VaultApi]：业务接口，由 NetworkHub 为每个 baseUrl 构建带 AuthInterceptor 与 TokenAuthenticator 的客户端调用。
- */
+import retrofit2.http.Tag
 
 /** 原生认证接口：不附加 Authorization、不携带 Cookie，由独立 OkHttpClient 调用。 */
 interface MobileAuthApi {
@@ -21,7 +17,7 @@ interface MobileAuthApi {
     suspend fun login(@Body body: LoginRequest): TokenResponse
 
     @POST("api/mobile/refresh")
-    suspend fun refresh(@Body body: RefreshRequest): TokenResponse
+    suspend fun refresh(@Body body: RefreshRequest, @Tag sessionTag: Any?): TokenResponse
 
     @POST("api/mobile/pair/exchange")
     suspend fun pairExchange(@Body body: PairExchangeRequest): TokenResponse
@@ -59,6 +55,9 @@ interface VaultApi {
         @Query("ids") ids: String,
         @Query("windows") windows: Int = 4,
     ): TotpResponse
+
+    @GET("api/tags")
+    suspend fun getTags(): TagsResponse
 
     @POST("api/tags")
     suspend fun createTag(@Body body: TagNameRequest): TagMutationResponse
@@ -102,4 +101,28 @@ interface VaultApi {
 
     @POST("api/mobile/logout")
     suspend fun logout(): SimpleResponse
+
+    /* ---------- v3 零知识盲存储（active 时唯一允许的业务数据接口） ---------- */
+
+    @GET("api/zk/status")
+    suspend fun zkStatus(): ZkStatusResponse
+
+    @GET("api/zk/records")
+    suspend fun getZkRecords(@Query("since") since: Long? = null): ZkRecordsResponse
+
+    @POST("api/zk/records")
+    suspend fun createZkRecord(@Body body: ZkRecordWriteRequest): ZkRecordWriteResponse
+
+    @PUT("api/zk/records/{id}")
+    suspend fun updateZkRecord(@Path("id") id: String, @Body body: ZkRecordUpdateRequest): ZkRecordWriteResponse
+
+    @DELETE("api/zk/records/{id}")
+    suspend fun deleteZkRecord(@Path("id") id: String, @Query("version") version: Int): SimpleResponse
+
+    @PUT("api/zk/tags")
+    suspend fun putZkTags(@Body body: ZkTagsRequest): ZkTagsWriteResponse
+
+    /** 退出登录（本地已先清凭证）：用调用前捕获的 Access Token 做一次 best-effort 服务端撤销，不触发刷新。 */
+    @POST("api/mobile/logout")
+    suspend fun logoutWithAuthorization(@Header("Authorization") authorization: String): SimpleResponse
 }

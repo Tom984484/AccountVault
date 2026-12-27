@@ -6,6 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 
 /** 单个文本/备份文件允许读取的最大原始字节数：2 MiB（2,097,152 字节）。 */
 const val MAX_SENSITIVE_TEXT_BYTES: Int = 2 * 1024 * 1024
@@ -22,6 +25,9 @@ sealed interface BoundedTextResult {
 
     /** 无法打开或读取所选文件。 */
     data object Unreadable : BoundedTextResult
+
+    /** 文件字节能读取，但不是合法 UTF-8（非法字节、截断的多字节序列或多余续字节）；绝不静默替换为 U+FFFD。 */
+    data object InvalidEncoding : BoundedTextResult
 }
 
 /**
@@ -59,5 +65,12 @@ internal fun readBoundedUtf8Stream(
         collected.write(buffer, 0, read)
         total += read
     }
-    return BoundedTextResult.Loaded(String(collected.toByteArray(), Charsets.UTF_8))
+    return try {
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        BoundedTextResult.Loaded(decoder.decode(ByteBuffer.wrap(collected.toByteArray())).toString())
+    } catch (_: CharacterCodingException) {
+        BoundedTextResult.InvalidEncoding
+    }
 }

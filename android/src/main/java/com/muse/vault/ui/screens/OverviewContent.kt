@@ -61,12 +61,12 @@ import kotlin.math.roundToInt
 
 /**
  * 账号总览：登录后的默认落地页。
- * 展示运行状态环、全部账号数、已启用 2FA 数、未分组数与标签分布，以及最近 6 条账号；
- * 新增、标签管理、切换分组与打开账号均通过回调交给 VaultScreen。
+ * 只展示聚合状态、分组分布与最近 6 条账号，不会把全部账号一次性甩到屏幕上。
  */
 @Composable
 fun OverviewContent(
     state: VaultUiState,
+    readOnly: Boolean = false,
     onAddAccount: () -> Unit,
     onOpenTags: () -> Unit,
     onSelectGroup: (GroupFilter) -> Unit,
@@ -96,6 +96,7 @@ fun OverviewContent(
                 withTotp = withTotp,
                 totpRatio = totpRatio,
                 totpPercent = totpPercent,
+                readOnly = readOnly,
                 onAddAccount = onAddAccount,
                 onOpenTags = onOpenTags,
             )
@@ -276,6 +277,7 @@ private fun OverviewHeroCard(
     withTotp: Int,
     totpRatio: Float,
     totpPercent: Int,
+    readOnly: Boolean = false,
     onAddAccount: () -> Unit,
     onOpenTags: () -> Unit,
 ) {
@@ -372,6 +374,7 @@ private fun OverviewHeroCard(
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(
                 onClick = onAddAccount,
+                enabled = !readOnly,
                 modifier = Modifier
                     .weight(1f)
                     .height(44.dp),
