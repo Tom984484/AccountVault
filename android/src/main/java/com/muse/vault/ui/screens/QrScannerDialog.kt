@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -220,16 +219,6 @@ fun QrScannerDialog(
                     )
                 }
 
-                Text(
-                    text = "扫码在当前 App 内完成，不跳转系统相机，也不需要 Google 服务",
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(horizontal = 26.dp, vertical = 24.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.White.copy(alpha = 0.82f),
-                    textAlign = TextAlign.Center,
-                )
             } else {
                 Column(
                     modifier = Modifier
@@ -253,7 +242,7 @@ fun QrScannerDialog(
                         text = if (permissionDenied) {
                             "未获得相机权限。扫码只在当前 App 内使用相机预览，不会上传或跳转外部应用。"
                         } else {
-                            "扫码只在当前 App 内使用相机预览，不依赖 Google 服务；授权后即可继续。"
+                            "扫码只在当前 App 内使用相机预览；授权后即可继续。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.82f),
