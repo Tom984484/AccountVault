@@ -21,7 +21,7 @@ object QrCodeDecoder {
     )
 
     fun decode(image: ImageProxy): String? {
-        if (image.planeCount < 1) return null
+        if (image.planes.isEmpty()) return null
         val width = image.width
         val height = image.height
         if (width <= 0 || height <= 0) return null
