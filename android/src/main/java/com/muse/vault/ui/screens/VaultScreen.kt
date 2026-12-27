@@ -67,7 +67,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,7 +74,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.muse.vault.core.AccountMeta
 import com.muse.vault.core.GroupFilter
-import com.muse.vault.core.QrScanner
 import com.muse.vault.core.SortMode
 import com.muse.vault.core.ViewMode
 import com.muse.vault.core.WebLoginApproval
@@ -91,7 +89,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 fun VaultScreen(viewModel: VaultViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val colors = LocalMuseColors.current
-    val context = LocalContext.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -109,6 +106,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
     var showTextTransfer by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var pendingWebLogin by remember { mutableStateOf<WebLoginApproval?>(null) }
+    var showWebQrScanner by remember { mutableStateOf(false) }
 
     val visibleAccounts = state.accounts
     val headerCount = if (state.group is GroupFilter.Overview) state.summaryTotal else state.totalFiltered
@@ -159,6 +157,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
     val canNavigateBack = selectedAccountId != null ||
         showEditor || showTags || showAppearance || showSecurity || showBackup ||
         showTextTransfer || showLogoutConfirm || pendingWebLogin != null ||
+        showWebQrScanner ||
         drawerState.isOpen || state.searchExpanded || state.group !is GroupFilter.Overview
 
     // 系统侧边返回 / 返回键：逐级关闭弹层、详情、搜索与分组，回到「账号总览」后再按一次才退出 App。
@@ -166,6 +165,10 @@ fun VaultScreen(viewModel: VaultViewModel) {
         when {
             showLogoutConfirm -> showLogoutConfirm = false
             pendingWebLogin != null -> pendingWebLogin = null
+            showWebQrScanner -> {
+                showWebQrScanner = false
+                viewModel.onQrScanError("本次扫码已取消")
+            }
             selectedAccountId != null -> {
                 val id = selectedAccountId
                 if (id != null) viewModel.hideSecret(id)
@@ -204,18 +207,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
                 onOpenSecurity = { closeDrawerThen { showSecurity = true } },
                 onOpenBackup = { closeDrawerThen { showBackup = true } },
                 onScanWebLogin = {
-                    closeDrawerThen {
-                        QrScanner.scan(
-                            context = context,
-                            onResult = { raw ->
-                                viewModel.inspectWebLogin(raw) { result ->
-                                    result.onSuccess { pendingWebLogin = it }
-                                        .onFailure { viewModel.onQrScanError(it.message ?: "这不是有效的网页登录二维码") }
-                                }
-                            },
-                            onError = { viewModel.onQrScanError(it) },
-                        )
-                    }
+                    closeDrawerThen { showWebQrScanner = true }
                 },
                 onLogout = { closeDrawerThen { showLogoutConfirm = true } },
             )
@@ -554,6 +546,29 @@ fun VaultScreen(viewModel: VaultViewModel) {
             onApproved = {
                 pendingWebLogin = null
                 viewModel.onQrScanError("已确认登录网页，浏览器将自动进入账号保险箱")
+            },
+        )
+    }
+
+    if (showWebQrScanner) {
+        QrScannerDialog(
+            title = "扫一扫登录网页",
+            onDecoded = { raw ->
+                showWebQrScanner = false
+                viewModel.inspectWebLogin(raw) { result ->
+                    result.onSuccess { pendingWebLogin = it }
+                        .onFailure {
+                            viewModel.onQrScanError(it.message ?: "这不是有效的网页登录二维码")
+                        }
+                }
+            },
+            onCancel = {
+                showWebQrScanner = false
+                viewModel.onQrScanError("本次扫码已取消")
+            },
+            onUnavailable = { message ->
+                showWebQrScanner = false
+                viewModel.onQrScanError(message)
             },
         )
     }

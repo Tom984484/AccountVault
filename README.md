@@ -19,7 +19,7 @@
 │   ├── proguard-rules.pro
 │   └── src/
 │       ├── main/
-│       │   ├── AndroidManifest.xml    # INTERNET + USE_BIOMETRIC，无 CAMERA 权限
+│       │   ├── AndroidManifest.xml    # INTERNET + USE_BIOMETRIC + CAMERA（App 内扫码，不依赖 GMS）
 │       │   ├── java/com/muse/vault/
 │       │   │   ├── MainActivity.kt    # FLAG_SECURE、BiometricPrompt、生命周期
 │       │   │   ├── MuseVaultApp.kt    # Application + 手动 DI 容器
@@ -30,7 +30,7 @@
 │       │   │   │   ├── Format.kt
 │       │   │   │   ├── Models.kt      # Kotlinx Serialization DTO 与界面状态
 │       │   │   │   ├── Network.kt     # OkHttp、TokenAuthenticator、ServerAddress 校验
-│       │   │   │   ├── QrScanner.kt   # Google Code Scanner（免 CAMERA 权限）
+│       │   │   │   ├── QrCodeDecoder.kt # CameraX 帧 + 纯 ZXing QR 解码（无 Google 服务依赖）
 │       │   │   │   ├── SecureStore.kt # EncryptedSharedPreferences
 │       │   │   │   ├── Totp.kt        # RFC 6238 本地预览与服务器时钟校准
 │       │   │   │   └── VaultRepository.kt
@@ -43,6 +43,7 @@
 │       │   │           ├── LoginScreen.kt
 │       │   │           ├── VaultScreen.kt
 │       │   │           ├── OverviewContent.kt # 默认「账号总览」仪表盘
+│       │   │           ├── QrScannerDialog.kt # App 内 CameraX 扫码界面
 │       │   │           ├── DrawerContent.kt
 │       │   │           ├── AccountRows.kt
 │       │   │           ├── AccountDetailSheet.kt
@@ -152,8 +153,8 @@ git push -u origin main
 4. 推送 `v*` Tag 时，工作流会自动创建 GitHub Release，并在 Release 附件中附带本次生成的 APK：
 
 ```bash
-git tag v1.1.2
-git push origin v1.1.2
+git tag v1.2.0
+git push origin v1.2.0
 ```
 
 构建流程：`./gradlew testDebugUnitTest` → `./gradlew assembleDebug` → `./gradlew assembleRelease`。四个签名 Secrets 全部存在时 Release 使用正式密钥签名；未配置时仍会生成未签名 Release 供检查，Debug APK 始终可安装。
@@ -194,7 +195,7 @@ base64 -w0 release.keystore > release.keystore.b64
 ## 五、Android App 使用说明
 
 - **首次登录方式一**：输入自己的 Worker 根地址（不硬编码任何服务器地址；自动补全 `https://` 并去掉末尾 `/`；显式 `http://` 会被拦截），输入管理员密码。主密码仅在 `POST /api/mobile/login` 请求中使用一次，不写入 SharedPreferences。
-- **首次登录方式二（扫码）**：网页端 **安全设置 → 绑定手机** 生成二维码；App 登录页右上角 **扫码登录** 调起 Google Code Scanner（系统扫码界面，不声明 CAMERA 权限）扫描即可换取双令牌。若设备无 Google Play 服务，仍可手动输入地址与密码。
+- **首次登录方式二（扫码）**：网页端 **安全设置 → 绑定手机** 生成二维码；App 登录页右上角 **扫码登录** 直接在 App 内打开 CameraX 预览并用纯 ZXing 解码，不跳转系统相机或 Google Code Scanner，首次使用会申请一次 CAMERA 运行时权限；无 Google 服务的国产安卓也能扫码，也可手动输入地址与密码。
 - **长期免登录**：启动时自动使用 Refresh Token 静默轮换 Access Token；网络暂时不可用时保留本地 Refresh Token，可点“重试自动登录”。Access Token 过期时 OkHttp `Authenticator` 会自动刷新并重试原请求。
 - **账号总览**：登录后默认进入「账号总览」，展示运行状态环、全部账号 / 标签分组 / 已启用 2FA / 未分组统计、分组账号分布与最近 6 条快速入口；不会一打开就把所有账号铺满屏幕。「全部账号」及各标签仍可从侧边抽屉进入。
 - **无感分页**：App 首屏仅请求 40 条，距离底部剩 5 条时静默追加下一页，不显示分页条；服务端完成分组/搜索/排序，并用 generation 丢弃迟到的旧响应。几千个账号也不会一次性解密传输或占用前端内存。
@@ -209,7 +210,7 @@ base64 -w0 release.keystore > release.keystore.b64
 - 语言 / UI：Kotlin 2.2.21、Jetpack Compose（BOM 2025.05.01）、Material 3、Navigation Compose
 - 网络：OkHttp 4.12.0 + Retrofit 2.11.0 + Kotlinx Serialization 1.9.0
 - 存储：AndroidX Security Crypto `EncryptedSharedPreferences` + Android Keystore
-- 扫码：Google Code Scanner `play-services-code-scanner:16.1.0`（无 CAMERA 权限）
+- 扫码：App 内 CameraX `1.4.2`（core/camera2/lifecycle/view）+ ZXing core `3.5.3`，不依赖 Google Play 服务；CAMERA 权限按运行时申请
 - `minSdk 26`、`targetSdk 35`、`compileSdk 35`、JDK 17、Gradle 8.14.8、AGP 8.13.2
 - 手动 DI 容器（不引入 Hilt/KAPT，保持编译链简单可控）
 

@@ -39,14 +39,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.muse.vault.core.QrScanner
 import com.muse.vault.ui.VaultViewModel
 import com.muse.vault.ui.components.BrandMark
 import com.muse.vault.ui.components.MuseDivider
@@ -59,8 +57,8 @@ import com.muse.vault.ui.theme.LocalMuseColors
 fun LoginScreen(viewModel: VaultViewModel) {
     val login by viewModel.login.collectAsStateWithLifecycle()
     val colors = LocalMuseColors.current
-    val context = LocalContext.current
     var password by remember { mutableStateOf("") }
+    var showScanner by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
 
     val submit: () -> Unit = {
@@ -72,13 +70,7 @@ fun LoginScreen(viewModel: VaultViewModel) {
         }
     }
     val startScan: () -> Unit = {
-        if (!login.busy) {
-            QrScanner.scan(
-                context = context,
-                onResult = { raw -> viewModel.loginWithQr(raw) },
-                onError = { message -> viewModel.onQrScanError(message) },
-            )
-        }
+        if (!login.busy) showScanner = true
     }
 
     Column(
@@ -273,5 +265,23 @@ fun LoginScreen(viewModel: VaultViewModel) {
                 }
             }
         }
+    }
+
+    if (showScanner) {
+        QrScannerDialog(
+            title = "扫码登录",
+            onDecoded = { raw ->
+                showScanner = false
+                viewModel.loginWithQr(raw)
+            },
+            onCancel = {
+                showScanner = false
+                viewModel.onQrScanError("本次扫码已取消")
+            },
+            onUnavailable = { message ->
+                showScanner = false
+                viewModel.onQrScanError(message)
+            },
+        )
     }
 }

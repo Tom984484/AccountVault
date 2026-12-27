@@ -22,8 +22,8 @@ android {
         applicationId = "com.muse.vault"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.1.2"
+        versionCode = 5
+        versionName = "1.2.0"
         vectorDrawables { useSupportLibrary = true }
     }
 
@@ -121,8 +121,12 @@ dependencies {
     implementation("com.squareup.retrofit2:converter-kotlinx-serialization:2.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
 
-    // 免声明 CAMERA 权限的系统扫码组件；不支持 Play 服务的设备会回退到手动输入
-    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    // App 内扫码：CameraX 相机预览 + 纯 Java ZXing 解码，不依赖 Google Play 服务
+    implementation("androidx.camera:camera-core:1.4.2")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
+    implementation("com.google.zxing:core:3.5.3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 
