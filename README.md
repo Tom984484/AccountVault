@@ -339,11 +339,15 @@ curl -sS -X POST \
 
 ## License
 
-本项目以 **MIT License** 授权，完整条款见 [LICENSE](LICENSE)。
+本项目**原创代码**以 **MIT License** 授权，完整条款见 [LICENSE](LICENSE)。
 
 Copyright (c) 2026 账号保险箱（AccountVault） contributors
 
-第三方组件遵循各自许可证（见「致谢」）。
+第三方组件不适用原创代码的 MIT 授权，仍遵循各自许可证。完整归属声明与许可证副本见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [licenses](licenses/)：
+
+- Android 通过 Maven 依赖使用 **ZXing Core 3.5.3**（Apache-2.0），未复制或修改其源码；随附上游 [LICENSE](licenses/ZXing-LICENSE.txt)、[NOTICE](licenses/ZXing-NOTICE.txt) 与标准 [Apache-2.0 全文](licenses/Apache-2.0.txt)。
+- 网页端内嵌的 **qrcode-generator**（Copyright (c) 2009 Kazuhiko Arase）采用 MIT，许可副本见 [licenses/qrcode-generator-MIT.txt](licenses/qrcode-generator-MIT.txt)。
+- 其他 AndroidX、Kotlin/kotlinx、OkHttp、Retrofit、Tink 等第三方依赖的许可与归属见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 免责声明
 
