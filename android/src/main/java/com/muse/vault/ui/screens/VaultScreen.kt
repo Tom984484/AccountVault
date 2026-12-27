@@ -96,6 +96,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 fun VaultScreen(viewModel: VaultViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val pendingImport by viewModel.pendingSafImport.collectAsStateWithLifecycle()
+    // 首次用用户密钥在线解锁成功且已开启生物识别锁、尚无硬件封装时，自动发起一次封装引导（不阻塞进入保险箱）。
+    AutoHardwareWrapEffect(viewModel = viewModel, offerToken = state.autoHardwareWrapToken)
     val colors = LocalMuseColors.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()

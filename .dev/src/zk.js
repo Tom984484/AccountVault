@@ -484,6 +484,9 @@ const AVZK = (() => {
       return utf8Decode(bytes);
     } catch {
       throw new ZkError('INVALID_RECORD', '记录明文不是有效的 UTF-8');
+    } finally {
+      // 明文字节缓冲只在本次调用内使用：解码成功或失败都清零；返回的字符串是独立副本。
+      wipe(bytes);
     }
   }
 
@@ -507,6 +510,8 @@ const AVZK = (() => {
       return utf8Decode(out);
     } catch {
       throw new ZkError('INVALID_TAGS', '标签明文不是有效的 UTF-8');
+    } finally {
+      wipe(out);
     }
   }
 
@@ -757,21 +762,24 @@ const AVZK = (() => {
     } catch {
       throw new ZkError('BAD_BACKUP_PASSPHRASE', '备份口令不正确，或备份文件已损坏');
     }
-    let text;
-    let parsed;
     try {
-      text = utf8Decode(plain);
-      parsed = JSON.parse(text);
-    } catch {
-      throw new ZkError('INVALID_BACKUP', '备份解密后的内容不是有效的 JSON');
+      let parsed;
+      try {
+        parsed = JSON.parse(utf8Decode(plain));
+      } catch {
+        throw new ZkError('INVALID_BACKUP', '备份解密后的内容不是有效的 JSON');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+        || parsed.format !== BACKUP_PAYLOAD_FORMAT || parsed.version !== BACKUP_VERSION
+        || typeof parsed.exportedAt !== 'number' || !Number.isFinite(parsed.exportedAt)
+        || !Array.isArray(parsed.records) || !Array.isArray(parsed.tags)) {
+        throw new ZkError('INVALID_BACKUP', '备份内容结构无效');
+      }
+      return parsed;
+    } finally {
+      // 校验失败也会走到这里：整个备份明文缓冲在返回/抛错前清零。
+      wipe(plain);
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-      || parsed.format !== BACKUP_PAYLOAD_FORMAT || parsed.version !== BACKUP_VERSION
-      || typeof parsed.exportedAt !== 'number' || !Number.isFinite(parsed.exportedAt)
-      || !Array.isArray(parsed.records) || !Array.isArray(parsed.tags)) {
-      throw new ZkError('INVALID_BACKUP', '备份内容结构无效');
-    }
-    return parsed;
   }
 
   function getAccountEmailKey(account, email) {

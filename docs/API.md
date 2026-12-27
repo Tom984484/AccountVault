@@ -1,6 +1,6 @@
 # 账号保险箱（AccountVault）HTTP API
 
-`backend/worker.js` 同时提供网页端页面与 JSON API（v1.4.0）。本文按当前实现整理接口、认证方式与字段；字段名以代码中的 JSON 键名为准。v3 零知识协议的字节级定义（KDF 参数、AAD、密文信封、备份信封）见 [ZK_PROTOCOL.md](ZK_PROTOCOL.md)，本文不重复推导，只描述 HTTP 层的请求、响应与错误。
+`backend/worker.js` 同时提供网页端页面与 JSON API（v1.4.1）。本文按当前实现整理接口、认证方式与字段；字段名以代码中的 JSON 键名为准。v1.4.1 是 v1.4.0 之后的定向收尾补丁，仅做 1 次定向增量复核，未开启新一轮全量独立审计。v3 零知识协议的字节级定义（KDF 参数、AAD、密文信封、备份信封）见 [ZK_PROTOCOL.md](ZK_PROTOCOL.md)，本文不重复推导，只描述 HTTP 层的请求、响应与错误。
 
 ## 约定
 
@@ -134,6 +134,7 @@
 - 密码错误：`401`，带 `code: "invalid_password"`（各接口保留自己的 `error` 文案）；本次失败刚好触发锁定时直接返回 `429`。锁定期间即使密码正确也返回 `429`。
 - 限流：`429 { error, code: "too_many_attempts", retryAfterSeconds }`，响应头 `Retry-After: <秒>`。限流状态 CAS 重试耗尽或无法确认写入时按 fail-closed 返回 `429`（保底等待 ≥3 秒）。
 - 与主登录的 `ip:<ip>` / `global:admin` 计数完全隔离，互不重置；`/api/zk/migration/start` 复用本闸门，不能用于绕过二次验密防爆破。
+- **v1.4.1 预占顺序**：`verifyAdminPasswordForReauth` 先对 IP 范围原子预占/读取；若 IP 范围已锁（`gate.blocked`），直接按限流拒绝（内部 `reason=rate_limited`；HTTP 层仍为既有 `429 { error, code: "too_many_attempts", retryAfterSeconds }` + `Retry-After`），**不再预占或消耗** `reauth-principal:<principal>` 跨 IP 兜底桶，避免一个已封禁 IP 污染其他 IP 的合法使用者额度。仅 IP 范围未锁时才预占 `reauth-principal:<principal>` 桶，再验密；两个桶仍同时生效、取较严者，IP 桶的锁定与 fail-closed 语义不弱化。
 
 ## 接口清单
 
@@ -187,7 +188,7 @@
 ```
 
 - `legacy`：`zk_public_key` 可省略；若提交合法公钥，该二维码按零知识审批处理（`zk_required: true`）。
-- `migrating`：直接返回 `409 { error, code: "migration_in_progress" }`，不创建二维码。
+- `migrating` 或 start 的 `starting` 租约窗口：直接返回 `409 { error, code: "migration_in_progress" }`，不创建二维码。
 - `active`：**必须**提交 `zk_public_key`；缺失返回 `400 { error, code: "zk_public_key_required" }`；不是 65 字节未压缩点或不在 P-256 曲线上返回 `400 { error, code: "invalid_zk_public_key" }`。
 
 成功 `201`：
@@ -237,7 +238,7 @@
 ```
 
 - `confirm` 必须为 `true`，否则 `400 { code: "confirm_required" }`。
-- `zk_sealed_key` 是 **JSON 字符串**（不是嵌套对象）：`v` 必须为 `1`；`epk` 为 65 字节未压缩 P-256 临时公钥 Base64URL；`iv` 为 12 字节 Base64URL；`ciphertext` 为 48 字节（32 字节 `VaultKey` + 16 字节 GCM 标签）Base64URL；原始字符串长度 1–4096。服务端只校验形状，把它规范化为 `{"v":1,"epk":"…","iv":"…","ciphertext":"…"}` 后存入二维码记录。
+- `zk_sealed_key` 是 **JSON 字符串**（不是嵌套对象）：`v` 必须为 `1`；`epk` 为 65 字节未压缩 P-256 临时公钥 Base64URL；`iv` 为 12 字节 Base64URL；`ciphertext` 为 48 字节（32 字节 `VaultKey` + 16 字节 GCM 标签）Base64URL；原始字符串长度 1–4096。服务端校验 JSON 形状、长度**以及 `epk` 确实是 P-256 曲线上的点**（v1.4.1 起与 `zk_public_key` 复用同一 `isValidZkP256PublicKey`；`parseZkSealedKey` 为 async 且调用点 `await`），校验通过后规范化为 `{"v":1,"epk":"…","iv":"…","ciphertext":"…"}` 存入二维码记录。`epk` 长度/前缀错误或 off-curve 均使整个 `zk_sealed_key` 无效，返回 `400 invalid_zk_sealed_key`。
 - 若该二维码带 `zk_public_key`（v3 二维码）：缺少或空 `zk_sealed_key` 返回 `426 { error, code: "client_upgrade_required", min_version: "1.4.0" }`；格式无效返回 `400 { error, code: "invalid_zk_sealed_key" }`。
 - 若记录不带 `zk_public_key` 但服务器已启用 v3：返回 `426 { error, code: "client_upgrade_required", min_version: "1.4.0" }`（旧二维码/旧客户端不能完成 v3 登录）。
 - 成功 `200 { ok: true, status: "approved", expires_at }`。
@@ -332,6 +333,7 @@
 - 清单是在认领租约之后读取的：认领后 `zk_state` 已非 `legacy`，存储层触发器会拒绝旧格式的账号 INSERT/UPDATE/DELETE，因此清单不可能被旧写请求撕裂。所有发布语句都带 `WHERE zk_state = <本次租约 token>` 的条件，只允许租约持有者写入 `zk_key_bundle`、`zk_migration_manifest` 并切换到 `migrating`。
 - 发布 batch 抛错时会尽力把仍属于本次 token 的 `zk_state` 回滚到 `legacy`，返回 `500 { error, code: "migration_start_failed" }`；若进程崩溃未回滚，租约到期后可由下一次 start 接管。发布 batch 结果异常但重读已处于 `migrating` 且有密钥包时返回 `200 resumed:true`；否则 `409 { error, code: "migration_start_conflict" }`（重新读取状态后重试）。发布后复核发现状态不是 `migrating` 或保存的密钥包与提交不一致，也返回 `409 migration_start_conflict`。
 - `migration_start_in_progress` 是“稍后重试”的临时冲突，不代表迁移已开始；只有 `migrating` 状态（或 `resumed:true` 响应）才可继续 `source`/`chunk`。
+- **v1.4.1 预检与坏数据回滚**：持有 `starting` 租约后、正式发布 bundle/manifest 并切 `migrating` 前，先只读预检 `muse_accounts`（合法 `v3.` 行跳过解密但仍校验信封；损坏的 `v3.` 信封或旧记录解密失败均算坏）与 `custom_tags`（`loadSavedCustomTagsResult`）全部可读。任一坏则用单个 D1 batch，**仅当 `zk_state` 仍严格等于本请求 `claimToken`** 时才删除可能遗留的 `zk_key_bundle`/`zk_migration_manifest` 并回滚 `legacy`，返回 `422 migration_record_unreadable`（附 `recordId`、`brokenCount`）或 `tag_metadata_unreadable`（仅固定文案，不返回/记录明文）。回滚未生效（租约已被接管、赢家已 `migrating` 或已 `active`）时按当前状态返回 `200 resumed`、`409 zk_already_enabled` 或 `409 migration_start_in_progress`，不覆盖赢家。回滚生效后才返回 422；修复密钥/备份后可重试 start。
 
 首次认领成功 `201`：
 
@@ -432,7 +434,7 @@ Cookie 会话 + CSRF；2 MiB 上限。请求：
 
 状态 `409`，不修改任何元数据，仍保持 `migrating` 可续传。
 
-通过后用一个带 owner token 的 D1 batch 原子执行以下写入：把 `zk_state` 从 `migrating` 认领为一次性 owner token；仅当认领成功（`meta.changes === 1`）才写入 `zk_tags`（客户端提交的 `tags_ciphertext`，并把其 `updated_at` 初始化为 **1** 作为标签目录初始 `tagsVersion`）、删除旧版 `vault_meta.custom_tags`、写 `zk_enabled=true`、把 `zk_state` 切为 `active` 并删除 `zk_migration_manifest`。旧 `custom_tags`（服务端可解的自定义标签元数据）与启用标记在同一原子提交中消失，正常迁移完成后不留明文等价标签；整批由 D1 事务提交/回滚。成功 `200`：
+通过后用一个带一次性 owner token 的 D1 batch 原子执行以下写入（**v1.4.1 顺序**）：把 `zk_state` 从 `migrating` 认领为一次性 owner token；仅当带 owner 条件的 `EXISTS (SELECT 1 FROM vault_meta WHERE key='zk_state' AND payload=?)` 仍成立（`results[0].meta.changes === 1`）才写入 `zk_tags`（客户端提交的 `tags_ciphertext`，并把其 `updated_at` 初始化为 **1** 作为标签目录初始 `tagsVersion`）、删除旧版 `vault_meta.custom_tags`、写 `zk_enabled=true`；随后**在切 `active` 之前**删除 `zk_migration_manifest`，该 DELETE 同样带 owner 条件——只有仍持有租约的赢家能清理自己的 manifest，并发败者的本语句与后续条件写均为假、不会误删赢家的 manifest（正常路径仍会清理）；**最后**把 `zk_state` 切为 `active`。旧 `custom_tags`（服务端可解的自定义标签元数据）与启用标记在同一原子提交中消失，正常迁移完成后不留明文等价标签；整批由 D1 事务提交/回滚。最终切 `active` 的结果索引为 `results[5]`，其 `meta.changes !== 1` 或写后复核未启用返回 `500 migration_finalize_unverified`；`results[0].meta.changes !== 1` 为未认领，重读后已 `active` 则 `200 {already:true}`，否则 `409 migration_finalize_conflict`。成功 `200`：
 
 ```json
 { "ok": true, "already": false, "zk_enabled": true, "zk_state": "active", "keyBundle": { }, "tagsCiphertext": "v3.…", "tagsVersion": 1, "serverNow": 0 }
@@ -580,7 +582,7 @@ Cookie 会话 + CSRF；2 MiB 上限。请求：
 
 ## 旧版 v2 业务接口与 v3 门禁
 
-以下接口属于 **legacy v2 业务面**：`/api/accounts`、`/api/accounts/*`、`/api/tags`、`/api/totp`、`/api/backup/*`、`/api/maintenance/upgrade-v1`。它们在 `zk_state=legacy` 时按原有行为工作（Cookie 或 Bearer，Cookie 写请求需 CSRF）；一旦 `zk_state` 为 `migrating` 或 `zk_enabled === true`，在进入具体处理器之前统一返回 **`426 Upgrade Required`**：
+以下接口属于 **legacy v2 业务面**：`/api/accounts`、`/api/accounts/*`、`/api/tags`、`/api/totp`、`/api/backup/*`、`/api/maintenance/upgrade-v1`。它们在 `zk_state=legacy` 时按原有行为工作（Cookie 或 Bearer，Cookie 写请求需 CSRF）；一旦 `zk_state` 为 `starting` 或 `migrating`、或 `zk_enabled === true`，在进入具体处理器之前统一返回 **`426 Upgrade Required`**（v1.4.1：`starting` 租约窗口与 `migrating` 同归 `migration_in_progress`，仅 `active` 为 `client_upgrade_required`）：
 
 ```json
 {
@@ -592,11 +594,11 @@ Cookie 会话 + CSRF；2 MiB 上限。请求：
 }
 ```
 
-迁移中为 `code: "migration_in_progress"`、`zk_enabled: false`、`zk_state: "migrating"`，`error` 为“服务端正在升级到零知识加密 v3，请稍后使用新版 AccountVault 客户端”。v1.4.0 客户端在 v3 模式下只调用 `/api/zk/*`，不会回退到这些旧接口。
+迁移中（含 start 的 `starting` 租约窗口）为 `code: "migration_in_progress"`、`zk_enabled: false`、`zk_state` 为 `"migrating"` 或 `"starting"`，`error` 为“服务端正在升级到零知识加密 v3，请稍后使用新版 AccountVault 客户端”；仅 `active` 返回 `client_upgrade_required`。v1.4.0 及以上客户端在 v3 模式下只调用 `/api/zk/*`，不会回退到这些旧接口。
 
 **存储层门禁（防 TOCTOU）**：路由门禁之外，D1 中还安装有触发器 `trg_zk_guard_account_insert` / `trg_zk_guard_account_update` / `trg_zk_guard_account_delete` / `trg_zk_guard_legacy_tag_insert` / `trg_zk_guard_legacy_tag_update`：当 `vault_meta.zk_state` 不再是 `legacy`（包括 start 认领的短暂 `starting:…` 租约与 finalize 的 `migrating:…` owner token）时，任何向 `muse_accounts` 写入非 `v3.` 新 payload、删除非 `v3.` 行，或向 `vault_meta` 写入非 `v3.` 的 `custom_tags` 的操作，都会被 `RAISE(ABORT, 'zk_legacy_write_blocked')` 拒绝。因此旧写请求即使在迁移开始前已通过路由检查、卡在读取请求体期间迁移完成，最终也不会落库，而是由顶层统一映射为 `426 { error: "服务端已启用零知识加密（v3）或正在迁移，旧客户端写入已拒绝，请升级到 AccountVault 1.4.0 或更高版本", code: "client_upgrade_required", min_version: "1.4.0" }`（无论当时状态是 `migrating` 还是 `active`，此存储层映射的 `code` 都是 `client_upgrade_required`）。旧删除语句只匹配 `payload NOT LIKE 'v3.%'` 的行，慢删除不会删掉已转换的 v3 行；旧 `DELETE /api/accounts/:id` 命中 0 行且状态非 `legacy` 时也会返回带 `migration_in_progress` 或 `client_upgrade_required` 的 `426`。迁移把 v2 行改为 v3 的更新不受该门禁影响。
 
-以下各节的字段与错误码仅适用于 legacy 模式，v1.4.0 保持其行为不变。
+以下各节的字段与错误码仅适用于 legacy 模式，v1.4.1 保持其行为不变。
 
 ### 账号
 
@@ -807,8 +809,8 @@ curl -sS -b cookies.txt -H "Content-Type: application/json" -H "Origin: $BASE" \
 - `410`：登录二维码已过期（`qr_expired`；`inspect` 对已消费记录也按过期处理）。
 - `413`：请求体过大（普通 API 与 v3 单记录/标签/迁移 start 64 KiB；文本批量导入、备份导入、v3 migration chunk/finalize 2 MiB）。
 - `415`：`Content-Type` 不是 `application/json`（或空体解析失败为 `400`）。
-- `422`：legacy 记录解密失败或数据完整性预检未通过；`tag_metadata_unreadable`（旧自定义标签元数据无法解密，见「标签」与迁移 `source` 说明）；v3 `migration_record_unreadable`（迁移源记录无法解密）。
-- `426`：`client_upgrade_required`（已启用 v3，旧业务接口或旧扫码审批）或 `migration_in_progress`（迁移中调用旧业务接口或创建扫码登录）；带 `min_version: "1.4.0"`、`zk_enabled`、`zk_state`。
+- `422`：legacy 记录解密失败或数据完整性预检未通过；`tag_metadata_unreadable`（旧 `vault_meta.custom_tags` 无法解密：legacy 写路径、`migration/source` 或 v1.4.1 `migration/start` 预检；`start` 会回滚自己的租约）；v3 `migration_record_unreadable`（迁移源记录无法解密：`source` 或 v1.4.1 `start` 预检发现坏旧记录/损坏 `v3.` 信封时回滚租约后返回，附 `recordId`、`brokenCount`）。
+- `426`：`client_upgrade_required`（仅 `active` 后旧业务接口或旧扫码审批）或 `migration_in_progress`（`starting`/`migrating` 期间调用旧业务接口，或 `starting`/`migrating` 创建扫码登录；v1.4.1 起 `starting` 窗口旧业务接口也归此类）；带 `min_version: "1.4.0"`、`zk_enabled`、`zk_state`。
 - `429`：登录/二次验密/二维码创建/未认证端点宽松限流；响应带 `Retry-After`；二次验密与宽松限流另带 `code` 与 `retryAfterSeconds`；限流 CAS 冲突耗尽同样 fail-closed。
 - `500`：内部错误；以及明确的撤销/部分写入/迁移失败：`logout_failed`、`session_delete_failed`、`device_delete_failed`、`revoke_all_failed`、`migration_start_failed`、`migration_chunk_failed`、`migration_finalize_failed`、`migration_finalize_unverified`、`zk_write_failed`、`zk_read_failed`、`zk_tags_write_failed`，或 `{ ok:false, partial, error, … }` 的部分写入结果。服务端撤销失败不会返回 2xx；`POST /api/logout` 失败时仍附带清除 Cookie 作为纵深防御。
 - `503`：运行时配置校验未通过（缺少 `DB`、`ADMIN_PASSWORD` 强度不足、`ENCRYPTION_KEY` 长度不足等），`details` 只说明规则，不回显实际字节数/字符长度。
@@ -821,18 +823,18 @@ curl -sS -b cookies.txt -H "Content-Type: application/json" -H "Origin: $BASE" \
 | `zk_not_enabled` | 409 | `legacy` 下调用盲存储读写；`migrating` 下写入记录/标签 |
 | `zk_already_enabled` | 409 | 已启用后调用 `migration/start`、`migration/chunk`、`migration/source` 等迁移入口 |
 | `migration_not_started` | 409 | 不在 `migrating` 状态时调用 `source`/`chunk`/`finalize` |
-| `migration_in_progress` | 409 / 426 | 迁移中创建扫码登录（409）；迁移中调用旧业务接口（426） |
-| `client_upgrade_required` | 426 | 已启用 v3 时旧业务接口或旧版扫码审批；body 含 `min_version: "1.4.0"` |
+| `migration_in_progress` | 409 / 426 | `starting`/`migrating` 期间创建扫码登录（409）；`starting`/`migrating` 期间调用旧业务接口（426；v1.4.1 起包含 `starting` 租约窗口） |
+| `client_upgrade_required` | 426 | 仅已启用 v3（`active`）时旧业务接口或旧版扫码审批；body 含 `min_version: "1.4.0"` |
 | `zk_public_key_required` | 400 | 已启用 v3 时创建二维码未提交 `zk_public_key` |
 | `invalid_zk_public_key` | 400 | `zk_public_key` 不是 65 字节未压缩 P-256 点或不在曲线上 |
-| `invalid_zk_sealed_key` | 400 | v3 扫码审批的 `zk_sealed_key` 信封无效 |
+| `invalid_zk_sealed_key` | 400 | v3 扫码审批的 `zk_sealed_key` 信封无效，或 `epk` 不是 65 字节未压缩且位于 P-256 曲线上的点（v1.4.1 与 `zk_public_key` 同一曲线校验）；仅长度/前缀正确不够 |
 | `zk_sealed_key_missing` | 409 | `poll` 时记录已 `approved` 但缺少已封装的密钥（不消费，可重新扫码） |
 | `invalid_key_bundle` | 400 | 迁移 start 的 `key_bundle` 不符合固定参数/长度 |
 | `migration_start_failed` | 500 | 迁移首次认领批写入失败 |
 | `migration_start_conflict` | 409 | 认领发布阶段状态被并发改变或复核不一致，重读状态后重试 |
 | `migration_start_in_progress` | 409 | 另一个 start 正持有短暂初始化租约（状态为 `starting`）；附 `retryAfterSeconds`，稍后重试 |
 | `zk_state_invalid` | 409 | 状态既非 `legacy` 也非 `migrating/active`，不允许开始迁移 |
-| `migration_record_unreadable` | 422 | `source` 发现旧记录无法解密；附 `recordId`、`brokenCount`；原密文保留 |
+| `migration_record_unreadable` | 422 | `source` 发现旧记录无法解密，或 v1.4.1 `start` 发布前预检发现坏旧记录/损坏 `v3.` 信封（仅当仍持有 `starting` 租约时回滚并清理迁移元数据）；附 `recordId`、`brokenCount`；原密文保留，错误仅含 ID/计数/固定文案 |
 | `zk_state_corrupt` | 409 | 迁移/读取时发现损坏的 v3 信封或缺少关键元数据；可能附 `recordId` |
 | `invalid_migration_chunk` | 400 | `chunk.records` 不是 1–20 条的数组 |
 | `invalid_migration_record` | 400 | 批内记录 ID/版本/密文无效 |
@@ -843,7 +845,7 @@ curl -sS -b cookies.txt -H "Content-Type: application/json" -H "Origin: $BASE" \
 | `migration_finalize_failed` | 500 | finalize 元数据批写入失败，未启用，可重试 |
 | `migration_finalize_unverified` | 500 | finalize 的 owner 认领或状态写入未生效，或写后复核仍未启用，可重试 |
 | `migration_finalize_conflict` | 409 | 另一个 finalize 正在处理、认领失败且重读后仍非 `active`；重新读取状态后重试 |
-| `tag_metadata_unreadable` | 422 | 旧 `vault_meta.custom_tags` 无法解密：`migration/source` 返回迁移停止；legacy 标签/带标签账号/batch-import 写路径拒绝覆盖写入 |
+| `tag_metadata_unreadable` | 422 | 旧 `vault_meta.custom_tags` 无法解密：`migration/source`、v1.4.1 `migration/start` 预检（回滚自己的租约后）返回迁移停止；legacy 标签/带标签账号/batch-import 写路径拒绝覆盖写入 |
 | `invalid_since` | 400 | `since` 不是非负整数 |
 | `invalid_record_id` | 400 | 记录 ID 不符合 `^[a-zA-Z0-9-]{8,64}$` |
 | `invalid_ciphertext` | 400 | 记录/标签密文不是合法 `v3.` 信封或超过 24 KiB |

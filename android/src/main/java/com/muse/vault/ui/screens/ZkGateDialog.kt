@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,7 +43,11 @@ import com.muse.vault.ui.theme.LocalMuseColors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** 系统认证提示的允许认证器：API 30+ 允许强生物识别或设备凭据；API 26-29 仅强生物识别 + 负按钮回退用户密钥。 */
-internal fun offlinePromptInfo(title: String, subtitle: String): BiometricPrompt.PromptInfo {
+internal fun offlinePromptInfo(
+    title: String,
+    subtitle: String,
+    negativeButtonText: String = "使用用户密钥",
+): BiometricPrompt.PromptInfo {
     val builder = BiometricPrompt.PromptInfo.Builder()
         .setTitle(title)
         .setSubtitle(subtitle)
@@ -52,7 +57,7 @@ internal fun offlinePromptInfo(title: String, subtitle: String): BiometricPrompt
         )
     } else {
         builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-        builder.setNegativeButtonText("使用用户密钥")
+        builder.setNegativeButtonText(negativeButtonText)
     }
     return builder.build()
 }
@@ -257,6 +262,37 @@ fun ZkGateDialog(viewModel: VaultViewModel, onOpenLogout: (() -> Unit)? = null) 
                         Text("退出登录", color = colors.textSecondary)
                     }
                 },
+            )
+        }
+
+        // 应用锁硬件解封已成功、正在用 unlockZkWithVaultKey(raw) 异步装载：只显示被动进度，
+        // 不显示第二道“输入用户密钥”门禁；失败/取消/锁库会清回标记并落到正常门禁显示原因。
+        state.zkMode == ZkModeUi.Active && state.appLockHardwareUnlockInFlight -> {
+            AlertDialog(
+                onDismissRequest = {},
+                containerColor = colors.card,
+                titleContentColor = colors.textPrimary,
+                textContentColor = colors.textSecondary,
+                title = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        BrandTitle(primaryStyle = MaterialTheme.typography.titleLarge, secondaryStyle = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "正在解锁保险箱",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.accent,
+                        )
+                    }
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        CircularProgressIndicator(color = colors.accent, strokeWidth = 2.5.dp)
+                        NoticeBox(
+                            text = "身份验证已通过，正在用本机硬件封装的 VaultKey 解封保险箱，请稍候…",
+                            danger = false,
+                        )
+                    }
+                },
+                confirmButton = {},
             )
         }
 

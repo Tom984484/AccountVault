@@ -162,10 +162,17 @@ async function main() {
     activeWorker = path.join(ROOT, 'backend', 'worker.js');
     console.log('[E2E] 使用根 worker：' + activeWorker);
   } else {
-    // 按当前源码生成临时 worker 副本（不写 backend/worker.js）
-    const build = spawnSync(process.execPath, [path.join(TESTS, 'zk-temp-build.mjs')], { cwd: ROOT, stdio: 'inherit' });
-    if (build.status !== 0) throw new Error('临时 worker 构建失败');
-    activeWorker = WORKER;
+    const tempBuildScript = path.join(TESTS, 'zk-temp-build.mjs');
+    if (existsSync(tempBuildScript)) {
+      // 按当前源码生成临时 worker 副本（不写 backend/worker.js）
+      const build = spawnSync(process.execPath, [tempBuildScript], { cwd: ROOT, stdio: 'inherit' });
+      if (build.status !== 0) throw new Error('临时 worker 构建失败');
+      activeWorker = WORKER;
+    } else {
+      // 发布基线不含一次性临时构建脚本：退回到根 worker（应已由 build --write 与当前源码同步）。
+      activeWorker = path.join(ROOT, 'backend', 'worker.js');
+      console.log('[E2E] 未找到可选的 zk-temp-build.mjs（发布基线默认不含），改用根 worker：' + activeWorker);
+    }
   }
 
   const cdpPort = await freePort();

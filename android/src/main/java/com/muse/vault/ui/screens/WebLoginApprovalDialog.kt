@@ -158,11 +158,11 @@ fun WebLoginApprovalDialog(
                 if (!disposed.get() && !busy) {
                     busy = true
                     viewModel.approveWebLoginWithBiometric(proof, approval) { result ->
+                        // 对话框/页面已销毁：不写已释放的 Compose 状态，也不在过期界面触发后续回调。
+                        if (disposed.get()) return@approveWebLoginWithBiometric
                         busy = false
-                        if (!disposed.get()) {
-                            result.onSuccess { onApproved() }
-                                .onFailure { error = it.message ?: "确认登录网页失败，请重新扫码" }
-                        }
+                        result.onSuccess { onApproved() }
+                            .onFailure { error = it.message ?: "确认登录网页失败，请重新扫码" }
                     }
                 }
             },

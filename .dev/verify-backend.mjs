@@ -1,11 +1,14 @@
-// 与 .dev/worker.original.js 做模块级差异对比，并核对安全不变量。
+// 核对 backend/worker.js 的安全不变量；开发根有 .dev/worker.original.js 时顺带做模块级差异对比。
+// 历史快照不随发布基线（baseline）分发：快照缺失时自动跳过差异对比，仅执行安全不变量检查。
 // 说明：第一批（前端美化）时这里断言“除 renderAppPage 外逐字节未变”；之后按用户要求做过
 // 图标/配色修改、性能优化，以及本轮 5 个功能/安全修复，后端代码已多处有意改动，
 // 因此改为：列出改动模块 + 断言关键安全不变量仍在。
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-const before = readFileSync(path.resolve('.dev/worker.original.js'), 'utf8');
+const SNAPSHOT = path.resolve('.dev/worker.original.js');
+const hasSnapshot = existsSync(SNAPSHOT);
+const before = hasSnapshot ? readFileSync(SNAPSHOT, 'utf8') : null;
 const after = readFileSync(path.resolve('backend', 'worker.js'), 'utf8');
 
 const MODULE_RE = /\/\* =+ MODULE: (src\/[\w.-]+) =+ \*\/\r?\n?/g;
@@ -23,23 +26,22 @@ function splitModules(text) {
   return out;
 }
 
-const a = splitModules(before);
+const a = hasSnapshot ? splitModules(before) : null;
 const b = splitModules(after);
 
 const problems = [];
-
-const namesBefore = Object.keys(a);
-const namesAfter = Object.keys(b);
-const addedModules = namesAfter.filter((name) => !namesBefore.includes(name));
-const removedModules = namesBefore.filter((name) => !namesAfter.includes(name));
-if (removedModules.length) problems.push('已有模块被删除：' + removedModules.join(','));
-
 const changed = [];
-for (const name of namesAfter) {
-  if (!(name in a)) continue;
-  if (a[name] !== b[name]) changed.push(name);
+if (a) {
+  const namesBefore = Object.keys(a);
+  const namesAfter = Object.keys(b);
+  const removedModules = namesBefore.filter((name) => !namesAfter.includes(name));
+  if (removedModules.length) problems.push('已有模块被删除：' + removedModules.join(','));
+  for (const name of namesAfter) {
+    if (!(name in a)) continue;
+    if (a[name] !== b[name]) changed.push(name);
+  }
+  if (a['__head__'] !== b['__head__']) changed.push('文件头注释');
 }
-if (a['__head__'] !== b['__head__']) changed.push('文件头注释');
 
 // ---- 安全不变量 ----
 // 1) CSP 仍然只有 nonce，没有 unsafe-inline / unsafe-eval
@@ -84,7 +86,11 @@ if (/INSERT INTO muse_accounts[^\n]*VALUES \(\?, \?, \?, \?, 1\)/.test(legacyAft
 if (/SET payload = \?, updated_at = \?, version/.test(legacyAfter)) problems.push('v2 muse_accounts 仍在写入明文时间戳（update）');
 if (/decryptRecord\([^\n]*v3\./.test(b['src/zk-v3.js'] || '')) problems.push('zk-v3 模块不得尝试解密 v3 业务密文');
 
-console.log('模块改动：', changed.length ? changed.join(', ') : '无');
-console.log('文件长度：', before.length, '->', after.length);
+if (a) {
+  console.log('模块改动：', changed.length ? changed.join(', ') : '无');
+  console.log('文件长度：', before.length, '->', after.length);
+} else {
+  console.log('差异基线：未提供 .dev/worker.original.js（发布基线不含历史快照），跳过模块级差异对比，仅执行安全不变量检查');
+}
 console.log('后端校验：', problems.length ? problems.join('；') : '通过（安全不变量均满足）');
 if (problems.length) process.exitCode = 1;

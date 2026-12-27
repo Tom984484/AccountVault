@@ -103,6 +103,7 @@ Web 同时不再渲染迁移入口。旧 Android 调用业务接口会收到 `42
    `active` 时返回 409。
    首次认领用单个 D1 batch 原子写入；两个并发 start 只有一个赢家（201），败者收到
    `resumed:true` 与赢家的密钥包（200），服务器绝不覆盖已认领的 VaultKey 包装。
+   **v1.4.1 预检与回滚**：在持有 `starting` 租约后、正式发布 bundle/manifest 并切 `migrating` 前，先只读预检 `muse_accounts`（合法 `v3.` 行跳过解密但仍校验信封；损坏的 `v3.` 信封或旧行解密失败均算坏）与 `custom_tags`（`loadSavedCustomTagsResult`）是否全部可读。任一坏则仅当 `zk_state` 仍严格等于本请求 `claimToken` 时，用一个 D1 batch 删除可能遗留的 `zk_key_bundle`/`zk_migration_manifest` 并回滚 `legacy`，返回 `422`（`migration_record_unreadable` 仅含 `recordId`/`brokenCount`，`tag_metadata_unreadable` 仅固定文案）；若租约已被接管、赢家已 `migrating` 或已 `active`，按当前状态返回 `200 resumed`/`409`，不覆盖赢家。`starting`/`migrating` 窗口内旧业务接口返回 `426 migration_in_progress`，仅 `active` 返回 `426 client_upgrade_required`。
 2. `GET /api/zk/migration/source`
    只在 `migrating` 可用。返回尚未转换的明文记录 `{records:[{id,version,data}],customTags,manifest,convertedCount}`；
    已转换的 `v3` 行只计数不返回。任何 v2 行无法解密则 422，绝不跳过或覆盖。
@@ -116,6 +117,7 @@ Web 同时不再渲染迁移入口。旧 Android 调用业务接口会收到 `42
    `zk_enabled=true`。首次成功的 `200` 响应含 `keyBundle`、`tagsCiphertext` 与 `tagsVersion`（此时为 1）。
    已 `active` 的幂等重放返回 `200 {ok:true, already:true, zk_enabled:true, zk_state:"active", serverNow}`
    且不读取请求体、不含这三个字段，需要时用 `GET /api/zk/records` 读取当前目录与版本。此后 start 永久拒绝。
+   **v1.4.1 owner 清理顺序**：batch 为「认领 owner → 写 `zk_tags` → 删除 `custom_tags` → 写 `zk_enabled` → 在切 `active` 之前以 `EXISTS(zk_state=owner)` 条件删除 `zk_migration_manifest` → 最后切 `active`」。manifest 只能由仍持有租约的赢家删除，并发败者的条件写（含该 DELETE）全为假，不能误删赢家的 manifest；正常路径仍清理。最终 `active` 的 `meta.changes` 判定对应 batch 第 6 条结果（索引 5）。
 
 客户端 finalize 前还须自行解密全部 v3 记录，核对条数、ID 清单和每条明文可完整解析；失败不调用
 finalize，保留 `migrating` 供续传。中断后的页面用服务器密钥包与同一用户密钥解封 VaultKey，
@@ -212,7 +214,7 @@ finalize，保留 `migrating` 供续传。中断后的页面用服务器密钥�
   回源），用 `VaultKey` 解密出服务器最新标签列表，在本地合并或重放本次意图，再以 `currentVersion` 为
   `version` 重试。客户端每次增量/全量同步都必须用响应顶层的 `tagsCiphertext` 与 `tagsVersion` 更新基线；
   本地有未提交的标签修改时应先合并到最新基线。离线快照必须保存 `tagsVersion`（旧快照缺省 0 仍可读）。
-- **客户端合并策略（v1.4.0 最终，目录上限 20，`normalizeTags` 仍限 20）**：
+- **客户端合并策略（v1.4.0 已发布并延续到 v1.4.1，目录上限 20，`normalizeTags` 仍限 20）**：
   - Web（`zkPersistTags`）：正常带 `tagsVersion` CAS。纯新增/并入类操作用 `mergeOnConflict`，409 时用
     `zkMergeTagsForCapacity(preferred=本端请求, incoming=服务器最新)`：本端请求的标签整体优先，再按序接纳
     服务器目录，归一到 20 个上限后带 `currentVersion` 重试，最多 4 次尝试。满载时可能取舍服务器其他标签，
@@ -257,6 +259,7 @@ Android 解锁 VaultKey 后生成自己的临时 P-256 密钥对：
 - `AAD = UTF8("accountvault-v3:qr-wrap|" + qr_token)`；
 - 使用 `wrapKey` + 随机 12 字节 IV 对 32 字节 VaultKey 做 AES-256-GCM；
 - `approve` 提交 `zk_sealed_key = JSON.stringify({v:1,epk:base64url(Android临时公钥未压缩点),iv,ciphertext})`。
+  服务端除结构/长度外还校验 `epk` 确实在 P-256 曲线上（与 `zk_public_key` 的同一校验：65 字节 `0x04||X||Y` 且可导入为 ECDH P-256 公钥）；长度/前缀错误或 off-curve 一律返回 `400 invalid_zk_sealed_key`（v1.4.1）。
 
 服务端在 `approved` 后首次 `poll`（凭 `qr_token` + `poll_secret`）才返回 `zk_sealed_key` 并消费，
 随后删除记录。Web 用内存临时私钥按同一 KDF/AAD 解出 VaultKey，并必须重算比对其 `keyCheck`
@@ -273,6 +276,7 @@ Android 解锁 VaultKey 后生成自己的临时 P-256 密钥对：
 - 离线解锁：用户密钥经同一 KDF 解包 VaultKey；或启用生物识别时由独立 AndroidKeyStore
   `setUserAuthenticationRequired(true)` 密钥（auth-per-use）包装 VaultKey，用
   `BiometricPrompt(CryptoObject)` 解封。硬件封装密文与 IV 存于 `SecureStore`。
+- **v1.4.1 应用锁一次解封与首次在线手动解锁后的自动封装**：Active 且已有上述硬件封装、保险箱仍锁定时，应用启动锁直接复用 `OfflineKeyWrap.beginUnwrap` 的 `CryptoObject` 解封 `VaultKey`，一次认证同时解除应用锁并进入保险箱（Legacy/Unknown/Migrating/无封装/已解锁仍走既有 `AuthCrypto`）；成功回调迟到至后台时 raw 立即清零、保险箱保持锁定，回前台由门禁重验。首次用用户密钥在线手动解锁成功且已开启生物识别锁、尚无有效封装时仅提示一次自动封装（`OfflineKeyWrap.beginWrap` 的同一 `CryptoObject` 语义），成功后复用 `enableOfflinePackage` 持久化离线包与封装；取消/失败不阻塞、不循环、不清 `VaultKey`，下次手动解锁可再次提示，首次离线手动解锁不自动封装。实际系统提示/Keystore/OEM `onStop` 时序未真机验证（详见 SECURITY 第 8 节）。
 - 解锁后所有明文只在内存。搜索、标签过滤、查看、复制（`EXTRA_SENSITIVE`）与本地时钟 TOTP 全部离线可用；
   顶部常驻离线模式与同步时间提示。锁屏/切后台/退出立即清零 VaultKey 与明文缓存。
 - 离线禁止新增、编辑、删除账号及标签。联网写操作成功后才刷新本地离线快照（先远端成功，后本地原子替换）。

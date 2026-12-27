@@ -337,6 +337,75 @@ class ZkVaultEngineTest {
     }
 
     @Test
+    fun updateRejectsNonPositiveServerVersionInsteadOfGuessingNextVersion() {
+        val fake = FakeApi()
+        val id = "44444444-4444-4444-8444-444444444444"
+        val original = plain(account = "原账号", password = "pw-原始", tags = listOf("工作"))
+        val engine = setUpActive(fake, fullResponse(listOf(dto(id, 3, original)), listOf("工作"), cursor = 7))
+        kotlinx.coroutines.runBlocking { engine.refreshStatus() }
+        engine.unlockWithUserKey(userKey)
+        kotlinx.coroutines.runBlocking { engine.loadFull() }
+
+        for (badVersion in listOf(0, -1, Int.MIN_VALUE)) {
+            var putCalls = 0
+            fake.putRecord = { rid, req ->
+                assertEquals(id, rid)
+                assertEquals(3, req.version)
+                putCalls++
+                ZkRecordWriteResponse(
+                    ok = true,
+                    record = ZkRecordDto(id = rid, version = badVersion, ciphertext = "server-must-not-be-cached", createdAt = 1, updatedAt = masterNow),
+                )
+            }
+            masterNow += 10
+            val error: ApiException? = try {
+                kotlinx.coroutines.runBlocking {
+                    engine.updateAccount(
+                        id,
+                        AccountWriteRequest(account = "未确认的新账号", email = "", password = "pw-新", tags = listOf("工作"), version = 3),
+                    )
+                }
+                null
+            } catch (e: ApiException) {
+                e
+            }
+            assertNotNull("version=$badVersion 必须严格报错而不是静默推算", error)
+            assertEquals("version=$badVersion", 502, error!!.status)
+            assertEquals("invalid_server_version", error.code)
+            assertTrue(error.message.orEmpty().contains("version=$badVersion"))
+            assertTrue(error.message.orEmpty().contains("刷新"))
+            assertEquals(1, putCalls)
+            // 失败不得静默推算 existing.version+1，也不得把未确认的密文/版本写进缓存。
+            val cached = engine.getAccounts().accounts.single { it.id == id }
+            assertEquals("version=$badVersion 不得推进本地版本", 3, cached.version)
+            assertEquals("原账号", cached.account)
+            assertEquals("pw-原始", engine.reveal(id).password)
+        }
+
+        // 正常成功路径：严格采用服务端返回的正数版本（而非 expectedVersion+1 推算）并缓存新密文。
+        var putVersionSeen = -1
+        fake.putRecord = { rid, req ->
+            putVersionSeen = req.version
+            ZkRecordWriteResponse(
+                ok = true,
+                record = ZkRecordDto(id = rid, version = 9, createdAt = 1, updatedAt = masterNow),
+            )
+        }
+        masterNow += 10
+        val saved = kotlinx.coroutines.runBlocking {
+            engine.updateAccount(
+                id,
+                AccountWriteRequest(account = "确认后的新账号", email = "", password = "pw-新", tags = listOf("工作"), version = 3),
+            )
+        }
+        assertEquals(3, putVersionSeen)
+        assertEquals(9, saved.version)
+        assertEquals("确认后的新账号", saved.account)
+        assertEquals(9, engine.getAccounts().accounts.single { it.id == id }.version)
+        assertEquals("pw-新", engine.reveal(id).password)
+    }
+
+    @Test
     fun deltaSyncHandlesHasMoreDeletesTagsAndFallsBackToFullOnStaleCursor() {
         val fake = FakeApi()
         val idA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

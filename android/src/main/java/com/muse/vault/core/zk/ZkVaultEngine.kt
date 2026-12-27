@@ -695,9 +695,18 @@ class ZkVaultEngine(
             throw e
         }
         val returned = resp.record
+        // 更新已提交但服务端返回的版本不可信（<=0）：绝不静默推算 expectedVersion+1、也绝不把未知版本写进缓存。
+        // 明确报错并保留本地原记录/原版本，由用户刷新后以服务器权威版本为准；避免后续乐观锁带着伪造版本继续写。
+        if (returned.version <= 0) {
+            throw ApiException(
+                "服务器返回的记录版本无效（version=${returned.version}），无法确认本次保存结果；已保留本地原记录，请刷新后核对",
+                502,
+                "invalid_server_version",
+            )
+        }
         val dto = ZkRecordDto(
             id = returned.id.ifBlank { id },
-            version = returned.version.takeIf { it > 0 } ?: (expectedVersion + 1),
+            version = returned.version,
             ciphertext = ct,
             createdAt = existing.dto.createdAt.takeIf { it > 0 } ?: returned.createdAt,
             updatedAt = returned.updatedAt.takeIf { it > 0 } ?: newPlain.updatedAt,

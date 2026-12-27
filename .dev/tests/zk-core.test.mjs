@@ -438,3 +438,131 @@ test('纯逻辑：加密备份 payload 严格校验（类型、TOTP、时间戳�
   assert.equal(messy.tagsAll.length, 22);
   assert.deepEqual(messy.droppedTags, [manyTop[19], manyTop[20]]);
 });
+
+/* ---------- 明文缓冲清理（真实 WebCrypto 解密返回的字节缓冲） ---------- */
+
+/**
+ * 临时包一层 crypto.subtle.decrypt：保留实际解密返回的底层缓冲引用，并在返回瞬间拷贝一份原始字节。
+ * 这样既能看到真实明文，又能在被测函数返回/抛错后检查同一块底层缓冲是否已经清零。
+ */
+async function withDecryptCapture(fn) {
+  const subtle = globalThis.crypto.subtle;
+  const original = subtle.decrypt;
+  const calls = [];
+  subtle.decrypt = async function captureDecrypt(...args) {
+    const result = await original.apply(subtle, args);
+    calls.push({ buffer: result, before: new Uint8Array(result).slice() });
+    return result;
+  };
+  let value;
+  let error = null;
+  try {
+    value = await fn();
+  } catch (err) {
+    error = err;
+  } finally {
+    subtle.decrypt = original;
+  }
+  return { value, error, calls };
+}
+
+const isZeroed = (buffer) => new Uint8Array(buffer).every((b) => b === 0);
+
+test('内存卫生：decryptRecord 在解码成功/失败后都清零明文字节缓冲，返回字符串与密文不受影响', async () => {
+  const key = await AVZK.importVaultKey(unhex(V.keyBundle.plaintextVaultKeyHex));
+  const envelope = V.record.ciphertext;
+  const okRes = await withDecryptCapture(() => AVZK.decryptRecord(key, V.record.id, envelope));
+  assert.equal(okRes.error, null);
+  assert.equal(okRes.value, V.record.plaintextJson);
+  assert.equal(okRes.calls.length, 1);
+  assert.equal(hex(okRes.calls[0].before), hex(AVZK.utf8Encode(V.record.plaintextJson)), '捕获到的应是实际解出的记录明文字节');
+  assert.ok(isZeroed(okRes.calls[0].buffer), '成功返回后底层记录明文字节缓冲必须已清零');
+  assert.equal(envelope, V.record.ciphertext, '不得改动调用方传入的密文');
+  assert.equal(await AVZK.decryptRecord(key, V.record.id, envelope), V.record.plaintextJson, '同一密文必须仍可再次解密');
+
+  const badBytes = Uint8Array.from([0xff, 0xfe, 0x80, 0x41]);
+  const badEnvelope = await AVZK.encryptRecord(key, V.record.id, badBytes, { iv: AVZK.randomBytes(12) });
+  const badRes = await withDecryptCapture(() => AVZK.decryptRecord(key, V.record.id, badEnvelope));
+  assert.equal(badRes.error && badRes.error.code, 'INVALID_RECORD');
+  assert.equal(badRes.calls.length, 1);
+  assert.equal(hex(badRes.calls[0].before), 'fffe8041');
+  assert.ok(isZeroed(badRes.calls[0].buffer), 'UTF-8 解码失败抛出后底层记录明文字节缓冲也必须清零');
+});
+
+test('内存卫生：decryptTagsRaw 在解码成功/失败后都清零明文字节缓冲，标签结果与密文不受影响', async () => {
+  const key = await AVZK.importVaultKey(unhex(V.keyBundle.plaintextVaultKeyHex));
+  const okRes = await withDecryptCapture(() => AVZK.decryptTagsRaw(key, V.tags.ciphertext));
+  assert.equal(okRes.error, null);
+  assert.equal(okRes.value, V.tags.plaintextJson);
+  assert.equal(okRes.calls.length, 1);
+  assert.equal(hex(okRes.calls[0].before), hex(AVZK.utf8Encode(V.tags.plaintextJson)), '捕获到的应是实际解出的标签明文字节');
+  assert.ok(isZeroed(okRes.calls[0].buffer), '成功返回后底层标签明文字节缓冲必须已清零');
+  assert.deepEqual(await AVZK.decryptTags(key, V.tags.ciphertext), ['工作', '个人'], '同一密文后续解密不受 wipe 影响');
+
+  const badBytes = Uint8Array.from([0xc3, 0x28, 0xff]);
+  const badEnvelope = await AVZK.encryptTagsRaw(key, badBytes, { iv: AVZK.randomBytes(12) });
+  const badRes = await withDecryptCapture(() => AVZK.decryptTagsRaw(key, badEnvelope));
+  assert.equal(badRes.error && badRes.error.code, 'INVALID_TAGS');
+  assert.equal(badRes.calls.length, 1);
+  assert.equal(hex(badRes.calls[0].before), 'c328ff');
+  assert.ok(isZeroed(badRes.calls[0].buffer), 'UTF-8 解码失败抛出后底层标签明文字节缓冲也必须清零');
+});
+
+test('内存卫生：decryptEncryptedBackup 在成功、JSON 解析失败、结构校验失败后都清零明文字节缓冲', async () => {
+  const vb = V.backup;
+  const okRes = await withDecryptCapture(() => AVZK.decryptEncryptedBackup(vb.password, vb.envelope));
+  assert.equal(okRes.error, null);
+  assert.equal(JSON.stringify(okRes.value), vb.plaintextJson);
+  assert.equal(okRes.calls.length, 1);
+  assert.equal(hex(okRes.calls[0].before), hex(AVZK.utf8Encode(vb.plaintextJson)), '捕获到的应是实际解出的备份明文字节');
+  assert.ok(isZeroed(okRes.calls[0].buffer), '成功返回后底层备份明文字节缓冲必须已清零');
+  assert.equal(JSON.stringify(await AVZK.decryptEncryptedBackup(vb.password, vb.envelope)), vb.plaintextJson, '同一备份信封必须仍可再次解密');
+
+  // 用向量里的备份密钥构造“AES-GCM 认证通过但内容非法”的信封：分别覆盖 JSON.parse 抛错与结构校验抛错。
+  const backupKey = await globalThis.crypto.subtle.importKey('raw', unhex(vb.backupKeyHex), { name: 'AES-GCM' }, false, ['encrypt']);
+  const makeBadEnvelope = async (text) => {
+    const iv = AVZK.randomBytes(12);
+    const ct = await AVZK.encryptAesGcm(backupKey, iv, AVZK.utf8Encode(vb.aad), AVZK.utf8Encode(text));
+    const env = JSON.parse(JSON.stringify(vb.envelope));
+    env.cipher.iv = AVZK.bytesToBase64Url(iv);
+    env.cipher.ciphertext = AVZK.bytesToBase64Url(ct);
+    return env;
+  };
+
+  const badJson = '{"format":"accountvault-v3-backup-payload",';
+  const badJsonEnvelope = await makeBadEnvelope(badJson);
+  const badJsonRes = await withDecryptCapture(() => AVZK.decryptEncryptedBackup(vb.password, badJsonEnvelope));
+  assert.equal(badJsonRes.error && badJsonRes.error.code, 'INVALID_BACKUP');
+  assert.match(badJsonRes.error.message, /不是有效的 JSON/);
+  assert.equal(badJsonRes.calls.length, 1);
+  assert.equal(hex(badJsonRes.calls[0].before), hex(AVZK.utf8Encode(badJson)));
+  assert.ok(isZeroed(badJsonRes.calls[0].buffer), 'JSON 解析失败抛出后底层备份明文字节缓冲必须清零');
+
+  const badShape = JSON.stringify({ format: 'accountvault-v3-backup-payload', version: 1, exportedAt: 1, records: {}, tags: [] });
+  const badShapeEnvelope = await makeBadEnvelope(badShape);
+  const badShapeRes = await withDecryptCapture(() => AVZK.decryptEncryptedBackup(vb.password, badShapeEnvelope));
+  assert.equal(badShapeRes.error && badShapeRes.error.code, 'INVALID_BACKUP');
+  assert.match(badShapeRes.error.message, /结构无效/);
+  assert.equal(badShapeRes.calls.length, 1);
+  assert.equal(hex(badShapeRes.calls[0].before), hex(AVZK.utf8Encode(badShape)));
+  assert.ok(isZeroed(badShapeRes.calls[0].buffer), '结构校验失败抛出后底层备份明文字节缓冲必须清零');
+});
+
+test('Web 扫码登录提示：位于 #loginQrPane 的可见段落内，文案逐字一致且无内联事件', () => {
+  const html = readFileSync(path.join(ROOT, '.dev', 'src', 'page.html'), 'utf8');
+  const paneStart = html.indexOf('<div id="loginQrPane"');
+  assert.ok(paneStart >= 0, '应存在 #loginQrPane');
+  const paneEnd = html.indexOf('</form>', paneStart);
+  assert.ok(paneEnd > paneStart, '应能定位扫码登录面板边界');
+  const pane = html.slice(paneStart, paneEnd);
+  const copy = '扫码确认前请勿切换或最小化当前页面';
+  const occurrences = html.split(copy).length - 1;
+  assert.equal(occurrences, 1, '提示文案应只出现一次');
+  const hint = pane.match(/<p\b([^>]*)>([^<]*)<\/p>/g).find((p) => p.includes(copy));
+  assert.ok(hint, '提示必须位于 #loginQrPane 内');
+  const attrs = hint.slice(2, hint.indexOf('>'));
+  assert.ok(/\bclass="[^"]*\bhint\b[^"]*"/.test(attrs), '提示复用现有 .hint 样式');
+  assert.ok(!/\bhidden\b/.test(attrs) && !/\bstyle\s*=/.test(attrs), '提示本身不得隐藏或带内联样式');
+  assert.ok(!/\bon[a-z]+\s*=/i.test(hint), '提示不得包含内联事件');
+  assert.equal(hint.slice(hint.indexOf('>') + 1, hint.lastIndexOf('</p>')), copy, '提示文案必须与要求逐字一致');
+});

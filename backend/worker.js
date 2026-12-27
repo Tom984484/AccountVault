@@ -1786,15 +1786,16 @@ async function verifyAdminPasswordForReauth(request, env, session, mobileAuth, i
   if (!scopeKey) return { ok: false, reason: 'rate_limited', retryAfterSeconds: FAIL_CLOSED_RETRY_AFTER_SECONDS };
   const principalKey = getReauthPrincipalKey(mobileAuth, session);
   const gate = await reserveReauthAttempt(env, scopeKey, nowMs);
+  // HF-REAUTH-ORDER：单 IP 桶一旦 locked 直接按 rate_limited 返回，不再预占/消耗 principal 全局额度，
+  // 避免 IP 已被封禁时仍污染跨 IP 计数（乃至提前锁死其他 IP 的合法用户），且绝不绕过 IP 桶。
+  if (gate.blocked) {
+    return { ok: false, reason: 'rate_limited', retryAfterSeconds: gate.retryAfterSeconds || 0 };
+  }
   const principalGate = principalKey
     ? await reserveReauthAttempt(env, principalKey, nowMs, REAUTH_PRINCIPAL_FAIL_THRESHOLD)
     : { blocked: false, retryAfterSeconds: 0 };
-  if (gate.blocked || principalGate.blocked) {
-    return {
-      ok: false,
-      reason: 'rate_limited',
-      retryAfterSeconds: Math.max(gate.retryAfterSeconds || 0, principalGate.retryAfterSeconds || 0),
-    };
+  if (principalGate.blocked) {
+    return { ok: false, reason: 'rate_limited', retryAfterSeconds: principalGate.retryAfterSeconds || 0 };
   }
   const valid = await verifyAdminPassword(inputPassword, env);
   if (!valid) {
@@ -3131,14 +3132,15 @@ async function isValidZkP256PublicKey(value) {
   }
 }
 
-function parseZkSealedKey(raw) {
+async function parseZkSealedKey(raw) {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > 4096) return null;
   let sealed;
   try { sealed = JSON.parse(raw); } catch { return null; }
   if (!sealed || typeof sealed !== 'object' || Array.isArray(sealed)) return null;
   if (sealed.v !== 1) return null;
-  const epk = zkDecodeExactBase64Url(sealed.epk, 65);
-  if (!epk || epk[0] !== 0x04) return null;
+  // HF-EPK-CURVE：epk 必须与 Web 临时公钥走同一 P-256 校验（65 字节 0x04||X||Y 且确实在曲线上），
+  // 不能只查长度/前缀后把任意 65 字节当作 Android 临时公钥中转。
+  if (!(await isValidZkP256PublicKey(sealed.epk))) return null;
   const iv = zkDecodeExactBase64Url(sealed.iv, 12);
   if (!iv) return null;
   const ct = zkDecodeExactBase64Url(sealed.ciphertext, 48);
@@ -3357,7 +3359,7 @@ async function handleApproveQrLogin(request, env, mobileAuth, nowMs = Date.now()
         426
       );
     }
-    zkSealedKey = parseZkSealedKey(candidate);
+    zkSealedKey = await parseZkSealedKey(candidate);
     if (!zkSealedKey) {
       return jsonResponse({ error: 'zk_sealed_key 信封格式无效', code: 'invalid_zk_sealed_key' }, 400);
     }
@@ -5492,6 +5494,50 @@ async function manifestDigest(ids) {
   return sha256Base64Url(ids.join('\n'));
 }
 
+/**
+ * HF-START-PRECHECK：真正发布 bundle/manifest 并把 zk_state 切成 migrating（冻结）之前，仍在当前
+ * starting 租约内只读预检旧 muse_accounts / custom_tags 是否全部可正常解密。只返回错误码与记录 ID，
+ * 不返回、不记录任何明文；任一不可读由 handleZkMigrationStart 回滚自己的 starting 租约后直接 422。
+ */
+async function precheckZkMigrationSources(env) {
+  const rowsRes = await env.DB.prepare('SELECT id, payload FROM muse_accounts ORDER BY id ASC').all();
+  const rows = rowsRes?.results || [];
+  let brokenCount = 0;
+  for (const row of rows) {
+    if (typeof row.payload === 'string' && row.payload.startsWith('v3.')) {
+      // 已转换且信封合法的 v3 行不归服务端解密；损坏的 v3 信封同样视为不可读，必须中止初始化。
+      if (isValidZkCiphertext(row.payload)) continue;
+      brokenCount++;
+      return {
+        ok: false,
+        code: 'migration_record_unreadable',
+        error: `记录 ${row.id} 的 v3 密文已损坏，已中止迁移初始化并回滚为 legacy，请先备份/排查 ENCRYPTION_KEY`,
+        extra: { recordId: row.id, brokenCount },
+      };
+    }
+    try {
+      await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
+    } catch {
+      brokenCount++;
+      return {
+        ok: false,
+        code: 'migration_record_unreadable',
+        error: `记录 ${row.id} 无法解密，已中止迁移初始化并回滚为 legacy，请先备份/排查 ENCRYPTION_KEY`,
+        extra: { recordId: row.id, brokenCount },
+      };
+    }
+  }
+  const customTagMeta = await loadSavedCustomTagsResult(env);
+  if (!customTagMeta.ok) {
+    return {
+      ok: false,
+      code: 'tag_metadata_unreadable',
+      error: '旧自定义标签元数据无法解密，已中止迁移初始化并回滚为 legacy；请先备份并确认 ENCRYPTION_KEY',
+    };
+  }
+  return { ok: true };
+}
+
 async function handleZkMigrationStart(request, env, session, nowMs = Date.now()) {
   const bodyRes = await readJsonBodySafe(request);
   if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
@@ -5558,11 +5604,48 @@ async function handleZkMigrationStart(request, env, session, nowMs = Date.now())
     return zkError(409, 'zk_state_invalid', '当前存储状态不允许开始迁移');
   }
 
+  // HF-START-PRECHECK：此时仍是本请求的 starting owner 租约、尚未真正冻结。先只读预检旧数据可解密性；
+  // 任一不可读时仅当 zk_state 仍严格等于本请求 claimToken 才原子清理该租约可能遗留的迁移元数据并回滚 legacy，
+  // 随后直接 422。若租约已被接管/状态已被并发请求推进，回滚条件为假，只按现状返回 resumed/冲突，不覆盖赢家。
+  const ownerExists = `EXISTS (SELECT 1 FROM vault_meta WHERE key = 'zk_state' AND payload = ?)`;
+  const precheck = await precheckZkMigrationSources(env);
+  if (!precheck.ok) {
+    let rollbackResults = null;
+    try {
+      rollbackResults = await env.DB.batch([
+        env.DB.prepare(
+          `DELETE FROM vault_meta WHERE key IN ('zk_key_bundle', 'zk_migration_manifest') AND ${ownerExists}`
+        ).bind(claimToken),
+        env.DB.prepare(
+          "UPDATE vault_meta SET payload = 'legacy', updated_at = 0 WHERE key = 'zk_state' AND payload = ?"
+        ).bind(claimToken),
+      ]);
+    } catch {
+      rollbackResults = null;
+    }
+    const rolledBack =
+      Array.isArray(rollbackResults) &&
+      rollbackResults.length === 2 &&
+      rollbackResults.every((r) => r && r.success !== false) &&
+      Number(rollbackResults[1]?.meta?.changes) === 1;
+    if (rolledBack) {
+      return zkError(422, precheck.code, precheck.error, precheck.extra || {});
+    }
+    // 回滚未生效：本请求已不再拥有 starting 租约（被接管或已迁移完成）；按当前状态返回，绝不覆盖并发赢家。
+    state = await readZkVaultState(env);
+    if (state.state === 'migrating' && state.keyBundle) {
+      return jsonResponse({ ...zkStatusPayload(state, nowMs), resumed: true, manifest: state.manifest }, 200);
+    }
+    if (state.enabled || state.state === 'active') {
+      return zkError(409, 'zk_already_enabled', '零知识加密已启用，迁移入口永久关闭');
+    }
+    return zkError(409, 'migration_start_in_progress', '迁移初始化状态已变化，请稍后重试', { retryAfterSeconds: 1 });
+  }
+
   // 此时 zk_state 已是非 legacy 的 starting 租约，旧业务 DML 已被 trigger 拒绝；读取到的是冻结快照。
   const rowsRes = await env.DB.prepare('SELECT id FROM muse_accounts ORDER BY id ASC').all();
   const ids = (rowsRes?.results || []).map((r) => r.id).filter((id) => typeof id === 'string');
   const manifest = { count: ids.length, digest: await manifestDigest(ids) };
-  const ownerExists = `EXISTS (SELECT 1 FROM vault_meta WHERE key = 'zk_state' AND payload = ?)`;
   let publishResults;
   try {
     publishResults = await env.DB.batch([
@@ -5786,9 +5869,11 @@ async function handleZkMigrationFinalize(request, env, nowMs = Date.now()) {
        SELECT 'zk_enabled', 'true', 0 WHERE ${ownerExists}
        ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, updated_at = 0`
     ).bind(owner),
-    // 4) 最后切 active；若认领失败（changes=0）这里也不会写。整批由 D1 事务原子提交/回滚。
+    // 4) HF-FINALIZE-OWNER：manifest 只能由当前 owner 在切 active 之前删除（切完 active 后 ownerExists 对合法赢家
+    //    也为假）。并发败者的认领 UPDATE changes=0，后续每个条件写（含这条 DELETE）都为假，不能误删赢家的 manifest。
+    env.DB.prepare(`DELETE FROM vault_meta WHERE key = 'zk_migration_manifest' AND ${ownerExists}`).bind(owner),
+    // 5) 最后切 active；若认领失败（changes=0）这里也不会写。整批由 D1 事务原子提交/回滚。
     env.DB.prepare("UPDATE vault_meta SET payload = 'active', updated_at = 0 WHERE key = 'zk_state' AND payload = ?").bind(owner),
-    env.DB.prepare("DELETE FROM vault_meta WHERE key = 'zk_migration_manifest'"),
   ];
   const results = await env.DB.batch(statements);
   if (!Array.isArray(results) || results.length !== statements.length || results.some((r) => !r || r.success === false)) {
@@ -5802,7 +5887,7 @@ async function handleZkMigrationFinalize(request, env, nowMs = Date.now()) {
     }
     return zkError(409, 'migration_finalize_conflict', '另一个迁移完成请求正在处理，请重新读取状态');
   }
-  if (Number(results[4]?.meta?.changes) !== 1) {
+  if (Number(results[5]?.meta?.changes) !== 1) {
     return zkError(500, 'migration_finalize_unverified', '迁移最终状态更新未生效，请重试');
   }
   state = await readZkVaultState(env);
@@ -7121,6 +7206,7 @@ details.advanced .grid-3{padding-bottom:10px}
         <p id="loginQrStatus" class="login-qr-status" aria-live="polite">登录已退出，请重新扫码</p>
         <p id="loginQrCountdown" class="login-qr-countdown" aria-live="polite"></p>
         <p class="hint">打开已登录的 AccountVault App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
+        <p class="hint warn-text">扫码确认前请勿切换或最小化当前页面</p>
         <button id="loginQrRefreshBtn" class="btn block mt-10" type="button">刷新二维码</button>
       </div>
     </form>
@@ -10449,6 +10535,9 @@ const AVZK = (() => {
       return utf8Decode(bytes);
     } catch {
       throw new ZkError('INVALID_RECORD', '记录明文不是有效的 UTF-8');
+    } finally {
+      // 明文字节缓冲只在本次调用内使用：解码成功或失败都清零；返回的字符串是独立副本。
+      wipe(bytes);
     }
   }
 
@@ -10472,6 +10561,8 @@ const AVZK = (() => {
       return utf8Decode(out);
     } catch {
       throw new ZkError('INVALID_TAGS', '标签明文不是有效的 UTF-8');
+    } finally {
+      wipe(out);
     }
   }
 
@@ -10722,21 +10813,24 @@ const AVZK = (() => {
     } catch {
       throw new ZkError('BAD_BACKUP_PASSPHRASE', '备份口令不正确，或备份文件已损坏');
     }
-    let text;
-    let parsed;
     try {
-      text = utf8Decode(plain);
-      parsed = JSON.parse(text);
-    } catch {
-      throw new ZkError('INVALID_BACKUP', '备份解密后的内容不是有效的 JSON');
+      let parsed;
+      try {
+        parsed = JSON.parse(utf8Decode(plain));
+      } catch {
+        throw new ZkError('INVALID_BACKUP', '备份解密后的内容不是有效的 JSON');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+        || parsed.format !== BACKUP_PAYLOAD_FORMAT || parsed.version !== BACKUP_VERSION
+        || typeof parsed.exportedAt !== 'number' || !Number.isFinite(parsed.exportedAt)
+        || !Array.isArray(parsed.records) || !Array.isArray(parsed.tags)) {
+        throw new ZkError('INVALID_BACKUP', '备份内容结构无效');
+      }
+      return parsed;
+    } finally {
+      // 校验失败也会走到这里：整个备份明文缓冲在返回/抛错前清零。
+      wipe(plain);
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-      || parsed.format !== BACKUP_PAYLOAD_FORMAT || parsed.version !== BACKUP_VERSION
-      || typeof parsed.exportedAt !== 'number' || !Number.isFinite(parsed.exportedAt)
-      || !Array.isArray(parsed.records) || !Array.isArray(parsed.tags)) {
-      throw new ZkError('INVALID_BACKUP', '备份内容结构无效');
-    }
-    return parsed;
   }
 
   function getAccountEmailKey(account, email) {
@@ -17417,12 +17511,15 @@ async function handleWorkerRequest(request, env, ctx) {
           pathname.startsWith('/api/backup/') ||
           pathname === '/api/maintenance/upgrade-v1';
         if (isLegacyVaultApi && (zkGateState.enabled || zkGateState.state !== 'legacy')) {
+          // HF-STARTING-GATE：starting（迁移初始化租约中）与 migrating 同属「迁移进行中」，旧客户端必须得到
+          // migration_in_progress；只有已启用后的状态才返回 client_upgrade_required。
+          const zkMigrating = zkGateState.state === 'migrating' || zkGateState.state === 'starting';
           return jsonResponse(
             {
-              error: zkGateState.state === 'migrating'
+              error: zkMigrating
                 ? '服务端正在升级到零知识加密 v3，请稍后使用新版 AccountVault 客户端'
                 : '服务端已启用零知识加密（v3），请升级到 AccountVault 1.4.0 或更高版本；旧版无法读取 v3 密文',
-              code: zkGateState.state === 'migrating' ? 'migration_in_progress' : 'client_upgrade_required',
+              code: zkMigrating ? 'migration_in_progress' : 'client_upgrade_required',
               min_version: '1.4.0',
               zk_enabled: zkGateState.enabled,
               zk_state: zkGateState.state,

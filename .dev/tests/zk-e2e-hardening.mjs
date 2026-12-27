@@ -3,10 +3,9 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runRelayScenarios } from './zk-e2e-hardening-relay.mjs';
-import { runFinalHotfixScenarios } from './zk-e2e-final-hotfix.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const TESTS = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(TESTS, '..', '..');
@@ -896,6 +895,20 @@ async function scenarioV3Late(deps) {
 export async function runHardeningScenarios(deps) {
   await scenarioLegacyLate(deps);
   await scenarioV3Late(deps);
-  await runRelayScenarios(deps);
-  await runFinalHotfixScenarios(deps);
+  // relay / final-hotfix 是一次性加固回归脚本，发布基线不带；开发根存在时仍完整执行，
+  // 不存在时只跳过这两组可选场景，持久的 hardening 核心场景保持自洽可运行。
+  const optional = [
+    ['zk-e2e-hardening-relay.mjs', 'runRelayScenarios'],
+    ['zk-e2e-final-hotfix.mjs', 'runFinalHotfixScenarios'],
+  ];
+  for (const [fileName, exportName] of optional) {
+    const file = path.join(TESTS, fileName);
+    if (!existsSync(file)) {
+      console.log('  [skip] 可选一次性回归脚本不在当前发布包中：' + fileName + '（' + exportName + '）');
+      continue;
+    }
+    const mod = await import(pathToFileURL(file).href);
+    if (typeof mod[exportName] !== 'function') throw new Error(fileName + ' 缺少导出 ' + exportName);
+    await mod[exportName](deps);
+  }
 }

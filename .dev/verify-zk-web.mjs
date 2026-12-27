@@ -10,7 +10,7 @@
 //   node .dev/verify-zk-web.mjs --no-e2e     只跑静态/向量/D1/build-check
 //   node .dev/verify-zk-web.mjs --temp-worker  E2E 用按当前源码现拼的临时 worker（在 lead 尚未 build --write 时使用；跳过根 worker 一致性检查）
 import { spawnSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,7 +18,12 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE = process.execPath;
 const args = new Set(process.argv.slice(2));
 const noE2E = args.has('--no-e2e');
-const tempWorker = args.has('--temp-worker');
+let tempWorker = args.has('--temp-worker');
+if (tempWorker && !existsSync(path.join(ROOT, '.dev', 'tests', 'zk-temp-build.mjs'))) {
+  // 发布基线剔除了这个一次性临时构建脚本；此时 --temp-worker 回退为默认模式（校验并测试根 worker）。
+  console.warn('[verify-zk-web] 当前发布包不含一次性脚本 .dev/tests/zk-temp-build.mjs，--temp-worker 不可用，回退为默认模式（校验并直接测试根 backend/worker.js）。');
+  tempWorker = false;
+}
 
 function run(title, command, commandArgs, extraEnv = {}) {
   console.log('\n=== ' + title + ' ===');

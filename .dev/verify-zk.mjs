@@ -317,6 +317,7 @@ async function main() {
   eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_enabled'").get().payload, 'true', 'persisted enabled');
   eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_tags'").get().payload, vectors.tags.ciphertext, 'tags ciphertext persisted');
   eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='custom_tags'").get(), undefined, 'B-02 legacy server-readable custom tags removed atomically on finalize');
+  eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_migration_manifest'").get(), undefined, 'HF-FINALIZE-OWNER successful finalize removes manifest via owner-gated DELETE before active switch');
   res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '198.51.100.22' });
   eq(res.status, 409, 'migration permanently rejected after enabled');
   eq(res.json.code, 'zk_already_enabled', 'already enabled code');
@@ -447,6 +448,7 @@ async function main() {
   // Android ephemeral ECDH -> HKDF -> encrypt VaultKey.
   const androidEcdh = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
   const androidPubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', androidEcdh.publicKey));
+  eq(androidPubRaw.length, 65, 'HF-EPK-CURVE valid Android epk is a 65-byte uncompressed P-256 point');
   const webPubKey = await crypto.subtle.importKey('raw', webPubRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
   const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: webPubKey }, androidEcdh.privateKey, 256));
   const wrapKey = await hkdf(shared, te.encode('accountvault-v3-qr-salt'), te.encode('accountvault-v3-qr-wrap'));
@@ -455,6 +457,25 @@ async function main() {
   const sealed = JSON.stringify({ v: 1, epk: b64u(androidPubRaw), iv: b64u(sealIv), ciphertext: b64u(sealCt) });
   res = await call(h, '/api/qr-login/approve', { method: 'POST', origin: false, bearer, body: { qr_token: qr.qr_token, confirm: true, zk_sealed_key: '{bad' }, ip: '198.51.100.31' });
   eq(res.status, 400, 'malformed sealed key rejected');
+  // HF-EPK-CURVE：epk 只过长度/0x04 前缀不够，必须和 Web 临时公钥一样通过 P-256 曲线点校验；无效 epk 不得推进 QR 状态。
+  const withEpk = (epkBytes) => JSON.stringify({ v: 1, epk: b64u(epkBytes), iv: b64u(sealIv), ciphertext: b64u(sealCt) });
+  const offCurveEpk = new Uint8Array(65);
+  offCurveEpk[0] = 0x04;
+  offCurveEpk.fill(0x05, 1);
+  res = await call(h, '/api/qr-login/approve', { method: 'POST', origin: false, bearer, body: { qr_token: qr.qr_token, confirm: true, zk_sealed_key: withEpk(offCurveEpk) }, ip: '198.51.100.31' });
+  eq(res.status, 400, 'HF-EPK-CURVE off-curve 65-byte epk rejected');
+  eq(res.json.code, 'invalid_zk_sealed_key', 'HF-EPK-CURVE off-curve epk error code preserved');
+  ok(!res.json.min_version && !JSON.stringify(res.json).includes('ciphertext'), 'HF-EPK-CURVE invalid epk response leaks no sealed envelope');
+  res = await call(h, '/api/qr-login/approve', { method: 'POST', origin: false, bearer, body: { qr_token: qr.qr_token, confirm: true, zk_sealed_key: withEpk(new Uint8Array(64).fill(0x04)) }, ip: '198.51.100.31' });
+  eq(res.status, 400, 'HF-EPK-CURVE 64-byte raw epk rejected');
+  eq(res.json.code, 'invalid_zk_sealed_key', 'HF-EPK-CURVE wrong-length epk error code preserved');
+  const compressedLikeEpk = new Uint8Array(65);
+  compressedLikeEpk.set(androidPubRaw.subarray(1), 1);
+  compressedLikeEpk[0] = 0x02;
+  res = await call(h, '/api/qr-login/approve', { method: 'POST', origin: false, bearer, body: { qr_token: qr.qr_token, confirm: true, zk_sealed_key: withEpk(compressedLikeEpk) }, ip: '198.51.100.31' });
+  eq(res.status, 400, 'HF-EPK-CURVE non-0x04 prefix epk rejected');
+  eq(res.json.code, 'invalid_zk_sealed_key', 'HF-EPK-CURVE prefix error code preserved');
+  // 连续无效 epk 不能消耗/推进该 QR：随后合法曲线点仍可批准并原样中转信封。
   res = await call(h, '/api/qr-login/approve', { method: 'POST', origin: false, bearer, body: { qr_token: qr.qr_token, confirm: true, zk_sealed_key: sealed }, ip: '198.51.100.31' });
   eq(res.status, 200, 'new android approve with sealed key');
   ok(!JSON.stringify(res.json).includes('ciphertext'), 'approve response does not expose sealed key');
@@ -812,6 +833,246 @@ async function auditRegressions() {
     eq(personal.length, 1, 'one account in remaining tag');
     eq(personal[0].password_length, 'Original-Pass-1'.length, 'remaining tag retains original account password length');
     eq(work[0].password_length, 'New-Pass-2'.length, 'target tag has updated password length');
+  }
+  // 5.5 HF-FINALIZE-OWNER：并发 finalize 败者的 manifest DELETE 必须带 owner 条件，不能误删并发赢家/已变更状态的 manifest。
+  {
+    const h = makeEnv();
+    const session = await login(h, '203.0.113.220');
+    let res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '203.0.113.220' });
+    eq(res.status, 201, 'HF-FINALIZE-OWNER setup migration start 201');
+    const winnerManifest = JSON.stringify({ count: 77, digest: 'concurrent-winner-manifest' });
+    let injected = false;
+    h.db.setBeforeBatch((stmts) => {
+      if (injected || !Array.isArray(stmts) || stmts.length !== 6) return;
+      if (!stmts[0].sql.includes("payload = 'migrating'") || !stmts.some((s) => s.sql.includes("'zk_migration_manifest'"))) return;
+      injected = true;
+      // 在本请求 batch 即将开始时，模拟另一个 finalize 赢家已把 zk_state 认领成自己的 owner token 并持有 manifest。
+      h.db._raw.prepare("UPDATE vault_meta SET payload = 'migrating:winner-other-owner' WHERE key = 'zk_state'").run();
+      h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_migration_manifest', ?, 0) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload").run(winnerManifest);
+      h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_tags', 'winner-tags-sentinel', 1) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, updated_at = 1").run();
+      h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_enabled', 'winner-enabled-sentinel', 0) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload").run();
+    });
+    res = await call(h, '/api/zk/migration/finalize', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { tags_ciphertext: vectors.tags.ciphertext }, ip: '203.0.113.220' });
+    h.db.setBeforeBatch(null);
+    eq(injected, true, 'HF-FINALIZE-OWNER fault injection fired at losing finalize batch');
+    eq(res.status, 409, 'HF-FINALIZE-OWNER non-owner finalize returns 409 conflict');
+    eq(res.json.code, 'migration_finalize_conflict', 'HF-FINALIZE-OWNER non-owner conflict code');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_migration_manifest'").get()?.payload, winnerManifest, 'HF-FINALIZE-OWNER loser cannot delete winner manifest');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_tags'").get()?.payload, 'winner-tags-sentinel', 'HF-FINALIZE-OWNER loser cannot overwrite winner tags');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_enabled'").get()?.payload, 'winner-enabled-sentinel', 'HF-FINALIZE-OWNER loser cannot set enabled flag');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_state'").get()?.payload, 'migrating:winner-other-owner', 'HF-FINALIZE-OWNER loser cannot change winner state');
+  }
+  {
+    const h = makeEnv();
+    const session = await login(h, '203.0.113.221');
+    let res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '203.0.113.221' });
+    eq(res.status, 201, 'HF-FINALIZE-OWNER active-race setup migration start 201');
+    const activeManifest = JSON.stringify({ count: 88, digest: 'active-winner-manifest' });
+    let injected = false;
+    h.db.setBeforeBatch((stmts) => {
+      if (injected || !Array.isArray(stmts) || stmts.length !== 6) return;
+      if (!stmts[0].sql.includes("payload = 'migrating'") || !stmts.some((s) => s.sql.includes("'zk_migration_manifest'"))) return;
+      injected = true;
+      // 模拟另一个 finalize 赢家已完整切成 active，但仍有一条属于赢家的 manifest（不得被败者无条件清掉）。
+      h.db._raw.prepare("UPDATE vault_meta SET payload = 'active' WHERE key = 'zk_state'").run();
+      h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_enabled', 'true', 0) ON CONFLICT(key) DO UPDATE SET payload = 'true'").run();
+      h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_migration_manifest', ?, 0) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload").run(activeManifest);
+    });
+    res = await call(h, '/api/zk/migration/finalize', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { tags_ciphertext: vectors.tags.ciphertext }, ip: '203.0.113.221' });
+    h.db.setBeforeBatch(null);
+    eq(injected, true, 'HF-FINALIZE-OWNER active-race injection fired');
+    eq(res.status, 200, 'HF-FINALIZE-OWNER already-active winner still returns idempotent 200');
+    eq(res.json.already, true, 'HF-FINALIZE-OWNER already flag preserved');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_migration_manifest'").get()?.payload, activeManifest, 'HF-FINALIZE-OWNER loser cannot delete manifest after state became active');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_state'").get()?.payload, 'active', 'HF-FINALIZE-OWNER loser cannot alter active state');
+  }
+  // 5.6 HF-START-PRECHECK：starting 租约内、真正冻结前预检旧 account / tags；坏来源 → 422 且只回滚自己的 starting 为 legacy。
+  {
+    const h = makeEnv();
+    const session = await login(h, '203.0.113.230');
+    let res = await call(h, '/api/accounts', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { account: 'healthy-secret@example.com', email: 'healthy-secret@example.com', password: 'Precheck-Pass-9', tags: ['原有标签'] }, ip: '203.0.113.230' });
+    eq(res.status, 201, 'HF-START-PRECHECK seed healthy legacy account');
+    const healthyTagsPayload = h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='custom_tags'").get().payload;
+    h.db._raw.prepare("INSERT INTO muse_accounts (id,payload,created_at,updated_at,version) VALUES ('broken-acc-0001','v2.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBBBB',0,0,1)").run();
+    res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '203.0.113.230' });
+    eq(res.status, 422, 'HF-START-PRECHECK broken legacy account rejects start with 422');
+    eq(res.json.code, 'migration_record_unreadable', 'HF-START-PRECHECK broken account code consistent with migration source');
+    eq(res.json.recordId, 'broken-acc-0001', 'HF-START-PRECHECK identifies unreadable record id');
+    eq(res.json.brokenCount, 1, 'HF-START-PRECHECK brokenCount is 1');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_state'").get().payload, 'legacy', 'HF-START-PRECHECK broken account rolls own starting lease back to legacy');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_key_bundle'").get(), undefined, 'HF-START-PRECHECK no key bundle published on failed precheck');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_migration_manifest'").get(), undefined, 'HF-START-PRECHECK no manifest published on failed precheck');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_enabled'").get(), undefined, 'HF-START-PRECHECK not enabled on failed precheck');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='custom_tags'").get().payload, healthyTagsPayload, 'HF-START-PRECHECK healthy tags untouched on failed precheck');
+    ok(!res.text.includes('Precheck-Pass-9') && !res.text.includes('healthy-secret@example.com'), 'HF-START-PRECHECK failed precheck response leaks no account plaintext');
+    // 回滚后旧客户端门禁/旧写入触发器恢复 legacy；健康旧数据仍可正常列出。
+    res = await call(h, '/api/accounts', { cookie: session.cookie, ip: '203.0.113.230' });
+    eq(res.status, 200, 'HF-START-PRECHECK legacy API readable again after rollback');
+    eq(res.json.accounts.length, 2, 'HF-START-PRECHECK legacy list returns healthy account plus broken placeholder after rollback');
+    ok(res.json.accounts.some((a) => a.account === 'healthy-secret@example.com'), 'HF-START-PRECHECK healthy legacy account still listed after rollback');
+    res = await call(h, '/api/accounts', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { account: 'after-rollback@example.com', email: 'after-rollback@example.com', password: 'After-Rollback-Pass-1', tags: [] }, ip: '203.0.113.230' });
+    eq(res.status, 201, 'HF-START-PRECHECK legacy write unfrozen after rollback');
+    eq(h.db._raw.prepare('SELECT COUNT(*) AS n FROM muse_accounts').get().n, 3, 'HF-START-PRECHECK post-rollback legacy insert persisted alongside healthy + broken rows');
+    // 修复坏行后可重新 start 成功（无残留 bundle/manifest 干扰）。
+    h.db._raw.prepare("DELETE FROM muse_accounts WHERE id='broken-acc-0001'").run();
+    res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '203.0.113.230' });
+    eq(res.status, 201, 'HF-START-PRECHECK healthy retry after repair succeeds');
+    eq(res.json.manifest.count, 2, 'HF-START-PRECHECK retry manifest contains both healthy accounts');
+  }
+  {
+    const h = makeEnv();
+    const session = await login(h, '203.0.113.231');
+    let res = await call(h, '/api/accounts', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { account: 'tags-secret@example.com', email: 'tags-secret@example.com', password: 'Tags-Precheck-Pass-7', tags: ['原有标签'] }, ip: '203.0.113.231' });
+    eq(res.status, 201, 'HF-START-PRECHECK bad-tags seed account');
+    const corruptTags = 'v2.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBBBB';
+    h.db._raw.prepare("UPDATE vault_meta SET payload = ? WHERE key='custom_tags'").run(corruptTags);
+    const accountPayloadBefore = h.db._raw.prepare('SELECT payload FROM muse_accounts').get().payload;
+    res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '203.0.113.231' });
+    eq(res.status, 422, 'HF-START-PRECHECK corrupt legacy custom_tags rejects start with 422');
+    eq(res.json.code, 'tag_metadata_unreadable', 'HF-START-PRECHECK corrupt tags code consistent with tag metadata guard');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_state'").get().payload, 'legacy', 'HF-START-PRECHECK bad tags roll own starting lease back to legacy');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_key_bundle'").get(), undefined, 'HF-START-PRECHECK bad tags publish no key bundle');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_migration_manifest'").get(), undefined, 'HF-START-PRECHECK bad tags publish no manifest');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_enabled'").get(), undefined, 'HF-START-PRECHECK bad tags do not enable zk');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='custom_tags'").get().payload, corruptTags, 'HF-START-PRECHECK corrupt tags ciphertext not overwritten by rollback');
+    eq(h.db._raw.prepare('SELECT payload FROM muse_accounts').get().payload, accountPayloadBefore, 'HF-START-PRECHECK account ciphertext untouched on bad tags');
+    ok(!res.text.includes('Tags-Precheck-Pass-7') && !res.text.includes('tags-secret@example.com') && !res.text.includes('原有标签'), 'HF-START-PRECHECK bad tags response leaks no plaintext');
+  }
+  {
+    const h = makeEnv();
+    const session = await login(h, '203.0.113.232');
+    h.db._raw.prepare("INSERT INTO muse_accounts (id,payload,created_at,updated_at,version) VALUES ('broken-expired-01','v2.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBBBB',0,0,1)").run();
+    h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_state','starting:crashed:1',0)").run();
+    let res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '203.0.113.232' });
+    eq(res.status, 422, 'HF-START-PRECHECK expired starting lease takeover then unreadable source returns 422');
+    eq(res.json.code, 'migration_record_unreadable', 'HF-START-PRECHECK expired takeover unreadable code');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_state'").get().payload, 'legacy', 'HF-START-PRECHECK expired takeover rollback returns to legacy');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_key_bundle'").get(), undefined, 'HF-START-PRECHECK expired takeover publishes no bundle');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_migration_manifest'").get(), undefined, 'HF-START-PRECHECK expired takeover publishes no manifest');
+  }
+  // 5.6b HF-START-PRECHECK：预检失败但租约已被接管/赢家已迁移时，回滚只能 CAS 自己的 token，不得覆盖或删除赢家数据。
+  {
+    const h = makeEnv();
+    const session = await login(h, '203.0.113.233');
+    h.db._raw.prepare("INSERT INTO muse_accounts (id,payload,created_at,updated_at,version) VALUES ('broken-takeover-01','v2.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBBBB',0,0,1)").run();
+    const otherOwner = 'starting:other-winner:' + (Date.now() + 30000);
+    const otherBundle = '{"winner":"other-bundle"}';
+    const otherManifest = '{"count":5,"digest":"other-winner-manifest"}';
+    let injected = false;
+    h.db.setBeforeBatch((stmts) => {
+      if (injected || !Array.isArray(stmts) || stmts.length !== 2) return;
+      if (!/SET payload = 'legacy'/.test(stmts[1].sql)) return;
+      injected = true;
+      // 模拟本请求预检耗时期间租约过期，被另一个 start 原子接管并已写入自己的 bundle / manifest。
+      h.db._raw.prepare("UPDATE vault_meta SET payload = ? WHERE key='zk_state'").run(otherOwner);
+      h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_key_bundle', ?, 0) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload").run(otherBundle);
+      h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_migration_manifest', ?, 0) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload").run(otherManifest);
+    });
+    const res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '203.0.113.233' });
+    h.db.setBeforeBatch(null);
+    eq(injected, true, 'HF-START-PRECHECK-TAKEOVER rollback batch intercepted');
+    eq(res.status, 409, 'HF-START-PRECHECK-TAKEOVER losing precheck owner gets 409');
+    eq(res.json.code, 'migration_start_in_progress', 'HF-START-PRECHECK-TAKEOVER conflict code');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_state'").get().payload, otherOwner, 'HF-START-PRECHECK-TAKEOVER rollback does not overwrite new starting owner');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_key_bundle'").get().payload, otherBundle, 'HF-START-PRECHECK-TAKEOVER rollback does not delete new owner bundle');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_migration_manifest'").get().payload, otherManifest, 'HF-START-PRECHECK-TAKEOVER rollback does not delete new owner manifest');
+  }
+  {
+    const h = makeEnv();
+    const session = await login(h, '203.0.113.234');
+    h.db._raw.prepare("INSERT INTO muse_accounts (id,payload,created_at,updated_at,version) VALUES ('broken-winner-0001','v2.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBBBB',0,0,1)").run();
+    const winnerBundle = { ...bundle, keyCheck: b64u(crypto.getRandomValues(new Uint8Array(32))) };
+    const winnerBundleJson = JSON.stringify(winnerBundle);
+    const winnerManifest = JSON.stringify({ count: 9, digest: 'winner-completed-manifest' });
+    let injected = false;
+    h.db.setBeforeBatch((stmts) => {
+      if (injected || !Array.isArray(stmts) || stmts.length !== 2) return;
+      if (!/SET payload = 'legacy'/.test(stmts[1].sql)) return;
+      injected = true;
+      // 模拟回滚前另一个 start 已完整发布 migrating 与赢家 bundle / manifest。
+      h.db._raw.prepare("UPDATE vault_meta SET payload = 'migrating' WHERE key='zk_state'").run();
+      h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_key_bundle', ?, 0) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload").run(winnerBundleJson);
+      h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_migration_manifest', ?, 0) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload").run(winnerManifest);
+    });
+    const res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '203.0.113.234' });
+    h.db.setBeforeBatch(null);
+    eq(injected, true, 'HF-START-PRECHECK-RESUMED rollback guard intercepted');
+    eq(res.status, 200, 'HF-START-PRECHECK-RESUMED losing precheck request resumes winner as 200');
+    eq(res.json.resumed, true, 'HF-START-PRECHECK-RESUMED resumed flag');
+    eq(res.json.keyBundle, winnerBundle, 'HF-START-PRECHECK-RESUMED reports winner bundle, not its own');
+    eq(res.json.manifest, JSON.parse(winnerManifest), 'HF-START-PRECHECK-RESUMED reports winner manifest');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_state'").get().payload, 'migrating', 'HF-START-PRECHECK-RESUMED rollback does not overwrite migrating winner');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_key_bundle'").get().payload, winnerBundleJson, 'HF-START-PRECHECK-RESUMED rollback does not delete winner bundle');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_migration_manifest'").get().payload, winnerManifest, 'HF-START-PRECHECK-RESUMED rollback does not delete winner manifest');
+  }
+  // 5.7 HF-REAUTH-ORDER：IP 桶已锁定时直接 rate_limited，不再预占/消耗 principal 全局额度，也不绕过 IP 桶。
+  {
+    const h = makeEnv();
+    const session = await login(h, '203.0.113.240');
+    const blockedIp = '203.0.113.241';
+    let res;
+    for (let i = 0; i < 4; i++) {
+      res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: 'wrong-reauth-order', key_bundle: bundle }, ip: blockedIp });
+      eq(res.status, 401, 'HF-REAUTH-ORDER wrong password below IP threshold: ' + i);
+      eq(res.json.code, 'invalid_password', 'HF-REAUTH-ORDER wrong password code below threshold: ' + i);
+    }
+    res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: 'wrong-reauth-order', key_bundle: bundle }, ip: blockedIp });
+    eq(res.status, 429, 'HF-REAUTH-ORDER fifth wrong attempt locks the IP bucket');
+    eq(res.json.code, 'too_many_attempts', 'HF-REAUTH-ORDER IP lock response code');
+    ok(Number(res.json.retryAfterSeconds) >= 1, 'HF-REAUTH-ORDER IP lock reports retryAfterSeconds');
+    // IP 已锁后发送超过 principal 阈值(30) 的错误密码请求：必须全部命中 IP 桶，且不消耗 principal 全局额度。
+    let ipBlocked = 0;
+    for (let i = 0; i < 32; i++) {
+      const r = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: 'wrong-reauth-order', key_bundle: bundle }, ip: blockedIp });
+      if (r.status === 429 && r.json.code === 'too_many_attempts') ipBlocked++;
+    }
+    eq(ipBlocked, 32, 'HF-REAUTH-ORDER 32 attempts while IP locked all hit IP-bucket rate_limited');
+    res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: blockedIp });
+    eq(res.status, 429, 'HF-REAUTH-ORDER correct password from locked IP still rejected (IP bucket not bypassed)');
+    eq(res.json.code, 'too_many_attempts', 'HF-REAUTH-ORDER correct password from locked IP uses rate_limited code');
+    eq(h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key='zk_state'").get(), undefined, 'HF-REAUTH-ORDER locked-IP attempts did not start a migration');
+    // 若 principal 额度被 locked-IP 请求污染，新 IP 会先撞 principal 锁；修复后新 IP 错密仍 401，正确密码仍可成功。
+    res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: 'wrong-reauth-order', key_bundle: bundle }, ip: '203.0.113.242' });
+    eq(res.status, 401, 'HF-REAUTH-ORDER principal quota not consumed by IP-blocked attempts (fresh IP wrong password still 401)');
+    eq(res.json.code, 'invalid_password', 'HF-REAUTH-ORDER fresh IP wrong password code unchanged');
+    res = await call(h, '/api/zk/migration/start', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, key_bundle: bundle }, ip: '203.0.113.243' });
+    eq(res.status, 201, 'HF-REAUTH-ORDER fresh IP with correct password still succeeds after IP-lock noise');
+    eq(res.json.zk_state, 'migrating', 'HF-REAUTH-ORDER successful reauth still starts migration');
+  }
+  // 5.8 HF-STARTING-GATE：zk_state=starting（含租约与归一化后的裸 starting）时旧客户端请求返回 migration_in_progress，而非 client_upgrade_required；active 对照保持 426 client_upgrade_required。
+  {
+    const h = makeEnv();
+    const session = await login(h, '203.0.113.250');
+    const rawStarting = 'starting:clientgate:' + (Date.now() + 30000);
+    h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_state', ?, 0)").run(rawStarting);
+    const legacyCalls = [
+      ['GET', '/api/accounts', undefined],
+      ['GET', '/api/totp', undefined],
+      ['GET', '/api/tags', undefined],
+      ['POST', '/api/accounts', { account: 'gate@example.com', email: 'gate@example.com', password: 'Gate-Pass-1', tags: [] }],
+      ['POST', '/api/backup/export', { password: ADMIN_PASSWORD }],
+    ];
+    let res;
+    for (const [method, p, body] of legacyCalls) {
+      res = await call(h, p, { method, body, cookie: session.cookie, csrf: method === 'POST' ? session.csrf : undefined, ip: '203.0.113.251' });
+      eq(res.status, 426, 'HF-STARTING-GATE starting lease legacy API status 426: ' + method + ' ' + p);
+      eq(res.json.code, 'migration_in_progress', 'HF-STARTING-GATE starting lease code is migration_in_progress: ' + method + ' ' + p);
+      eq(res.json.zk_state, 'starting', 'HF-STARTING-GATE starting lease exposes normalized state: ' + method + ' ' + p);
+      eq(res.json.zk_enabled, false, 'HF-STARTING-GATE starting lease not enabled: ' + method + ' ' + p);
+    }
+    // 无租约后缀的裸 starting 经 readZkVaultState 仍归一化为 starting。
+    h.db._raw.prepare("UPDATE vault_meta SET payload = 'starting' WHERE key='zk_state'").run();
+    res = await call(h, '/api/accounts', { cookie: session.cookie, ip: '203.0.113.251' });
+    eq(res.status, 426, 'HF-STARTING-GATE bare starting legacy API status 426');
+    eq(res.json.code, 'migration_in_progress', 'HF-STARTING-GATE bare starting code is migration_in_progress');
+    eq(res.json.zk_state, 'starting', 'HF-STARTING-GATE bare starting normalized');
+    // 对照：真正启用（zk_enabled=true）后仍是 426 client_upgrade_required，不是无差别放宽门禁。
+    h.db._raw.prepare("INSERT INTO vault_meta (key,payload,updated_at) VALUES ('zk_enabled','true',0) ON CONFLICT(key) DO UPDATE SET payload = 'true'").run();
+    res = await call(h, '/api/accounts', { cookie: session.cookie, ip: '203.0.113.251' });
+    eq(res.status, 426, 'HF-STARTING-GATE active legacy API still 426');
+    eq(res.json.code, 'client_upgrade_required', 'HF-STARTING-GATE active remains client_upgrade_required');
+    eq(res.json.zk_state, 'active', 'HF-STARTING-GATE active normalized to active');
+    ok(res.json.error.includes('1.4.0'), 'HF-STARTING-GATE active upgrade message still names 1.4.0');
   }
   console.log(`[verify-zk] PASS audit regressions: M-3/NEW-L3/L-3/NEW-M1 (total ${checks})`);
 }

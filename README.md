@@ -1,10 +1,10 @@
-# 账号保险箱（AccountVault）v1.4.0
+# 账号保险箱（AccountVault）v1.4.1
 
 私人账号与 2FA 管理工具：后端是一个 **单文件 Cloudflare Worker（`backend/worker.js`）+ D1**，同一份 Worker 同时提供内嵌网页端（Web）与移动端 API；客户端是 Kotlin + Jetpack Compose 编写的原生 Android 应用。部署只需要一个 Worker、一个 D1 数据库和两个 Secret，不引入 Durable Objects、WASM、KV、R2 或其他付费组件，也不要求使用命令行。
 
-v1.4.0（Android `versionName` 1.4.0、`versionCode` 8）的核心是 **v3 端到端零知识加密**：用户密钥只在浏览器或手机本机参与密钥派生，永不上传；后端只保存密文、KDF 参数和必要的版本/时间元数据，无法解密账号、标签或备份。既有的 v2 部署可以继续使用，并可在网页端一次性迁移到 v3；迁移支持断点续传。
+v1.4.1（Android `versionName` 1.4.1、`versionCode` 9）是已发布 v1.4.0 之后的发布后定向收尾补丁；核心仍是 **v3 端到端零知识加密**：用户密钥只在浏览器或手机本机参与密钥派生，永不上传；后端只保存密文、KDF 参数和必要的版本/时间元数据，无法解密账号、标签或备份。既有的 v2 部署可以继续使用，并可在网页端一次性迁移到 v3；迁移支持断点续传。
 
-> **v1.4.0 状态**：源码版本号已为 1.4.0，最新一轮 Web+Android 热修（写入结果三态与待确认、OkHttp 盲写禁止透明重放、备份恢复标签目录容量告警）的最终验证已记录于下文。正式发布状态、是否已有 GitHub Release 及官方签名 APK，以仓库 Actions/Releases 与维护者的最终验收说明为准；源码版本号、本地验收构建或 Tag 示例本身都不等于已有发布包或已通过独立审计。
+> **v1.4.1 状态**：v1.4.0 已作为历史版本发布（原 commit/tag/Release 保持不动）；v1.4.1 是 v1.4.0 之后的**定向收尾**，源码版本号已为 1.4.1（Android `versionCode` 9），只做了 1 次定向增量复核与受影响范围的最终验证，**没有开启新一轮全量独立审计**。v1.4.1 本地验收已完成；正式发布状态、是否已有 v1.4.1 的 GitHub Release 及官方签名 APK，以仓库 Actions/Releases 与维护者的最终验收说明为准；源码版本号、本地验收构建或 Tag 示例本身都不等于已有发布包或已通过独立审计。协议兼容最低客户端仍为 `min_version: "1.4.0"`，旧 App（< 1.4.0）不兼容 v3。
 
 > **管理员密码 ≠ 用户密钥。** `ADMIN_PASSWORD` 只用于登录和访问控制；v3 的账号密文由随机 `VaultKey` 保护，只有持有用户密钥的客户端才能解封。用户密钥不落盘、不上传、没有任何找回通道。启用 v3 前请先备份，并另行妥善保管用户密钥。
 
@@ -17,8 +17,9 @@ v1.4.0（Android `versionName` 1.4.0、`versionCode` 8）的核心是 **v3 端�
 - **扫码零知识登录**：v3 模式下，手机扫码确认后用临时 ECDH P-256 密钥把 `VaultKey` 封装给当前浏览器（`zk_sealed_key`），服务端只中转，拿不到 `VaultKey`；网页 `poll` 消费后才下发一次网页会话。旧版 App 无法批准 v3 二维码。
 - **客户端业务功能**：账号增删改查、搜索、排序、标签创建/重命名/删除、按标签分组、实时 TOTP、`----` 分隔的文本导入导出、带独立备份口令的加密 JSON 备份与恢复；v3 下这些操作全部在已解锁的客户端本地完成。
 - **Android 离线只读**：侧边栏「下载与离线模式」把完整 v3 快照（含 `tagsVersion`）用 Android Keystore 非导出密钥加密后原子落盘；离线时可用用户密钥或生物识别/设备凭据解封 `VaultKey` 后查看、搜索、过滤、复制密码与本机计算 TOTP，禁止写入。快照提交与擦除串行化（单调离线代际、自动刷新仅覆盖已存在快照）；仅明确吊销（业务 `401` 非 `invalid_password`，或刷新端点明确 `401`）才擦除离线包与硬件封装密钥，`403`/`409`/`429`/`5xx`/断网不清除；清除结果逐项校验，未完成会提示而不虚报成功。硬件封装仅永久失败（密钥缺失/失效/不可恢复、GCM 校验失败、封装格式损坏）才清旧封装与别名；认证未完成、Cipher 不匹配等可重试失败保留原封装，不标记新封装成功。
+- **Android 一次生物识别解锁与自动封装（v1.4.1）**：`active` 且本机已有 `OfflineKeyWrap` 硬件封装、保险箱仍锁定时，应用启动锁直接复用 `OfflineKeyWrap.beginUnwrap` 的 `CryptoObject` 解封 `VaultKey`，一次认证同时解除应用锁并解锁 v3 保险箱；其他情况（legacy/未知或迁移中/无有效封装/已解锁）仍走既有 `AuthCrypto` 应用锁。首次用**用户密钥在线手动解锁**成功且已开启生物识别锁、尚无有效封装时，只提示一次自动封装引导（同一 `BiometricPrompt(CryptoObject)` 语义）；取消/失败不阻塞、不循环、不清 `VaultKey`，下次手动解锁可再次提示。首次离线手动解锁不会自动封装；永久性封装失败清理旧封装后回退用户密钥输入，临时失败保留原封装供重试。实际 `BiometricPrompt`/AndroidKeyStore/OEM `onStop` 时序仅经 JVM 策略测试、编译/Lint 与代码核对，**未真机/instrumented 验证**。
 - **会话与设备管理**：Web 使用 `HttpOnly` Cookie（8 小时绝对有效期、30 分钟空闲超时），Android 使用 15 分钟 Access Token + 60 天滑动 Refresh Token（每次刷新轮换；仅回读确认 generation/hash 已前进的真正重放才吊销设备，Bearer 活跃时间更新引起的良性 CAS 竞争会以最新 payload 重试，5 次仍失败返回 `409 refresh_conflict` 且不吊销、不签发新令牌）；两端统一列出并逐个清退浏览器与手机会话，支持扫码绑定手机与扫码登录网页。Android 刷新临时失败按每次请求的 `SessionTag(origin, epoch, requestId)` 独立记账，只由同一请求消费；相邻迟到 `401` 的吊销按 `ApiException.sessionTag` 判定，仅当前会话才清除凭证，已换代则映射 `409 session_changed`。
-- **Android 安全设置**：应用启动锁（Keystore `CryptoObject` 强生物识别/设备凭据，不可用时回退应用内验证管理员密码）、禁止截屏与最近任务预览、剪贴板定时清除与敏感内容标记。
+- **Android 安全设置**：应用启动锁（v1.4.1 起在 Active 且已有离线硬件封装时，一次生物识别/设备凭据同时解除应用锁与保险箱锁定；其余情况沿用 Keystore `CryptoObject` 挑战，不可用时回退应用内验证管理员密码）、禁止截屏与最近任务预览、剪贴板定时清除与敏感内容标记。
 - **品牌两行排版**：登录、解锁、侧栏等界面统一使用左对齐两行品牌——主标题「账号保险箱」、副标题「AccountVault」；Android 使用 `BrandTitle` 组件并限制两行均单行省略，不折出第三行；无障碍语义为「账号保险箱 AccountVault」。桌面启动器与应用标签仍为「账号保险箱（AccountVault）」。
 
 ## v3 零知识模式
@@ -51,7 +52,7 @@ v1.4.0（Android `versionName` 1.4.0、`versionCode` 8）的核心是 **v3 端�
 迁移只允许已登录的 **Web Cookie 会话**执行，Android 与 Bearer 令牌无权触发。开始前请先：
 
 1. **备份**：在旧版（v2）模式下导出一次加密 JSON 备份并确认可恢复，或对 D1 做 Cloudflare 侧备份。v3 启用后旧的服务端备份/恢复、文本导入导出、服务端 TOTP 接口统一停用；请使用 v3 客户端加密备份。
-2. 记录好要设置的用户密钥，并确认所有还需要访问数据的 Android 设备可升级到 **AccountVault 1.4.0**。迁移开始后旧客户端无法继续读写业务数据（`426 migration_in_progress` / `426 client_upgrade_required`）。
+2. 记录好要设置的用户密钥，并确认所有还需要访问数据的 Android 设备可升级到 **AccountVault 1.4.0 或更高版本（当前 1.4.1）**。迁移开始后旧客户端无法继续读写业务数据（`426 migration_in_progress` / `426 client_upgrade_required`）。
 3. 选择一个不会中断的时间段。迁移会把全部旧记录在浏览器内逐条加密后上传，再全量解密核对条数与 ID 摘要；大量记录会分批进行。
 
 迁移步骤：
@@ -70,7 +71,7 @@ v1.4.0（Android `versionName` 1.4.0、`versionCode` 8）的核心是 **v3 端�
 - 若多个迁移窗口几乎同时开始，服务器只允许一个请求认领初始化并冻结数据；另一个可能收到可重试的 `409 migration_start_in_progress`（若发布已完成则直接得到 `200 resumed`）。稍后重试会得到已建立的密钥包并续传，不会生成第二套 `VaultKey`，也不会覆盖先到者的密钥包。
 - finalize 要求全部记录均为合法 `v3.` 密文，且条数、ID 清单与开始时冻结的 manifest 完全一致，否则保持未启用。首次 finalize 还必须提交由 `VaultKey` 加密的合法 `tags_ciphertext`（空标签列表也要提交对应的 `{"tags":[]}` 密文）；成功后在一个带 owner token 认领的 D1 batch 中原子写入 `zk_tags`（`updated_at` 初始化为 1，即初始 `tagsVersion`）、删除旧版 `vault_meta.custom_tags`、写入 `zk_enabled=true`、把 `zk_state` 切为 `active` 并删除冻结清单。首次成功响应含 `keyBundle`、`tagsCiphertext` 与 `tagsVersion`；已 `active` 的幂等重放只返回 `already:true`，不含这三个字段，需要时用 `GET /api/zk/records` 重取。迟到的/并发 finalize 不会覆盖启用后写入的新标签。旧 `custom_tags` 是服务端可解的自定义标签元数据，启用后不再保留。
 - **迁移成功后入口永久消失**，`POST /api/zk/migration/start` 永远返回 `409 zk_already_enabled`；v3 没有“迁回 v2”的界面或接口。启用前请确认用户密钥已妥善保存在可信的离线位置。
-- 迁移完成后 Web 立即进入 v3 解锁状态；Android 1.4.0 会提示服务器已启用 v3，输入同一用户密钥即可解锁。旧 Android 访问旧业务接口会收到 `426 client_upgrade_required`（`min_version: "1.4.0"`）。
+- 迁移完成后 Web 立即进入 v3 解锁状态；Android 1.4.0 及以上（当前 1.4.1）会提示服务器已启用 v3，输入同一用户密钥即可解锁。旧 Android（<1.4.0）访问旧业务接口会收到 `426 client_upgrade_required`（`min_version: "1.4.0"`）。
 - 迁移前后都不要修改 `ENCRYPTION_KEY`；它仍是旧 v2 数据的解密密钥，也参与会话、限流、扫码记录等的索引/加密。详见[安全说明](#安全说明)。
 
 ### v3 加密 JSON 备份
@@ -122,13 +123,13 @@ v3 的自定义标签列表是 `vault_meta.zk_tags` 中的单个 `v3.` 密文，
 
 `ADMIN_PASSWORD`、`ENCRYPTION_KEY` 不合格或缺少 `DB` 绑定时，Worker 以 `503` 拒绝服务，所有页面与 API（含 `/api/zk/*`）均不可用；不会向访问者回显密钥长度或内容。
 
-### 从 v2 升级到 v1.4.0
+### 从 v2 升级到 v1.4.1（v3 零知识模式）
 
 1. 先在 Cloudflare 侧备份 D1，或在旧版 Web 导出加密备份并验证可恢复。
 2. 用 `backend/worker.js` 的全量内容替换旧 Worker 并部署（绑定 `DB` 与两个 Secret 保持不变）。首次请求会自动创建 `zk_changes`、为 `login_limits_v2` 增加 `exp` 列，并按需幂等迁移历史表；不会改动 `muse_accounts` 中已有行。
 3. 若只升级 Worker 而不迁移：v2 模式继续按原逻辑工作（Cookie 会话、Bearer、服务端解密、TOTP、备份、文本导入导出）；Android 旧版本仍可使用。
-4. 准备好后由管理员在 **Web** 端执行 v2 → v3 迁移；迁移开始后旧业务接口返回 `426`，旧 Android 停止读写。安装或升级 Android 到 1.4.0 后，输入迁移时设置的用户密钥解锁 v3。
-5. 确认 Web 与 Android 1.4.0 均能解锁、读取并完成一次 v3 备份后再投入使用。迁移完成不可回退；如需保留旧模式，请先在迁移前导出备份并确认回滚方案。
+4. 准备好后由管理员在 **Web** 端执行 v2 → v3 迁移；迁移开始后旧业务接口返回 `426`，旧 Android 停止读写。安装或升级 Android 到 1.4.0 或更高版本（当前 1.4.1）后，输入迁移时设置的用户密钥解锁 v3。
+5. 确认 Web 与 Android 1.4.0+（当前 1.4.1）均能解锁、读取并完成一次 v3 备份后再投入使用。迁移完成不可回退；如需保留旧模式，请先在迁移前导出备份并确认回滚方案。
 
 ### 方式 B：Wrangler CLI（可选）
 
@@ -172,33 +173,42 @@ node .dev/verify-zk.mjs
 node --test .dev/tests/zk-core.test.mjs
 node --test .dev/tests/d1-batch.test.mjs
 
-# Web v3 完整校验（默认对根 backend/worker.js；需要本机 headless Edge，完整 E2E 约 2–3 分钟，最终实测约 162.9 秒）
+# Web v3 完整校验（默认对根 backend/worker.js；需要本机 headless Edge，完整 E2E 约 2–3 分钟）
 node .dev/verify-zk-web.mjs
 node .dev/verify-zk-web.mjs --no-e2e       # 只跑静态/向量/D1/build-check
 ```
 
 - `node .dev/run.mjs` 可用环境变量 `PORT`（默认 `8787`）、`WORKER_PATH`（默认 `backend/worker.js`）、`DB_FILE`（默认 `.dev/.local-d1.sqlite`）、`ADMIN_PASSWORD`、`ENCRYPTION_KEY` 覆盖；未设置时使用脚本内的本地测试默认值。本地 SQLite 文件、`.dev/.worker-under-test.mjs` 均在 `.gitignore` 中。
 - **不要直接编辑 `backend/worker.js` 中的 `renderAppPage` 函数体**：它由 `.dev/src/page.html`、`style.css`、`app.js`、`zk.js`、`qrcode.js` 经 `node .dev/build.mjs --write` 生成，下次重建会被覆盖。修改界面后请执行 `--write`，再用 `--check` 确认一致。
-- `.dev/verify-zk.mjs` 用内存 D1 验证协议向量、迁移状态机/断点续传、426 门禁、盲存储乐观锁与游标、标签目录 `tagsVersion` CAS（成功 `version+1`、409 冲突字段与回读）、Bearer touch 与 refresh 良性并发（重试成功且设备保留，随后真正重放仍 `refresh_replayed` 并删设备）、扫码密钥中转；`.dev/verify-backend.mjs` 对照 `.dev/worker.original.js` 列出模块差异并断言安全不变量。`.dev/generate-zk-vectors.mjs` 仅在协议有意变更时重新生成 [docs/ZK_TEST_VECTORS.json](docs/ZK_TEST_VECTORS.json)（固定测试随机数，严禁用于真实保险箱）。
+- `.dev/verify-zk.mjs` 用内存 D1 验证协议向量、迁移状态机/断点续传、426 门禁、盲存储乐观锁与游标、标签目录 `tagsVersion` CAS（成功 `version+1`、409 冲突字段与回读）、Bearer touch 与 refresh 良性并发（重试成功且设备保留，随后真正重放仍 `refresh_replayed` 并删设备）、扫码密钥中转；`.dev/verify-backend.mjs` 在开发根对照可选的 `.dev/worker.original.js` 列出模块差异，并始终断言安全不变量；裁剪发布基线不含历史快照时只做安全不变量检查，不会跳过安全检查。`.dev/generate-zk-vectors.mjs` 仅在协议有意变更时重新生成 [docs/ZK_TEST_VECTORS.json](docs/ZK_TEST_VECTORS.json)（固定测试随机数，严禁用于真实保险箱）。
 - 工具链、目录、数据库表、模板约束、Android 构建/测试/签名与 CI 细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
-### v1.4.0 验证记录（最终 Web+Android 热修后）
+### v1.4.1 定向收尾验证（在 v1.4.0 基线上）
 
-下表是 v1.4.0 最新一轮 Web+Android 热修（写失败三态与待确认、OkHttp 盲写禁止透明重放、备份恢复标签目录容量告警）完成后的最终实测记录：Web 针对由最新 `.dev/src` 重建的根 `backend/worker.js`，Android 来自唯一一次最终 clean 的完整 Gradle 运行（带 `--no-build-cache`），**不是整改前基线、中间轮次或旧产物数据**：
+v1.4.1 是 v1.4.0 发布后的定向收尾补丁。**没有开启新一轮全量独立审计**；仅做了 1 次定向增量复核与受影响范围的最终验证。下表是 v1.4.1 的最终实测；v1.4.0 的历史最终数字（`worker.js` 724,456 bytes/旧 SHA-256、`verify-zk` 320 assertions、21 suites/196 tests、旧 APK 校验值等）已被本表替代，仅属于 v1.4.0 历史版本，不再作为当前依据。v1.4.0 的既有 GitHub Release 保持不变；v1.4.1 的发布状态与官方资产以仓库 Actions/Releases 为准。
 
 | 范围 | 命令 | 实测结果 |
 |---|---|---|
-| 模板一致性 | `node .dev/build.mjs --check` | exit 0：根 `backend/worker.js`（724,456 bytes，SHA-256 `7241faed97b5a9b2b6aaf80b191928a35255c97656756babd9a4de1988fde168`）与 `.dev/src` 一致，`renderAppPage` 412,420 字符 |
-| 后端安全不变量 | `node .dev/verify-backend.mjs` | 通过 |
-| v3 动态回归 | `node .dev/verify-zk.mjs` | `[verify-zk] ALL PASS (320 assertions)`（含 M-3/NEW-L3/L-3/NEW-M1 审计回归） |
-| legacy 回归 | security / data | security 12/12、data 9/9（后端热修阶段仅改客户端与模板，后端逻辑未变，沿用此前实测） |
-| Web 纯函数向量 | `node --test .dev/tests/zk-core.test.mjs` | `zk-core` 15/15 通过 |
+| 模板一致性 | `node .dev/build.mjs --check` | exit 0：根 `backend/worker.js` **730,015 bytes**，SHA-256 `d98236eb3b22b6e80ab47741f9d818e13b3d70598944f8ef314117e9d24a34c9`，`renderAppPage` **412,676** 字符；最终裁剪发布基线重建后为同一哈希 |
+| 后端语法 | `node --check backend/worker.js` | 通过 |
+| 后端安全不变量 | `node .dev/verify-backend.mjs` | 通过安全不变量；开发根含可选的 `.dev/worker.original.js` 时额外做模块差异对照，裁剪发布基线无历史快照时仍做安全检查 |
+| v3 动态回归 | `node .dev/verify-zk.mjs` | `[verify-zk] ALL PASS (445 assertions)`（原 320 + 新增 125） |
+| Web 静态自检 | `node .dev/check.mjs` | exit 0 |
+| Web 纯函数向量 | `node --test .dev/tests/zk-core.test.mjs` | **19/19 通过**（原 15 + 4：明文缓冲清零与扫码提示） |
 | D1 mock 事务 | `node --test .dev/tests/d1-batch.test.mjs` | 3/3 通过 |
-| Web 完整校验（含真实浏览器） | `node .dev/verify-zk-web.mjs`（默认，根 Worker） | exit 0：check、`zk-core` 15/15、`d1-batch` 3/3、真实 headless Edge E2E **77 组全过**（含最终两轮故障注入）、页面 JS 异常 0，E2E 约 162.9 秒 |
-| 最终 Web 热修定向回归 | `node .dev/tests/zk-e2e-final-hotfix.mjs` | **18 组**通过（写失败三态矩阵、M-4 回源/迟到提交/明确拒绝才补偿、全部创建点回源确认与待确认、L-2、M-8、M-5 与备份恢复目录容量） |
-| Android（最终唯一 clean 的完整 Gradle） | 在 ASCII junction `C:\avtest\No15` 执行 `./gradlew :android:clean :android:testDebugUnitTest :android:lintDebug :android:assembleDebug :android:assembleRelease --console=plain --offline --no-build-cache`（Gradle Wrapper 8.14.9 / JDK 21） | **BUILD SUCCESSFUL in 3m35s，exit 0**（109 tasks：107 executed / 2 up-to-date，无 FROM-CACHE）：JVM 单测 **21 suites / 196 tests / 0 failures / 0 errors / 0 skipped**（`ZkVaultEngineTest` 33 项）；Lint **0 errors / 0 fatal，28 warnings + 9 hints**；Debug APK **22,763,725 bytes**，SHA-256 `72094d1c41ed79ee06d980932336a89136eac6895b1965d9ff5e2a3515a9ebf6`（23:37:29）；已签名 Release APK **3,115,886 bytes**，SHA-256 `329182bdd38913fb168275f1ad64a165236a39660854b79e17f25a7e49664c14`（23:40:12）（`com.muse.vault` versionCode 8 / versionName 1.4.0；`apksigner` 验证 v2、1 signer；证书 SHA-256 `efc8d2146eb1b1ad02be55046a1df58e1d65b75f88d00d9d465bbbb55ca6c45b` 与本地 Release keystore 一致；`allowBackup=false`、`fullBackupContent=false`、`usesCleartextTraffic=false`）。这些是本地验收构建产物，不随仓库/基线分发，也不等同于 GitHub Release 资产 |
+| 开发根真实浏览器 E2E | `node .dev/tests/zk-e2e.mjs`（本机 headless Edge；新后端 + 新 Web，开发根保留可选历史脚本） | **77 组全过，页面 JS 异常 0**；77 是开发根完整套件的总数 |
+| 裁剪发布基线自检 | 在发布基线运行 `check.mjs`、`zk-core.test.mjs`、`d1-batch.test.mjs`、`build.mjs --check`、`verify-backend.mjs` | 全部 exit 0（`zk-core` 19/19、`d1-batch` 3/3）；发布基线不含历史快照与一次性脚本，仍自洽 |
+| 裁剪发布基线真实浏览器 smoke | 真实 headless Edge（裁剪基线） | **43 组通过**；只是裁剪基线保留场景的 smoke 子集，**不是**完整开发套件总数（开发根全套仍为 77 组） |
+| Android（最终唯一一次 clean signed 的完整 Gradle，`versionCode 9` / `versionName 1.4.1`） | 在 ASCII junction `C:\avtest\No15` 执行 `./gradlew :android:clean :android:testDebugUnitTest :android:lintDebug :android:assembleDebug :android:assembleRelease --console=plain --offline --no-build-cache`（Gradle Wrapper 8.14.9 / JDK 21） | **BUILD SUCCESSFUL in 5m3s（wall 304.1s），exit 0**；109 tasks：106 executed / 3 up-to-date，无 FROM-CACHE。JVM 单测 **22 suites / 203 tests / 0 failures / 0 errors / 0 skipped**（`HardwareUnlockPolicyTest` 6、`ZkVaultEngineTest` 34、`OfflineWrapPolicyTest` 6）；Lint **0 errors / 0 fatal，28 warnings + 9 hints**。Debug APK `android-debug.apk` **22,780,113 bytes**，SHA-256 `32089aa5a6572ebff7c356f9057fd6fe82849219c7eeac5267b54bfacf39cb43`（01:21:35）；已签名 Release APK `android-release.apk` **3,132,270 bytes**，SHA-256 `8624a36b375f146b3e1c35d6247d5225a5863e33d3a3322e75bbc07e7c3e65cf`（2026-12-28 01:24:30）；`com.muse.vault` versionCode 9 / versionName 1.4.1；`apksigner verify` 通过（v2、1 signer），签名证书 SHA-256 `efc8d2146eb1b1ad02be55046a1df58e1d65b75f88d00d9d465bbbb55ca6c45b` 与本地 Release keystore 一致；`allowBackup=false`、`fullBackupContent=false`、`usesCleartextTraffic=false`。均为本地验收构建产物，不随仓库/基线分发，也不等同于 GitHub Release 资产 |
 
-说明：`node .dev/verify-zk-web.mjs` 默认完整校验根 `backend/worker.js`；`--temp-worker` 只是按当前源码临时合成 Worker 的快速模式（跳过根 Worker 一致性检查），不作为最终结果。E2E 使用本机 headless Edge + 本地 `.dev/run.mjs` D1 模拟，不等同于真实 Cloudflare Workers/D1 运行时。Android 数字来自最终唯一一次 clean 后的完整 Gradle 运行（经 `C:\avtest\No15`，`--no-build-cache`，无 `FROM-CACHE`）。相关 JVM 覆盖含 `TransientFailureRegistryTest` 7、`SessionSecurityTest` 9、`SafImportAuthorizerTest` 9、`ZkVaultEngineTest` **33**（含 `R_M1_audit_*` 9 个新增与 `M5_backupRestoreOverTagCatalogCapacity…`）、`OfflineWrapPolicyTest` 6 等。**本轮没有设备/模拟器/instrumented 测试，也没有真机真实网络验证**：AndroidKeyStore 实际行为、`BiometricPrompt(CryptoObject)`、真实 SAF `CreateDocument`/`OpenDocument` 的 `ON_STOP`、返回与解锁重开时序、真实 DNS 解析、真实 OkHttp 并发交错、Compose 生命周期的后台清空管理员密码、剪贴板/截屏与 OEM ROM 行为均未真机验证；`BlindWriteNoReplayInterceptor` 禁止 OkHttp 透明重放的结论来自纯 JVM 故障注入测试与 OkHttp 4.12 字节码审查，不等同于真实网络/并发时序已实测。详见 [docs/SECURITY.md](docs/SECURITY.md) 第 8 节与 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)「v1.4.0 Web/后端最终验证记录」及 Android 验证记录。
+说明：`node .dev/verify-zk-web.mjs` 默认完整校验根 `backend/worker.js`；开发根的 `--temp-worker` 只是按当前源码合成临时 Worker 的快速模式。裁剪发布基线不含一次性构建脚本 `zk-temp-build.mjs` 时，`verify-zk-web.mjs --temp-worker` 自动回退为默认模式（校验并直接测试根 Worker），`zk-e2e.mjs` 也回退到根 Worker；裁剪基线的可选加固脚本缺失时动态 `import` 记为 skip，不能把 43 组 smoke 说成完整开发套件。E2E 使用本机 headless Edge + 本地 `.dev/run.mjs` D1 模拟，不等同于真实 Cloudflare Workers/D1 运行时。**v1.4.1 后端有改动，本次未重跑 v1.4.0 的 legacy security 12/12、data 9/9 全量套件，不将其列作本次实测**；v1.4.1 的后端口径为上表的 `verify-zk` 445 assertions、`verify-backend` 安全不变量、`node --check` 以及相关动态回归。Android 数字来自最终唯一一次 v1.4.1 clean signed 的完整 Gradle 运行（`versionCode 9` / `versionName 1.4.1`，带 `--no-build-cache`，无 FROM-CACHE）；Debug 与 Release 同批产出。**v1.4.1 本地验收完成，正式发布以仓库 Actions/Releases 为准（待发布）**；本地验收构建产物不随仓库/基线分发。Android 仍没有设备/模拟器/instrumented 测试与真机真实网络验证：实际 `BiometricPrompt`、`AndroidKeyStore`/OEM `onStop` 时序仅由 JVM 策略测试（`HardwareUnlockPolicyTest` 6 例等）、编译/Lint 与代码审查支持；详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)「v1.4.1 Android 最终验证记录」与 [docs/SECURITY.md](docs/SECURITY.md) 第 8 节。
+
+**v1.4.1 定向修复与边界**：
+
+- **Android 生物识别与 `OfflineKeyWrap` 单锁合一**：纯策略 `HardwareUnlockPolicy` 与 `AutoHardwareWrapEffect` 驱动两条流程。① **首次手动在线解锁后的自动封装**：仅 Active、用用户密钥在线手动解锁成功、已开启生物识别锁、尚无有效硬件封装、仍已登录且前台、未锁定、非离线时，提供一次性提示/自动引导；`OfflineKeyWrap.beginWrap` 的 `CryptoObject` 提示成功后封装 `VaultKey`，并复用 `enableOfflinePackage` 持久化离线快照与 `SecureStore` 硬件封装。取消/失败不阻塞、不循环、不清 `VaultKey`，下次手动解锁可再次提示；已有封装或硬件解封路径不触发；首次离线手动解锁不自动封装（需在线拉全量写离线包），联网后下次手动解锁可再次引导。待办/在途令牌绑定解锁代际；后台、自锁、登出、吊销、模式切换或新解锁会清除/拒绝旧回调，提交须仍为当前代际、前台、未锁、已登录、Active 已解锁非离线、开启生物识别锁、尚无有效封装且 origin 一致。② **应用锁一次解封**：仅 Active + 已存储硬件封装 + 保险箱仍锁定 → `MainActivity` 用 `OfflineKeyWrap.beginUnwrap` 的 `CryptoObject` 发起 `BiometricPrompt`；认证成功 `finishUnwrap` 得到 raw `VaultKey` 后解除应用锁并调用 `unlockZkWithVaultKey(raw, viaAppLock=true)` 解封保险箱。异步装载时 `ZkGateDialog` 只显示被动“正在解锁”，不弹第二道用户密钥框；raw 由 repository 复制并在 ViewModel `finally` 清零，后台/状态失效回调立即清 raw，绝不在后台提交 `VaultKey`。普通无 `onStop` 设备为完整单次流程；系统确认页导致 `onStop` 且成功回调迟到时，后台只置“等待回前台”，raw 清零、保险箱保持锁定，回前台由门禁重验，不误标成功。Legacy/Unknown/Migrating/Active 无封装/Active 已解锁沿用既有 `AuthCrypto`；`beginUnwrap`/`finishUnwrap` 的永久失败 `KEY_INVALIDATED`/`KEY_MISSING`/`KEY_UNRECOVERABLE`/`AUTH_TAG_MISMATCH`/`WRAP_MALFORMED`（复用 `OfflineWrapPolicy.shouldClearStoredWrap`）先清理持久化封装与别名（`beginUnwrap` 失败经 `discardOfflineHardwareWrap` 清理确认后）再回退手动 `ZkGateDialog`；临时 `USER_NOT_AUTHENTICATED`/`CIPHER_MISMATCH`/`CRYPTO_ERROR` 保留封装可重试。另修复 `WebLoginApprovalDialog` 的 `approveWithBiometric` 与 `MainActivity` 的 `AppUnlockPasswordDialog`：`disposed.get()` 先于 `busy=false`，避免已销毁组合继续写状态或触发后续动作。`ZkVaultEngine.putExisting` 收到服务端返回 `version<=0` 时抛 `ApiException(502, "invalid_server_version")`，**不推算版本、不污染缓存**；正数版本仍严格按返回值更新。**边界**：实际 `BiometricPrompt`、`AndroidKeyStore` 与 OEM `onStop` 时序只经纯 JVM 策略测试（`HardwareUnlockPolicyTest` 6 例、`ZkVaultEngineTest` 34 例）、编译/Lint 与代码审查，**未真机、未 instrumented**。
+- **后端定向收尾**：`handleZkMigrationFinalize` 把 `DELETE zk_migration_manifest` 移到切 `active` 之前并加 `AND EXISTS (SELECT 1 FROM vault_meta WHERE key='zk_state' AND payload=?)` 绑定 owner；只有仍持有租约的赢家可以删除 manifest，败者不能误删；正常路径仍清理，最终 `active` 的 `meta.changes` 判定调整到对应索引。`handleZkMigrationStart` 在持有 `starting` 租约、正式冻结为 `migrating` 前，先只读预检 `muse_accounts`（合法 `v3.` 跳过；损坏信封或解密失败均为坏）与 `custom_tags`（`loadSavedCustomTagsResult`）全部可读；任一坏则用单个 batch 仅在 `zk_state` 仍等于本请求 `claimToken` 时删除可能遗留的 `zk_key_bundle`/`zk_migration_manifest` 并回滚 `legacy`，返回 `422 migration_record_unreadable` 或 `tag_metadata_unreadable`（只含记录 ID/计数与固定文案，不泄明文）；若租约已被接管、赢家已迁移或已 active，按当前状态返回 `409`/`200 resumed`，不覆盖赢家。这样坏旧数据不会把迁移卡死或留下半迁移。`parseZkSealedKey` 改为 async，复用 `isValidZkP256PublicKey` 校验 `epk` 确实在 P-256 曲线上（off-curve/长度错 → `400 invalid_zk_sealed_key`），调用点已 `await`。`verifyAdminPasswordForReauth` 先看 IP 预占返回的 `gate.blocked`，已锁直接 `rate_limited`，不再预占 `reauth-principal` 桶；未锁才预占该桶，不消耗跨 IP 的 principal 额度、不弱化限流。旧业务路由门禁将 `starting` 也归为 `migration_in_progress`（仍 `426`）；`active` 仍 `client_upgrade_required`，`migrating` 仍 `migration_in_progress`。
+- **Web 明文缓冲清零与扫码提示**：`.dev/src/zk.js` 的 `decryptRecord`、`decryptTagsRaw`、`decryptEncryptedBackup` 在 `utf8Decode` 后的 `finally` 中清零底层明文字节缓冲；成功返回、UTF-8 解码错误、JSON 解析错误与结构校验错误路径均会清零。只清内部 `Uint8Array`，不清返回的字符串或密文，不破坏再次解密；JS 字符串/`CryptoKey` 不能保证物理擦除的既有边界不变。`.dev/src/page.html` 的 `#loginQrPane` 新增可见提示“扫码确认前请勿切换或最小化当前页面”（复用 `warn-text`），没有 inline handler，CSP 未改变。
+- **发布/基线卫生**：发布基线剔除历史快照/一次性脚本 `.dev/worker.original.js`、`.dev/tests/zk-temp-build.mjs`、`.dev/tests/zk-e2e-final-hotfix.mjs`、`.dev/tests/zk-e2e-hardening-relay.mjs`、`.dev/tests/zk-e2e-hardening-only.mjs`；开发根仍保留它们及完整 77 组。裁剪基线不包含根目录的审计/验证报告、APK、`signing/`，`verify-backend` 在快照缺失时仍做安全不变量，`zk-e2e-hardening` 对缺失可选脚本动态跳过、无 temp builder 时验证回退根 Worker。**v1.4.1 仅做定向收尾与上述 1 次增量复核，不宣称重新做了全量独立审计。**
 
 **仍需保留的实现边界**：
 
@@ -211,7 +221,7 @@ node .dev/verify-zk-web.mjs --no-e2e       # 只跑静态/向量/D1/build-check
 ## 下载、构建与安装 Android App
 
 - **GitHub Actions 产物**：推送到 `main`、推送 `v*` Tag 或在仓库 **Actions → Build Android APK → Run workflow** 手动触发。每次运行都会执行 Android Lint（`lintDebug`）与 JVM 单元测试（`testDebugUnitTest`）。在运行页底部 **Artifacts** 下载对应 APK；`v*` Tag 且四个签名 Secret 齐全时才会创建 GitHub Release 并仅附带签名 Release APK。
-- **v1.4.0 发布状态：以仓库 Actions 运行结果与 Releases 页面为准。** 版本号已写入源码（`versionName` 1.4.0、`versionCode` 8）。本页上方记录的是本地验收构建的 Debug/Release APK 大小与 SHA-256；它们不随仓库或基线分发，不应当作 GitHub Release 资产。是否已有正式 GitHub Release、官方签名 APK、对应 Tag 指向的提交与构建校验值，以仓库 **Actions 运行结果 / Releases 页面**及维护者交付说明为准；源码版本号、本地验收构建或发布示例都不等于已有发布包或已通过独立审计。
+- **v1.4.1 发布状态：以仓库 Actions 运行结果与 Releases 页面为准。** v1.4.0 已发布并保持其原 commit/tag/Release 不变；本次是发布后的定向收尾补丁，源码版本已为 `versionName` 1.4.1、`versionCode` 9，本地验收已完成。是否已有正式 v1.4.1 GitHub Release、官方签名 APK、对应 Tag 指向的提交与构建校验值，以仓库 **Actions 运行结果 / Releases 页面**及维护者交付说明为准。本页上方记录的是本地验收构建；它们不随仓库或基线分发，不应当作 GitHub Release 资产。源码版本号、本地验收构建或发布示例都不等于已有发布包或已通过独立审计；v1.4.1 仅做定向收尾，**未开启新一轮全量独立审计**。
 - **仓库不提交构建产物或签名材料**。`signing/` 是用户本地构建用签名材料目录（见 `.gitignore`），不得进入 git、发布基线、zip 包或附件；仓库不附带 APK、keystore 或签名口令，也不交付签名密钥。
 - **本机构建**（需要 JDK 17、Android SDK `compileSdk 35`、Build Tools `35.0.0` 与 Gradle Wrapper）：
 
@@ -259,8 +269,8 @@ base64 -w0 release.keystore > release.keystore.b64
 5. 维护者发布 Tag 的示例（仅在最终验收通过且四个 Secrets 已配置后执行；已推送的版本 Tag 不应移动或覆盖）：
 
 ```bash
-git tag v1.4.0
-git push origin v1.4.0
+git tag v1.4.1
+git push origin v1.4.1
 ```
 
 产物名：`main`/手动触发为 `AccountVault-<ref>-debug.apk`（Artifact `AccountVault-debug-APK`）；签名 Release 为 `AccountVault-<ref>-release.apk`（Artifact `AccountVault-release-APK`）。`<ref>` 为分支或 Tag 名（`/` 替换为 `-`）。
@@ -289,6 +299,8 @@ git push origin v1.4.0
 5. **自动更新、串行化与擦除**：每次云端增删改成功后自动刷新并原子替换离线快照（先远端成功，后本地原子替换；本地失败不撤销已成功的云端写入），自动刷新只覆盖已存在的快照。快照写入、擦除与删除经 `OfflineSnapshotCommitter` 的同一互斥锁和单调离线代际串行化：解锁代际失效、切后台、退出或切换服务器后的迟到提交不会写回，包密钥不会在擦除后隐式重建。仅在明确吊销时擦除：业务请求 `401` 且 `code != invalid_password`，或刷新端点 `/api/mobile/refresh` 明确返回 `401`；`403`、`409`（含 `refresh_conflict`、`session_changed`）、`426`、`429`、`5xx`、断网/超时与管理员密码错误均保留离线包。触发后删除离线包与临时文件，清空 `SecureStore` 中的硬件封装 `VaultKey`，删除相应 Android Keystore 别名并清零内存，不保留任何可用离线副本，需重新登录。清除结果对快照、临时文件、硬件别名、包密钥别名与 `SecureStore` 逐项校验，未全部成功时界面会明确警告“离线副本清除未完成”，不虚报成功。网络错误不会擦除离线包。
 6. **锁屏/切后台**：立即清零 `VaultKey` 与明文缓存，再次查看需重新解锁。解锁在途（PBKDF2、下载、硬件解封或离线快照解密）时同样无条件锁定：递增解锁代际并取消任务，迟到结果会被拒绝并清零。可在离线模式面板中删除离线包与硬件封装密钥。硬件封装/解封仅在永久失败（`KEY_MISSING`、`KEY_INVALIDATED`、`KEY_UNRECOVERABLE`、`AUTH_TAG_MISMATCH`、`WRAP_MALFORMED`）时清除旧封装与别名；`USER_NOT_AUTHENTICATED`、`CIPHER_MISMATCH`、`CRYPTO_ERROR` 保留原封装并报可重试失败，不标记新封装成功。
 
+> **v1.4.1 生物识别快捷解锁**：已开启生物识别锁且尚无有效硬件封装时，首次用用户密钥**在线手动解锁成功**后会一次性提示“开启生物识别快捷解锁”；确认后同一 `BiometricPrompt(CryptoObject)` 封装 `VaultKey` 并写入/更新离线包与硬件封装（复用启用离线包流程）。取消/失败不影响当前使用、不循环提示，下次手动解锁可再引导；已有硬件封装或硬件解封路径不会重复触发，首次离线手动解锁不提示，联网后下次手动解锁可再引导。此后在 Active 且本机已有有效封装、保险箱仍锁定时，应用启动锁只做**一次**生物识别/设备凭据认证即可同时解除应用锁与 v3 锁定；其他模式/无封装/已解锁仍沿用既有应用锁流程。永久性封装失败会按策略清理旧封装后回退输入用户密钥，临时失败保留封装可重试。实际 `BiometricPrompt`/AndroidKeyStore/OEM `onStop` 时序仅 JVM 策略测试与代码核对，未真机验证。
+
 ## Web 使用说明
 
 - 打开 Worker 的 HTTPS 地址，用管理员密码登录；网页端使用 `__Host-muse_session` HttpOnly Cookie（本地回环开发为不带 `__Host-` 的 `muse_session`），写操作还要求同源 `Origin` 与 `X-CSRF-Token`。会话 8 小时绝对过期、30 分钟空闲超时。
@@ -312,16 +324,16 @@ git push origin v1.4.0
 ## 已知限制
 
 - **单管理员模型**：只有一个 `ADMIN_PASSWORD`，没有多用户、角色或共享保险箱；所有获得管理员密码的人都能登录服务器（但仍需用户密钥才能解密 v3 数据）。
-- **用户密钥不可找回**：v1.4.0 不提供用户密钥找回、托管或修改入口；忘记即永久失去 v3 数据。请把用户密钥与备份口令分别存于可信的离线位置，不要与 `ADMIN_PASSWORD` 复用。
+- **用户密钥不可找回**：当前版本（v1.4.1）不提供用户密钥找回、托管或修改入口；忘记即永久失去 v3 数据。请把用户密钥与备份口令分别存于可信的离线位置，不要与 `ADMIN_PASSWORD` 复用。
 - **迁移不可逆且仅 Web**：迁移只能由已登录的网页 Cookie 会话发起；`active` 后入口永久关闭，没有迁回 v2 的功能。迁移中断时需在同一服务器上用同一用户密钥续传；不支持在迁移中修改 `ENCRYPTION_KEY` 或更换 `VaultKey`。
-- **旧客户端不兼容 v3**：迁移中或启用后，旧业务接口对旧 App 返回 `426`；扫码审批也要求 1.4.0。Android 1.4.0 在 `migrating` 状态下只提示到 Web 完成迁移。
+- **旧客户端不兼容 v3**：迁移中或启用后，旧业务接口对旧 App 返回 `426`；扫码审批也要求 1.4.0。Android 1.4.0 及以上（当前 1.4.1）在 `migrating` 状态下只提示到 Web 完成迁移。
 - **离线模式的范围**：仅支持 v3 `active` 的服务器；仅只读（不能新增、编辑、删除、改标签、备份/恢复或导入导出）；数据是上次同步的快照。硬件生物解封需要设备支持强生物识别或设备凭据且已启用离线包；不满足时仍可输入用户密钥离线解锁。离线包不会在后台自动定时下载，需联网时启用/更新或由成功的云端写入自动刷新。
 - **文本格式的固有限制**：`----` 文本以换行分行、以 `----` 分列；账号、邮箱、密码、2FA 种子中含 `----` 或 CR/LF 的记录无法无损写入文本，会被跳过并提示改用加密 JSON 备份。文本导出仅支持具体标签或「未分组」，不能整体导出。Web 端 v3 文本导出完全在本机生成、不再要求管理员密码；Android 端 v3 文本导出仍先验证管理员密码后在本机生成。单次文本导入最多 500 行；文本导入/备份导入文件最大 2 MiB；普通 API 请求体最大 64 KiB，v3 迁移分批/完成请求最大 2 MiB。
 - **字段与容量上限**：账号 ≤128 字符、邮箱 ≤254、密码 ≤512、标签名 ≤32 字符且每个账号最多 20 个标签、TOTP 种子 8–256 个 Base32 字符、周期 15–300 秒、位数 6/8。单条 v3 密文（记录或标签列表）UTF-8 长度 ≤24 KiB；离线快照明文 ≤16 MiB；迁移每批 1–20 条。加密 JSON 备份本身限制 2 MiB。标签目录也可达 20 个：Web 冲突合并优先保留本端请求并提示被取舍的服务器标签，Android 不驱逐服务器已有标签而直接拒绝；备份恢复的完整并集在 20 上限内保留前 20，记录及 record.tags 全部导入但目录可能未完整同步，必须显示 droppedTags/tagWarning 告警，详见上文标签目录规则。
 - **v2 legacy 的边界**：v2 由服务器用 `ENCRYPTION_KEY` 派生密钥解密并计算 TOTP、文本导出与备份，服务器可见明文，不具备零知识属性；v2 恢复只适用于旧版 `/api/backup/*`，v3 模式下这些接口返回 `426`。v2 加密备份与 v3 客户端加密备份格式不同，不能互相导入。
 - **多请求流程与待确认的边界（M-4/R-M1/M-5）**：两端多标签导入都是客户端 create-first + 条件剥离的多请求流程，不是服务端事务，也没有跨进程持久幂等日志。**最终规则：不确定的 detach 即使回源暂见旧状态也不自动补偿，只有明确 4xx 拒绝（排除 408/409/425/429）才补偿 DELETE 新副本；Android 的 409 也不确定，不补偿。** Web 回源确认源 version 前进且已剥离、新副本可核验才计成功；否则保留新旧两副本、计待确认且不计成功；迟到 PUT 落库后刷新可见旧剥离且新副本仍在。Android `createPlain` 的不确定创建先 pending 再回源，同 id+密文一致才确认，未见/失败保持 pending、不重试不换 UUID；刷新确认清 pending。Android 待确认标记仅在内存，lock/reset 清标记不删服务端数据，之后回源按真实状态显示；用户忽略提示手动重新提交仍可能重复。Web pending 也仅页面内存，锁定/退出 wipe 清空，整页重载后旧提示消失，迟到记录下次回源出现。普通编辑/备份覆盖 PUT 仍按各自原有失败/抛错语义，不自动删除，不是 pending 化。标签重命名/删除先逐条更新记录再写 `zk_tags`，期间其他设备可能看到短暂不一致，遇 409 按上文规则合并/拒绝/明确报错，不静默覆盖。B1 的良性刷新竞争由后端动态实测与 Android JVM 策略测试覆盖；OkHttp one-shot 不重放由纯 JVM 故障注入与字节码审查支持，不代表真机真实网络/并发交错已验证。
 - **运行环境**：Android 最低 8.0（API 26）；Web 端需要支持 WebCrypto（`crypto.subtle`）的现代浏览器与安全上下文（HTTPS 或 localhost）。Worker 仍受 Cloudflare D1/Worker 的配额与单次请求限制；大批量导入按 ≤100 条语句分片执行，冲突时返回部分成功明细，需要刷新后重试。
-- **发布产物与供应链**：仓库不附带 APK、keystore 或签名口令；v1.4.0 的正式发布状态、是否存在公开可下载的 Release APK 及其校验值，以仓库 Actions/Releases 与维护者说明为准。签名只能由持有密钥的用户完成，公网克隆者无法复现同一签名身份；签名有效只证明由对应私钥签发，不等于已通过独立审计。工作流已固定第三方 Action 的 Commit SHA，但构建仍依赖维护者控制的仓库、Secrets、Runner 与依赖供应链。本地验收构建的 Debug/Release APK 大小与 SHA-256 见上方验证记录，它们不随基线分发，也不是 GitHub Release 资产。
+- **发布产物与供应链**：仓库不附带 APK、keystore 或签名口令；v1.4.0 是既有已发布版本，v1.4.1 的正式发布状态、是否存在公开可下载的 Release APK 及其校验值，以仓库 Actions/Releases 与维护者说明为准。签名只能由持有密钥的用户完成，公网克隆者无法复现同一签名身份；签名有效只证明由对应私钥签发，不等于已通过独立审计。工作流已固定第三方 Action 的 Commit SHA，但构建仍依赖维护者控制的仓库、Secrets、Runner 与依赖供应链。本地验收构建的 APK 大小与 SHA-256 见上方验证记录，它们不随基线分发，也不是 GitHub Release 资产。
 
 ## 项目目录结构
 
@@ -338,14 +350,14 @@ git push origin v1.4.0
 │   │   └── qrcode.js                # 第三方 qrcode-generator（MIT）
 │   ├── build.mjs / check.mjs        # 模板生成（--write/--check）与前端静态自检
 │   ├── run.mjs                      # 本地 HTTP + node:sqlite D1 模拟运行器
-│   ├── verify-backend.mjs           # 对 worker.original.js 的模块差异与安全不变量校验
+│   ├── verify-backend.mjs           # 安全不变量校验；开发根有可选的 worker.original.js 时另做模块差异对照
 │   ├── verify-zk.mjs                # v3 协议/迁移/盲存储/扫码与关键回归的动态校验
 │   ├── verify-zk-web.mjs            # Web v3 一键校验（静态/纯函数向量/D1 batch/build --check/真实 Edge E2E）
 │   ├── generate-zk-vectors.mjs      # 重新生成 docs/ZK_TEST_VECTORS.json
-│   ├── tests/zk-core.test.mjs       # Web 端 v3 纯函数与跨端向量测试（node --test）
-│   ├── tests/d1-batch.test.mjs、zk-e2e*.mjs # D1 batch 回归、真实 Edge E2E（默认主线最终 77 组）与最终两轮定向热修（zk-e2e-final-hotfix.mjs 18 组）
+│   ├── tests/zk-core.test.mjs       # Web 端 v3 纯函数与跨端向量测试（node --test；当前 19 例）
+│   ├── tests/d1-batch.test.mjs、zk-e2e*.mjs # D1 batch 回归、真实 Edge E2E；开发根保留历史脚本与完整 77 组，裁剪基线只留主线/加固场景（smoke 43 组）
 │   ├── tests/zk-android-sim.mjs、cdp.mjs    # E2E 夹具：模拟 Android 零知识扫码封装、CDP 浏览器辅助
-│   └── worker.original.js           # 历史 v2 基线，仅作差异对照，不参与部署
+│   └── worker.original.js           # 仅开发根保留的历史 v2 差异对照；不进裁剪基线/部署，缺失时 verify-backend 仍校验安全不变量
 ├── docs/
 │   ├── API.md                       # HTTP API（含 /api/zk/*）
 │   ├── DEVELOPMENT.md               # 开发、构建、数据库、CI 与签名
@@ -353,16 +365,16 @@ git push origin v1.4.0
 │   ├── ZK_PROTOCOL.md               # v3 零知识协议（字节级规范）
 │   └── ZK_TEST_VECTORS.json         # 跨端测试向量（仅测试）
 ├── android/                         # 原生 Android 模块（Kotlin + Jetpack Compose）
-│   ├── build.gradle.kts             # compileSdk/targetSdk 35、minSdk 26、1.4.0 (8)、可选 Release 签名
+│   ├── build.gradle.kts             # compileSdk/targetSdk 35、minSdk 26、1.4.1 (9)、可选 Release 签名
 │   ├── proguard-rules.pro
 │   └── src/
 │       ├── main/java/com/muse/vault/
 │       │   ├── MainActivity.kt / MuseVaultApp.kt / core/…   # 启动锁、DI、网络/会话（DNS 策略、origin/epoch 绑定、刷新分类、每请求临时失败登记）、TOTP 分批、SAF 导出/导入授权、Keystore、加密存储
 │       │   ├── core/zk/             # ZkCrypto、ZkModels、ZkVaultEngine（内存保险箱引擎）、UnlockEpochGuard（解锁代际/前台守卫）
-│       │   ├── core/offline/        # 离线快照编解码/原子存储、OfflineSnapshotCommitter（提交/擦除串行化）、Keystore 包密钥、硬件封装 VaultKey
+│       │   ├── core/offline/        # 离线快照编解码/原子存储、OfflineSnapshotCommitter（提交/擦除串行化）、Keystore 包密钥、硬件封装 VaultKey、HardwareUnlockPolicy（应用锁/自动封装纯策略）
 │       │   ├── core/BrandCopy.kt / ui/components/Brand.kt    # 两行品牌文案与组件
-│       │   └── ui/                  # ViewModel、屏幕、抽屉、离线模式、零知识门禁、各 BottomSheet
-│       └── test/java/com/muse/vault/ # JVM 单测（TOTP/分批策略、地址、DNS 公网策略、导出/导入授权、瞬时失败登记、解锁代际、会话安全、Keystore 策略、品牌、v3、离线快照/提交器）
+│       │   └── ui/                  # ViewModel、屏幕、抽屉、离线模式、零知识门禁、AutoHardwareWrapEffect（一次性引导）、各 BottomSheet
+│       └── test/java/com/muse/vault/ # JVM 单测（TOTP/分批策略、地址、DNS 公网策略、导出/导入授权、瞬时失败登记、解锁代际、会话安全、Keystore 策略、品牌、v3、离线快照/提交器、HardwareUnlockPolicy）
 ├── .github/workflows/build-android.yml # Lint / 单测 / Debug / 条件签名 Release / Tag Release
 ├── gradle/wrapper/                  # Gradle 8.14.9 Wrapper 与发行包校验和
 ├── build.gradle.kts / settings.gradle.kts / gradle.properties

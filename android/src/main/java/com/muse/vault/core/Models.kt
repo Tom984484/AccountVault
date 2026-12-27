@@ -530,6 +530,17 @@ data class VaultUiState(
     val offlineLastSyncAt: Long = 0L,
     /** SecureStore 中存在硬件封装的 VaultKey（可用于重新解锁/离线生物解锁）。 */
     val offlineHardwareWrap: Boolean = false,
+    /**
+     * 一次性自动硬件封装引导令牌（等于本次解锁代际），仅 Active 下用用户密钥在线解锁成功、
+     * 已开启生物识别锁且尚无硬件封装时非 null。UI 通过 [VaultViewModel.beginAutoHardwareWrap] 领取即清空，
+     * 同一 token 不会重复/循环弹系统认证；切后台、自锁、退出或新解锁尝试都会把它清为 null。
+     */
+    val autoHardwareWrapToken: Long? = null,
+    /**
+     * 应用锁硬件解封成功后调用 unlockZkWithVaultKey(raw) 的异步装载期间为 true：
+     * ZkGateDialog 据此只显示被动的「正在解锁保险箱」进度，不显示第二道用户密钥输入框或空门禁。
+     */
+    val appLockHardwareUnlockInFlight: Boolean = false,
     val offlineBusy: Boolean = false,
     val offlineNotice: String? = null,
 ) {

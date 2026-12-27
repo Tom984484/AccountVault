@@ -55,6 +55,8 @@ import com.muse.vault.core.ZkUnlockOutcome
 import com.muse.vault.core.formatDateTime
 import com.muse.vault.core.readBoundedUtf8Text
 import com.muse.vault.core.offline.OfflineKeyResult
+import com.muse.vault.core.offline.HardwareUnlockPolicy
+import com.muse.vault.core.offline.OfflineKeyWrap
 import com.muse.vault.core.offline.OfflineWrapFailureKind
 import com.muse.vault.core.offline.OfflineWrapPolicy
 import com.muse.vault.core.zk.UnlockEpochGuard
@@ -78,6 +80,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.floor
+
+/** 自动硬件封装引导的一次性领取结果（纯决策见 [HardwareUnlockPolicy]）。 */
+sealed interface AutoHardwareWrapStart {
+    /** 条件满足且已初始化加密 Cipher；UI 必须把它原样放入 BiometricPrompt.CryptoObject。 */
+    data class Ready(val cipher: javax.crypto.Cipher, val baseUrl: String) : AutoHardwareWrapStart
+    /** 硬件初始化失败（不阻塞进入保险箱，可稍后重试）。 */
+    data class Failed(val message: String) : AutoHardwareWrapStart
+    /** 令牌已过期/代际不符/条件不满足/已有有效 wrap：静默跳过，不弹任何系统认证。 */
+    data object Skipped : AutoHardwareWrapStart
+}
 
 /**
  * 单一 ViewModel 管理登录、账号、TOTP 预取、标签、备份、设备与设置。
@@ -114,6 +126,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     /** H-2：v3 解锁在途代际守卫（纯 JVM 单测见 UnlockEpochGuardTest）。 */
     private val unlockGate = UnlockEpochGuard()
     private var zkUnlockJob: Job? = null
+    /**
+     * 已领取、等待 BiometricPrompt 回调的自动硬件封装令牌（= 解锁代际）。
+     * 与 UI 的一次性待办 VaultUiState.autoHardwareWrapToken 分离：待办领取即清空，此字段用于提交时校验归属。
+     */
+    private var autoWrapInFlightToken: Long? = null
     private var logoutCleanupJob: Job? = null
     private val _safExportRequests = MutableSharedFlow<SafExportRequest>(extraBufferCapacity = 4)
     val safExportRequests: SharedFlow<SafExportRequest> = _safExportRequests.asSharedFlow()
@@ -337,7 +354,13 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     /** 登录/绑定/自动刷新成功后：先查询 /api/zk/status，再决定 legacy、迁移提示或零知识解锁。 */
     private suspend fun prepareVaultAfterLogin() {
-        _state.update { it.copy(loading = true, zkBusy = true, zkError = null, zkStatusError = null) }
+        autoWrapInFlightToken = null
+        _state.update {
+            it.copy(
+                loading = true, zkBusy = true, zkError = null, zkStatusError = null,
+                autoHardwareWrapToken = null, appLockHardwareUnlockInFlight = false,
+            )
+        }
         val status = try {
             withContext(Dispatchers.IO) { container.repository.fetchZkStatus() }
         } catch (e: ApiException) {
@@ -385,6 +408,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     private suspend fun applyZkStatus(status: ZkStatusResponse) {
+        autoWrapInFlightToken = null
         val active = status.zkEnabled || status.zkState.equals("active", ignoreCase = true)
         val migrating = !active && status.zkState.equals("migrating", ignoreCase = true)
         when {
@@ -397,7 +421,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                         loading = false, loadingMore = false, refreshing = false,
                         accounts = emptyList(), tags = emptyList(), totp = emptyMap(), revealed = emptyMap(),
                         offlineMode = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
-                        offlineHardwareWrap = wrap, offlineNotice = null,
+                        offlineHardwareWrap = wrap, autoHardwareWrapToken = null,
+                        appLockHardwareUnlockInFlight = false, offlineNotice = null,
                     )
                 }
             }
@@ -408,7 +433,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                         zkMode = ZkModeUi.Migrating, zkUnlocked = false, zkBusy = false, zkError = null, zkStatusError = null,
                         loading = false, loadingMore = false, refreshing = false,
                         accounts = emptyList(), tags = emptyList(), totp = emptyMap(), revealed = emptyMap(),
-                        offlineMode = false,
+                        offlineMode = false, autoHardwareWrapToken = null, appLockHardwareUnlockInFlight = false,
                     )
                 }
             }
@@ -417,6 +442,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                     it.copy(
                         zkMode = ZkModeUi.Legacy, zkUnlocked = false, zkBusy = false, zkError = null, zkStatusError = null,
                         offlineMode = false, offlineEnabled = false, offlineLastSyncAt = 0L, offlineHardwareWrap = false,
+                        autoHardwareWrapToken = null, appLockHardwareUnlockInFlight = false,
                     )
                 }
                 startTickerIfNeeded()
@@ -429,7 +455,12 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     fun retryZkStatus() {
         if (_state.value.zkBusy || _auth.value !is AuthState.LoggedIn) return
         viewModelScope.launch {
-            _state.update { it.copy(zkBusy = true, zkStatusError = null, zkError = null) }
+            _state.update {
+                it.copy(
+                    zkBusy = true, zkStatusError = null, zkError = null,
+                    appLockHardwareUnlockInFlight = false,
+                )
+            }
             prepareVaultAfterLogin()
         }
     }
@@ -447,10 +478,16 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
         val offline = current.offlineMode
         val generation = unlockGate.begin()
+        autoWrapInFlightToken = null
         // 新尝试立刻取得内存所有权：清掉前一次已取消但 IO 可能尚未返回的尝试留下的 VaultKey。
         zkUnlockJob?.cancel()
         container.repository.lockZk()
-        _state.update { it.copy(zkBusy = true, zkError = null) }
+        _state.update {
+            it.copy(
+                zkBusy = true, zkError = null, autoHardwareWrapToken = null,
+                appLockHardwareUnlockInFlight = false,
+            )
+        }
         zkUnlockJob = viewModelScope.launch {
             var savedAt = 0L
             try {
@@ -462,7 +499,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                         container.repository.unlockZkWithUserKey(userKey)
                     }
                 }
-                onZkUnlocked(outcome, savedAt, generation)
+                onZkUnlocked(outcome, savedAt, generation, unlockedWithUserKey = true)
             } catch (e: CancellationException) {
                 // 被 onStop / 新尝试 / 退出取消：IO 可能已装入 VaultKey，立即清零，绝不留在内存。
                 if (unlockGate.ownsCleanup(generation)) runCatching { container.repository.lockZk() }
@@ -488,7 +525,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     /** 仅当仍是当前解锁代际且处于登录态时才写回失败提示；后台/新尝试/退出后的迟到失败不得改 UI。 */
     private fun finishUnlockError(generation: Long, message: String) {
         if (unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn)) {
-            _state.update { it.copy(zkBusy = false, zkError = message) }
+            _state.update { it.copy(zkBusy = false, zkError = message, appLockHardwareUnlockInFlight = false) }
         } else if (unlockGate.ownsCleanup(generation)) {
             // 仍由本次尝试拥有内存但已不满足前台/登录/代际条件：清零残留 Key，不把失败提示写回已锁定的 UI。
             // 已被更新尝试取代则完全静默。
@@ -499,8 +536,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     /**
      * 生物识别/设备凭据回退：raw 是独立 Keystore 密钥通过 BiometricPrompt(CryptoObject) 解封出的
      * VaultKey（32 字节）；只用于本次解锁，随后立即清零，不进入任何 UI 状态。
+     * [viaAppLock]=true 表示由 MainActivity 应用锁单次硬件解封调用：异步装载（可能含网络回源）期间
+     * ZkGateDialog 只显示被动的「正在解锁保险箱」进度，不再露出第二道用户密钥输入。
      */
-    fun unlockZkWithVaultKey(raw: ByteArray) {
+    fun unlockZkWithVaultKey(raw: ByteArray, viaAppLock: Boolean = false) {
         val current = _state.value
         if (current.zkMode != ZkModeUi.Active || current.zkBusy) {
             raw.fill(0)
@@ -508,9 +547,17 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
         val offline = current.offlineMode
         val generation = unlockGate.begin()
+        autoWrapInFlightToken = null
         zkUnlockJob?.cancel()
         container.repository.lockZk()
-        _state.update { it.copy(zkBusy = true, zkError = null) }
+        // viaAppLock=true：应用锁的硬件解封成功回调已解除遮罩，异步装载期间让 ZkGateDialog 只显示被动进度，
+        // 不再露出第二道用户密钥输入框；任何失败/取消/锁库路径都会把该标记清回 false。
+        _state.update {
+            it.copy(
+                zkBusy = true, zkError = null, autoHardwareWrapToken = null,
+                appLockHardwareUnlockInFlight = viaAppLock,
+            )
+        }
         zkUnlockJob = viewModelScope.launch {
             var savedAt = 0L
             try {
@@ -522,7 +569,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                         container.repository.unlockZkWithVaultKey(raw)
                     }
                 }
-                onZkUnlocked(outcome, savedAt, generation)
+                onZkUnlocked(outcome, savedAt, generation, unlockedWithUserKey = false)
             } catch (e: CancellationException) {
                 if (unlockGate.ownsCleanup(generation)) runCatching { container.repository.lockZk() }
                 throw e
@@ -541,12 +588,17 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                     }
                     _state.update {
                         it.copy(
-                            zkBusy = false, offlineHardwareWrap = false,
+                            zkBusy = false, offlineHardwareWrap = false, appLockHardwareUnlockInFlight = false,
                             zkError = "本机生物识别封装的 VaultKey 未通过密钥包 keyCheck 校验或无法解密离线包，已清除硬件封装；请输入用户密钥解锁",
                         )
                     }
                 } else {
-                    _state.update { it.copy(zkBusy = false, zkError = "云端记录无法解密，请重新登录或检查服务器密钥包") }
+                    _state.update {
+                        it.copy(
+                            zkBusy = false, appLockHardwareUnlockInFlight = false,
+                            zkError = "云端记录无法解密，请重新登录或检查服务器密钥包",
+                        )
+                    }
                 }
             } catch (e: ApiException) {
                 finishUnlockError(
@@ -568,7 +620,12 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
      * 任一不满足（最典型：PBKDF2/下载/硬件解封在途时切后台）立即清零 VaultKey 与缓存并保持锁定，
      * 回前台后必须重新验证。readOfflineMeta 挂起恢复后再次校验同一条件。
      */
-    private suspend fun onZkUnlocked(outcome: ZkUnlockOutcome, savedAt: Long, generation: Long) {
+    private suspend fun onZkUnlocked(
+        outcome: ZkUnlockOutcome,
+        savedAt: Long,
+        generation: Long,
+        unlockedWithUserKey: Boolean,
+    ) {
         fun stillValid(): Boolean =
             unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn) &&
                 _state.value.zkMode == ZkModeUi.Active && !_state.value.zkUnlocked
@@ -583,6 +640,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                     totp = emptyMap(), revealed = emptyMap(), tickElapsedMs = 0L,
                     loading = false, loadingMore = false, hasMore = false, nextOffset = 0, totalFiltered = 0,
                     summaryTotal = 0, summaryWithTotp = 0, summaryUntagged = 0, tagCounts = emptyList(),
+                    autoHardwareWrapToken = null, appLockHardwareUnlockInFlight = false,
                 )
             }
         }
@@ -597,6 +655,16 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             return
         }
         val offlineFallback = outcome == ZkUnlockOutcome.OFFLINE_FALLBACK
+        // 首次用用户密钥在线解锁成功 + 已开启生物识别锁 + 尚无有效硬件封装 → 安排一次自动封装引导。
+        // 硬件解封路径（unlockedWithUserKey=false）、离线/离线回退、已有 wrap 或未开启生物识别锁一律不提议。
+        val offerAutoHardwareWrap = HardwareUnlockPolicy.shouldOfferAutoWrap(
+            zkMode = ZkModeUi.Active,
+            unlockedWithUserKey = unlockedWithUserKey,
+            offlineMode = offlineFallback || _state.value.offlineMode,
+            biometricLockEnabled = container.store.settings.value.biometricLock,
+            hasStoredWrap = wrap,
+            loggedIn = _auth.value is AuthState.LoggedIn,
+        )
         _state.update { old ->
             old.copy(
                 zkMode = ZkModeUi.Active, zkUnlocked = true, zkBusy = false, zkError = null, zkStatusError = null,
@@ -604,6 +672,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 offlineEnabled = meta.enabled || offlineFallback,
                 offlineLastSyncAt = if (offlineFallback) savedAt else meta.lastSyncAt,
                 offlineHardwareWrap = wrap,
+                autoHardwareWrapToken = if (offerAutoHardwareWrap) generation else null,
+                appLockHardwareUnlockInFlight = false,
                 offlineNotice = if (offlineFallback) "无法连接服务器，已切换为离线只读模式。上次同步：${formatDateTime(savedAt)}" else null,
                 tickElapsedMs = SystemClock.elapsedRealtime(),
                 revealed = emptyMap(), totp = emptyMap(),
@@ -613,8 +683,12 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         loadFirstPage(showLoading = true)
     }
 
-    /** 硬件封装失效（Keystore 密钥被永久失效/无法恢复/密文不匹配）时清除封装与别名，回退用户密钥。 */
-    fun discardOfflineHardwareWrap(message: String? = null) {
+    /**
+     * 硬件封装失效（Keystore 密钥被永久失效/无法恢复/密文不匹配）时清除封装与别名，回退用户密钥。
+     * [onDone] 在主线程收到清理并校验后的结果（true = 封装与别名均已确认清除），供应用锁回退在清理完成后
+     * 再进入 ZkGateDialog 手动输入；既有调用方不传该参数，行为不变。
+     */
+    fun discardOfflineHardwareWrap(message: String? = null, onDone: ((Boolean) -> Unit)? = null) {
         viewModelScope.launch {
             val cleared = withContext(Dispatchers.IO) {
                 runCatching {
@@ -629,6 +703,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                     it.copy(zkError = "本机硬件封装清除未完成，可能残留失效的密钥别名或封装记录；请再次尝试或检查系统设置。")
                 }
             }
+            onDone?.invoke(cleared)
         }
     }
 
@@ -642,6 +717,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         unlockGate.invalidate()
         zkUnlockJob?.cancel()
         zkUnlockJob = null
+        autoWrapInFlightToken = null
         stopTicker()
         container.repository.lockZk()
         pageGeneration++
@@ -655,7 +731,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 loading = false, loadingMore = false, hasMore = false, nextOffset = 0, totalFiltered = 0,
                 summaryTotal = 0, summaryWithTotp = 0, summaryUntagged = 0, tagCounts = emptyList(),
                 group = if (it.group is GroupFilter.Overview) it.group else GroupFilter.Overview,
-                searchQuery = "", searchExpanded = false,
+                searchQuery = "", searchExpanded = false, autoHardwareWrapToken = null,
+                appLockHardwareUnlockInFlight = false,
             )
         }
     }
@@ -665,6 +742,138 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     fun readOfflineKeyWrap(): Pair<String, String>? = container.repository.readOfflineKeyWrap()
 
     val offlineBaseUrl: String get() = container.store.baseUrl
+
+    /**
+     * UI 领取「用户密钥解锁后自动硬件封装」的一次性引导：领取即清空 VaultUiState.autoHardwareWrapToken，
+     * 保证同一 token 只发起一次 BiometricPrompt（取消/失败/切后台后不会自动循环重弹）。
+     *
+     * 只有令牌仍为当前解锁代际、待办未被清理、前台且未被应用锁遮挡、已登录、Active/已解锁/非离线、
+     * 已开启生物识别锁、尚无有效硬件封装且 origin 未变，才初始化 [OfflineKeyWrap.beginWrap] 并返回 Ready。
+     * 已存在 wrap 或任一条件不满足时静默跳过；不会触碰/覆盖已有有效封装。
+     */
+    fun beginAutoHardwareWrap(token: Long): AutoHardwareWrapStart {
+        val current = _state.value
+        val offerToken = current.autoHardwareWrapToken
+        if (offerToken == token) {
+            // 无论本次能否启动，待办只消费一次；旧 token 的迟到调用不得清除更新的待办。
+            _state.update { it.copy(autoHardwareWrapToken = null) }
+        }
+        val storedWrap = runCatching { container.repository.hasOfflineKeyWrap() }.getOrNull()
+            ?: return AutoHardwareWrapStart.Skipped
+        if (storedWrap) {
+            // 竞态：待办尚未领取时已经出现有效封装 → 不重复封装，只同步状态。
+            _state.update { it.copy(offlineHardwareWrap = true) }
+            return AutoHardwareWrapStart.Skipped
+        }
+        val allowed = HardwareUnlockPolicy.canStartAutoWrap(
+            token = token,
+            offerToken = offerToken,
+            currentGeneration = unlockGate.current(),
+            foreground = foreground,
+            appLocked = appLocked,
+            loggedIn = _auth.value is AuthState.LoggedIn,
+            zkMode = current.zkMode,
+            zkUnlocked = current.zkUnlocked,
+            offlineMode = current.offlineMode,
+            biometricLockEnabled = container.store.settings.value.biometricLock,
+            hasStoredWrap = storedWrap,
+        )
+        if (!allowed) return AutoHardwareWrapStart.Skipped
+        val baseUrl = container.store.baseUrl
+        val cipher = try {
+            OfflineKeyWrap.beginWrap(baseUrl)
+        } catch (_: Exception) {
+            return AutoHardwareWrapStart.Failed(
+                "无法初始化硬件封装密钥，未开启生物识别快捷解锁；可稍后在「下载与离线模式」中重试",
+            )
+        }
+        autoWrapInFlightToken = token
+        return AutoHardwareWrapStart.Ready(cipher, baseUrl)
+    }
+
+    /**
+     * 自动封装 BiometricPrompt(CryptoObject) 成功回调：先按纯策略复核令牌归属/当前代际/前台/未锁库/
+     * 已登录/Active 已解锁非离线/开启生物识别锁/尚无有效 wrap/服务器 origin 一致，全部通过才用同一个
+     * Cipher 实例完成 [OfflineKeyWrap.finishWrap]，再复用 [enableOfflinePackage] 持久化封装与离线快照。
+     *
+     * 任一条件不再成立（切后台、锁库、新解锁/新会话、退出、状态切换、已有 wrap）→ 直接丢弃本次结果，
+     * 只清理属于该 token 的 in-flight 标记，绝不改新状态、不把旧 key 标成功；返回 false。
+     */
+    fun completeAutoHardwareWrap(
+        token: Long,
+        resultCipher: javax.crypto.Cipher?,
+        expectedCipher: javax.crypto.Cipher,
+        baseUrl: String,
+    ): Boolean {
+        if (autoWrapInFlightToken != token) return false
+        val current = _state.value
+        // 读取失败按“已有封装”处理：宁可不覆盖，也不重复封装已有有效 wrap。
+        val storedWrap = runCatching { container.repository.hasOfflineKeyWrap() }.getOrDefault(true)
+        val allowed = HardwareUnlockPolicy.canCommitAutoWrap(
+            token = token,
+            inFlightToken = autoWrapInFlightToken,
+            currentGeneration = unlockGate.current(),
+            foreground = foreground,
+            appLocked = appLocked,
+            loggedIn = _auth.value is AuthState.LoggedIn,
+            zkMode = current.zkMode,
+            zkUnlocked = current.zkUnlocked,
+            offlineMode = current.offlineMode,
+            biometricLockEnabled = container.store.settings.value.biometricLock,
+            hasStoredWrap = storedWrap,
+            baseUrlMatches = baseUrl == container.store.baseUrl,
+        )
+        if (!allowed) {
+            if (autoWrapInFlightToken == token) autoWrapInFlightToken = null
+            return false
+        }
+        autoWrapInFlightToken = null
+        val result = container.repository.finishOfflineKeyWrap(resultCipher, expectedCipher)
+        return when (result) {
+            is OfflineKeyResult.Wrapped -> {
+                enableOfflinePackage(result.ivB64, result.ciphertextB64)
+                true
+            }
+            is OfflineKeyResult.Failure -> {
+                if (OfflineWrapPolicy.shouldClearStoredWrap(result.kind)) {
+                    discardOfflineHardwareWrap("硬件封装失败：${result.message}")
+                    emitToast("硬件封装失败：${result.message}")
+                } else {
+                    _state.update { it.copy(offlineNotice = "硬件封装失败：${result.message}，离线包未更新") }
+                    emitToast("硬件封装失败：${result.message}，可稍后重试")
+                }
+                false
+            }
+            else -> false
+        }
+    }
+
+    /**
+     * 自动封装引导未完成（用户取消、系统认证错误、无法发起或本机无可用认证器）：
+     * 只清理属于该 token 的待办/in-flight 标记并可选提示；绝不阻塞已解锁的保险箱或清空 VaultKey。
+     * 已切后台/换代/退出时静默，不向新状态写旧提示。
+     */
+    fun abortAutoHardwareWrap(token: Long, message: String? = null) {
+        if (autoWrapInFlightToken == token) autoWrapInFlightToken = null
+        val current = _state.value
+        if (current.autoHardwareWrapToken == token) {
+            _state.update { it.copy(autoHardwareWrapToken = null) }
+        }
+        if (message.isNullOrBlank()) return
+        val stillCurrent = unlockGate.isValid(token, foreground, appLocked, _auth.value is AuthState.LoggedIn) &&
+            current.zkMode == ZkModeUi.Active && current.zkUnlocked && !current.offlineMode
+        if (stillCurrent) emitToast(message)
+    }
+
+    /**
+     * 应用锁硬件解封临时失败（保留封装，可重试）时调用：把原因放到 ZkGateDialog 展示，
+     * 由用户手动输入用户密钥（或稍后再次尝试硬件解锁）。绝不在已解锁/已退出/新会话状态写回旧错误。
+     */
+    fun noteHardwareUnlockFallback(message: String) {
+        val current = _state.value
+        if (current.zkMode != ZkModeUi.Active || current.zkUnlocked) return
+        _state.update { it.copy(zkError = message) }
+    }
 
     /**
      * BiometricPrompt(CryptoObject) 成功回调里调用：校验 Cipher 实例并封装 VaultKey，成功后自动进入
@@ -1028,6 +1237,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         unlockGate.invalidate()
         zkUnlockJob?.cancel()
         zkUnlockJob = null
+        autoWrapInFlightToken = null
+        _state.update { it.copy(autoHardwareWrapToken = null, appLockHardwareUnlockInFlight = false) }
         container.exportAuthorizer.cancel()
         cancelPendingSafImport()
         pageGeneration++
@@ -1050,6 +1261,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         unlockGate.invalidate()
         zkUnlockJob?.cancel()
         zkUnlockJob = null
+        autoWrapInFlightToken = null
         stopTicker()
         pendingPairCode = null
         appLocked = false
@@ -1128,6 +1340,13 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             unlockGate.invalidate()
             zkUnlockJob?.cancel()
             zkUnlockJob = null
+            // 自动硬件封装待办/在途令牌同样随切后台立即作废：旧提示回调不得再提交或写入新状态。
+            autoWrapInFlightToken = null
+            if (_state.value.autoHardwareWrapToken != null || _state.value.appLockHardwareUnlockInFlight) {
+                _state.update {
+                    it.copy(autoHardwareWrapToken = null, appLockHardwareUnlockInFlight = false)
+                }
+            }
             // 已处于后台时的重复通知（如 onStart 且仍被应用锁遮挡）不是新的 onStop：
             // 不重复消耗 SAF 的一次性 picker onStop 容忍，也不重复清理由第一次已经清过的状态。
             if (!wasForeground) return
