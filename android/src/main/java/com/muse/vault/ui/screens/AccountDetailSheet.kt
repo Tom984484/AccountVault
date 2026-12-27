@@ -17,10 +17,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -77,6 +78,7 @@ fun AccountDetailSheet(
     val scope = rememberCoroutineScope()
     val secret = state.revealed[account.id]
     val totp = state.totp[account.id]?.resolve(state.tickElapsedMs)
+    var showSensitive by remember(account.id) { mutableStateOf(false) }
     var revealError by remember(account.id) { mutableStateOf<String?>(null) }
     var deleteError by remember(account.id) { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember(account.id) { mutableStateOf(false) }
@@ -84,7 +86,10 @@ fun AccountDetailSheet(
     val reveal = {
         revealError = null
         viewModel.revealSecret(account.id) { result ->
-            result.onFailure { revealError = it.message ?: "读取失败，请稍后重试" }
+            result.onFailure {
+                showSensitive = false
+                revealError = it.message ?: "读取失败，请稍后重试"
+            }
         }
     }
     val copySeed = {
@@ -136,8 +141,17 @@ fun AccountDetailSheet(
                         color = colors.textSecondary,
                     )
                 }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Outlined.Close, contentDescription = "关闭账号详情", tint = colors.textSecondary)
+                IconButton(
+                    onClick = {
+                        deleteError = null
+                        showDeleteConfirm = true
+                    },
+                ) {
+                    Icon(
+                        Icons.Outlined.Delete,
+                        contentDescription = "删除账号",
+                        tint = colors.danger,
+                    )
                 }
             }
 
@@ -152,6 +166,38 @@ fun AccountDetailSheet(
             if (deleteError != null) {
                 NoticeBox(text = deleteError.orEmpty())
                 Spacer(Modifier.height(12.dp))
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "密码与 2FA 种子",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = {
+                        if (showSensitive) {
+                            showSensitive = false
+                            viewModel.hideSecret(account.id)
+                        } else {
+                            showSensitive = true
+                            reveal()
+                        }
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (showSensitive) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(if (showSensitive) "隐藏" else "显示", color = colors.accent)
+                }
             }
 
             InfoRow("账号") {
@@ -207,22 +253,17 @@ fun AccountDetailSheet(
             InfoRow("密码") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = if (secret != null) secret.password.ifBlank { "—" } else "••••••••••••",
+                        text = if (showSensitive && secret != null) secret.password.ifBlank { "—" } else "••••••••••••",
                         style = MonoNumeric.copy(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
-                            letterSpacing = if (secret == null) 1.2.sp else 0.sp,
+                            letterSpacing = if (!showSensitive || secret == null) 1.2.sp else 0.sp,
                         ),
-                        color = if (secret != null) colors.textPrimary else colors.textSecondary,
+                        color = if (showSensitive && secret != null) colors.textPrimary else colors.textSecondary,
                         modifier = Modifier.weight(1f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (secret == null) {
-                        TextButton(onClick = reveal) {
-                            Text("显示", color = colors.accent)
-                        }
-                    }
                     IconButton(
                         onClick = { viewModel.copyPassword(account.id) },
                         modifier = Modifier.size(36.dp),
@@ -242,18 +283,13 @@ fun AccountDetailSheet(
                 if (account.hasTotp) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = if (secret != null) secret.totpSecret.ifBlank { "—" } else "••••••••••••••••",
+                            text = if (showSensitive && secret != null) secret.totpSecret.ifBlank { "—" } else "••••••••••••••••",
                             style = MonoNumeric.copy(fontSize = 13.sp, letterSpacing = 0.8.sp),
-                            color = if (secret != null) colors.textPrimary else colors.textSecondary,
+                            color = if (showSensitive && secret != null) colors.textPrimary else colors.textSecondary,
                             modifier = Modifier.weight(1f),
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (secret == null) {
-                            TextButton(onClick = reveal) {
-                                Text("显示", color = colors.accent)
-                            }
-                        }
                         IconButton(
                             onClick = { copySeed() },
                             modifier = Modifier.size(36.dp),
@@ -343,20 +379,15 @@ fun AccountDetailSheet(
                     Text("编辑")
                 }
                 OutlinedButton(
-                    onClick = {
-                        deleteError = null
-                        showDeleteConfirm = true
-                    },
+                    onClick = onDismiss,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp),
                     shape = RoundedCornerShape(13.dp),
-                    border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.5f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.danger),
+                    border = BorderStroke(1.dp, colors.border),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.textSecondary),
                 ) {
-                    Icon(Icons.Outlined.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(7.dp))
-                    Text("删除")
+                    Text("取消")
                 }
             }
         }

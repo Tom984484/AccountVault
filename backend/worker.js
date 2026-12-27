@@ -642,6 +642,7 @@ async function initSchema(db, env) {
   // 8. 旧明文表迁移 / 清理（幂等）
   if (env && env.ENCRYPTION_KEY) {
     await migrateLegacyPlaintextTables(db, env);
+    await cleanupReservedInternalTags(db, env).catch(() => {});
   }
 }
 
@@ -733,6 +734,74 @@ async function migrateLegacyPlaintextTables(db, env) {
 
   await db
     .prepare("INSERT INTO vault_meta (key, payload, updated_at) VALUES ('storage_v2_migrated', '1', 0) ON CONFLICT(key) DO NOTHING")
+    .run();
+}
+
+/**
+ * 一次性清理历史误写入的内部保留标签（尤其 __OVERVIEW__）：
+ * 从账号密文与自定义标签列表中移除，避免网页端点击该标签被当作保留 scope 跳回总览。
+ * 使用 vault_meta 标记保证只执行一次；读取时 normalizeTags 也同步过滤，双层兜底。
+ */
+async function cleanupReservedInternalTags(db, env) {
+  const done = await db
+    .prepare("SELECT key FROM vault_meta WHERE key = 'internal_tag_cleanup_v1'")
+    .first();
+  if (done) return;
+
+  const res = await db
+    .prepare('SELECT id, payload, created_at, updated_at, version FROM muse_accounts')
+    .all();
+  const stmts = [];
+  for (const row of res?.results || []) {
+    try {
+      const dec = await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
+      const data = dec.data || {};
+      const originalTags = Array.isArray(data.tags) ? data.tags : [];
+      const hadReserved = originalTags.some(
+        (t) => typeof t === 'string' && INTERNAL_TAG_SENTINELS.has(t.trim().toLowerCase())
+      );
+      if (!hadReserved) continue;
+      const next = {
+        ...data,
+        tags: normalizeTags(originalTags),
+        created_at: typeof data.created_at === 'number' ? data.created_at : row.created_at,
+        updated_at: typeof data.updated_at === 'number' ? data.updated_at : row.updated_at,
+      };
+      const payload = await encryptRecordV2(row.id, next, env.ENCRYPTION_KEY);
+      stmts.push(
+        updateRawAccountStmt(db, {
+          id: row.id,
+          payload,
+          expectedVersion: Number(row.version) || 1,
+        })
+      );
+    } catch {
+      // 解不开的记录原样保留，交由正常列表的 broken 处理
+    }
+  }
+  if (stmts.length > 0) await db.batch(stmts);
+
+  const tagsRow = await getVaultMeta(db, TAGS_META_KEY);
+  if (tagsRow) {
+    try {
+      const dec = await decryptRecord(
+        TAGS_META_AAD_ID,
+        tagsRow.payload,
+        env.ENCRYPTION_KEY,
+        env.ENCRYPTION_KEY_OLD
+      );
+      const original = Array.isArray(dec.data?.tags) ? dec.data.tags : [];
+      const hadReserved = original.some(
+        (t) => typeof t === 'string' && INTERNAL_TAG_SENTINELS.has(t.trim().toLowerCase())
+      );
+      if (hadReserved) await saveCustomTags(env, normalizeTags(original));
+    } catch {
+      // 标签元数据损坏时保持原样
+    }
+  }
+
+  await db
+    .prepare("INSERT INTO vault_meta (key, payload, updated_at) VALUES ('internal_tag_cleanup_v1', '1', 0) ON CONFLICT(key) DO NOTHING")
     .run();
 }
 
@@ -2720,6 +2789,8 @@ const MAX_TAGS_PER_ACCOUNT = 20;
 const MAX_BATCH_IMPORT_LINES = 500;
 const TAGS_META_KEY = 'custom_tags';
 const TAGS_META_AAD_ID = 'vault-meta-custom-tags';
+// 仅用于内部筛选的保留标签，绝不应写入账号或自定义标签
+const INTERNAL_TAG_SENTINELS = new Set(['__overview__', '__all__', '__untagged__']);
 
 function isValidRecordId(id) {
   return typeof id === 'string' && RECORD_ID_REGEX.test(id);
@@ -2734,6 +2805,7 @@ function normalizeTags(rawTags) {
     const trimmed = item.trim().slice(0, MAX_TAG_LEN);
     if (!trimmed) continue;
     if (trimmed === '未分组' || trimmed === '全部账号') continue;
+    if (INTERNAL_TAG_SENTINELS.has(trimmed.toLowerCase())) continue;
     const key = trimmed.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -4768,6 +4840,11 @@ details.advanced .grid-3{padding-bottom:10px}
   border:1px solid var(--border);border-radius:12px;background:#ffffff;
 }
 .login-qr-img{width:220px;height:220px;display:block;border-radius:4px;image-rendering:pixelated}
+.login-qr-placeholder{
+  width:220px;height:220px;display:grid;place-items:center;
+  color:var(--accent);background:var(--surface-2);border-radius:10px;
+}
+.login-qr-placeholder svg{opacity:.78}
 .login-qr-frame.is-expired .login-qr-img{opacity:.22;filter:grayscale(1)}
 .login-qr-status{font-size:13px;color:var(--text-2);text-align:center;line-height:1.55;margin-bottom:4px}
 .login-qr-countdown{
@@ -4928,9 +5005,23 @@ details.advanced .grid-3{padding-bottom:10px}
       <div id="loginQrPane" class="hidden" role="tabpanel" aria-labelledby="loginTabQr">
         <div id="loginQrError" class="notice danger hidden" role="alert"></div>
         <div id="loginQrFrame" class="login-qr-frame">
-          <img id="loginQrImg" class="login-qr-img" alt="手机扫码登录二维码" width="220" height="220" />
+          <div id="loginQrPlaceholder" class="login-qr-placeholder" aria-hidden="true">
+            <svg viewBox="0 0 96 96" width="92" height="92" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="10" y="10" width="29" height="29" rx="5" stroke="currentColor" stroke-width="6"/>
+              <rect x="20" y="20" width="9" height="9" rx="2" fill="currentColor"/>
+              <rect x="57" y="10" width="29" height="29" rx="5" stroke="currentColor" stroke-width="6"/>
+              <rect x="67" y="20" width="9" height="9" rx="2" fill="currentColor"/>
+              <rect x="10" y="57" width="29" height="29" rx="5" stroke="currentColor" stroke-width="6"/>
+              <rect x="20" y="67" width="9" height="9" rx="2" fill="currentColor"/>
+              <rect x="51" y="51" width="10" height="10" rx="2.5" fill="currentColor"/>
+              <rect x="70" y="54" width="12" height="7" rx="3" fill="currentColor"/>
+              <rect x="56" y="70" width="8" height="12" rx="3" fill="currentColor"/>
+              <rect x="73" y="73" width="10" height="4" rx="2" fill="currentColor"/>
+            </svg>
+          </div>
+          <img id="loginQrImg" class="login-qr-img hidden" alt="手机扫码登录二维码" width="220" height="220" />
         </div>
-        <p id="loginQrStatus" class="login-qr-status" aria-live="polite">正在生成登录二维码…</p>
+        <p id="loginQrStatus" class="login-qr-status" aria-live="polite">登录已退出，请重新扫码</p>
         <p id="loginQrCountdown" class="login-qr-countdown" aria-live="polite"></p>
         <p class="hint">打开已登录的「账号保险箱」App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
         <button id="loginQrRefreshBtn" class="btn block mt-10" type="button">刷新二维码</button>
@@ -5272,14 +5363,14 @@ details.advanced .grid-3{padding-bottom:10px}
           </select>
         </div>
         <div class="block">
-          <label class="label" for="settingClipboardSeconds">复制密码 / 验证码后清空剪贴板</label>
+          <label class="label" for="settingClipboardSeconds">复制账号数据后尝试清除剪贴板（尽力而为）</label>
           <select id="settingClipboardSeconds" class="select">
-            <option value="15">15 秒后</option>
-            <option value="30">30 秒后</option>
-            <option value="60">60 秒后</option>
-            <option value="0">不清空</option>
+            <option value="15">15 秒后尝试</option>
+            <option value="30">30 秒后尝试</option>
+            <option value="60">60 秒后尝试</option>
+            <option value="0">不清除</option>
           </select>
-          <p class="hint">只有剪贴板里还是你刚复制的那份内容时才会清空，不会动你之后复制的东西。</p>
+          <p class="hint">只是尽力而为，并不保证 100% 清除：部分浏览器会限制后台读写的剪贴板，用完后仍建议自行清理剪贴板。选择「不清除」时不会尝试清除，也不会弹出清除提示。</p>
         </div>
         <div class="block">
           <span class="label">绑定手机</span>
@@ -7689,6 +7780,7 @@ const PAGE_SIZES = [15, 50, 100];
 const DEFAULT_PAGE_SIZE = 15;
 const SNAPSHOT_KEY = 'vault_snapshot_v1';
 const SNAPSHOT_TTL_MS = 5 * 60 * 1000;
+const LOGIN_METHOD_KEY = 'vault_login_method_v1';
 const TOTP_WINDOWS = 4;
 const PREF_KEY = 'vault_ui_prefs_v4';
 const PRESET_PLATFORMS = ['Google', 'GitHub', 'X', 'Discord', 'TikTok', 'PayPal', 'OpenAI', 'Apple', 'Microsoft', 'Telegram'];
@@ -7727,6 +7819,7 @@ const state = {
   lastCopiedValue: null,
   pairPhoneTimer: null,
   pairPhoneExpiresAt: 0,
+  loginMethod: '',
   qrLogin: {
     active: false,
     qrToken: '',
@@ -7748,7 +7841,23 @@ const state = {
   },
 };
 
+try {
+  state.loginMethod = sessionStorage.getItem(LOGIN_METHOD_KEY) || '';
+} catch {
+  state.loginMethod = '';
+}
+
 const $ = (id) => document.getElementById(id);
+
+function setLoginMethod(method) {
+  state.loginMethod = method;
+  try {
+    if (method) sessionStorage.setItem(LOGIN_METHOD_KEY, method);
+    else sessionStorage.removeItem(LOGIN_METHOD_KEY);
+  } catch {
+    // sessionStorage 不可用时仅保留在内存
+  }
+}
 
 /* ---------- 图标 ---------- */
 const ICONS = {
@@ -8126,7 +8235,7 @@ async function copyText(text, label, sensitive = false, btn = null) {
   flashCopied(btn);
   const sec = state.prefs.clipboardSeconds;
   if (sensitive && sec > 0) {
-    toast((label || '内容') + '已复制，' + sec + ' 秒后自动清空剪贴板');
+    toast((label || '内容') + '已复制，将在 ' + sec + ' 秒后尝试清除剪贴板（尽力而为）');
     scheduleClipboardClear(text, sec);
   } else {
     toast((label || '内容') + '已复制');
@@ -8140,20 +8249,36 @@ function scheduleClipboardClear(expected, seconds) {
     state.clipboardTimer = null;
     const target = state.lastCopiedValue;
     state.lastCopiedValue = null;
-    if (!target) return;
-    if (!navigator.clipboard || !navigator.clipboard.readText || !navigator.clipboard.writeText) {
-      toast('这个浏览器不支持自动清空剪贴板，用完记得手动清');
-      return;
-    }
+    if (!target || state.prefs.clipboardSeconds <= 0) return;
     try {
-      const current = await navigator.clipboard.readText();
-      if (current === target) {
+      let stillOwned = true;
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        try {
+          const current = await navigator.clipboard.readText();
+          if (current && current !== target) stillOwned = false;
+        } catch {
+          // 浏览器可能禁止读取；仍继续尽力尝试写入空内容
+        }
+      }
+      if (!stillOwned) {
+        toast('剪切板内容已变化，未覆盖新内容');
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText('');
-        toast('剪贴板已清空');
+      } else {
+        const ta = el('textarea', 'offscreen');
+        ta.value = '';
+        ta.setAttribute('readonly', 'true');
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
       }
     } catch {
-      toast('浏览器不允许自动清空剪贴板，用完记得手动清');
+      // 已尽力发起清除尝试，但浏览器可能静默拒绝
     }
+    toast('已对剪切板内复制的账号数据执行清除');
   }, seconds * 1000);
 }
 
@@ -8197,6 +8322,8 @@ function wipeSensitiveState() {
 
 async function lockVault(message) {
   const hadCsrf = state.csrfToken;
+  const wasQrLogin = state.loginMethod === 'qr';
+  const sessionExpired = typeof message === 'string' && message.includes('登录状态已失效');
   state.authenticated = false;
   state.csrfToken = '';
   wipeSensitiveState();
@@ -8207,7 +8334,8 @@ async function lockVault(message) {
     fetch('/api/logout', { method: 'POST', headers: { 'X-CSRF-Token': hadCsrf } }).catch(() => {});
   }
   if (message) toast(message);
-  $('adminPassword').focus();
+  showLogin(sessionExpired && wasQrLogin);
+  if (!(sessionExpired && wasQrLogin)) $('adminPassword').focus();
 }
 
 function touchActivity() {
@@ -8452,11 +8580,12 @@ function applyAccountsPayload(data) {
   saveSnapshot();
 }
 
-function showLogin() {
-  switchLoginTab('password');
+function showLogin(preferQrExpired = false) {
+  if (preferQrExpired) showQrSessionExpired();
+  else switchLoginTab('password');
   $('vaultView').classList.add('hidden');
   $('loginView').classList.remove('hidden');
-  $('adminPassword').focus();
+  if (!preferQrExpired) $('adminPassword').focus();
 }
 
 function showVault() {
@@ -8834,8 +8963,12 @@ function renderOverview() {
   // 运行状态主卡
   const hero = el('section', 'ov-card ov-hero');
   const heroTop = el('div', 'ov-hero-top');
+  const totpPercent = total > 0 ? Math.round((withTotp / total) * 100) : 0;
   const gauge = el('div', 'ov-gauge' + (total === 0 ? ' is-empty' : ''));
-  gauge.appendChild(el('span', '', total === 0 ? '—' : '100%'));
+  gauge.appendChild(el('span', '', total === 0 ? '—' : totpPercent + '%'));
+  if (total > 0) {
+    gauge.style.background = 'conic-gradient(var(--accent) 0 ' + totpPercent + '%, var(--surface-3) ' + totpPercent + '% 100%)';
+  }
   const heroBody = el('div');
   const live = el('div', 'ov-live');
   live.append(el('i'), el('span', '', '运行状态'));
@@ -9484,7 +9617,7 @@ function openAccountModal(item = null) {
   state.modalTags = new Set();
   if (item && Array.isArray(item.tags)) {
     for (const t of item.tags) state.modalTags.add(t);
-  } else if (!item && state.scope !== '__ALL__' && state.scope !== '__UNTAGGED__') {
+  } else if (!item && state.scope !== '__ALL__' && state.scope !== '__UNTAGGED__' && state.scope !== '__OVERVIEW__') {
     state.modalTags.add(state.scope);
   }
   renderTagPicker('modalTagPicker', state.modalTags);
@@ -9919,6 +10052,7 @@ $('loginForm').addEventListener('submit', async (e) => {
     $('adminPassword').value = '';
     state.csrfToken = res.csrfToken || '';
     syncClock(res.serverNow);
+    setLoginMethod('password');
     enterVault();
     toast('已解锁');
   } catch (err) {
@@ -10202,7 +10336,13 @@ $('closeSettingsBtn').addEventListener('click', () => hideModal('settingsModal')
 $('saveSettingsBtn').addEventListener('click', () => {
   state.prefs.idleMinutes = Number($('settingIdleMinutes').value);
   state.prefs.hiddenLock = $('settingHiddenLock').value;
-  state.prefs.clipboardSeconds = Number($('settingClipboardSeconds').value);
+  const nextClipboardSeconds = Number($('settingClipboardSeconds').value);
+  state.prefs.clipboardSeconds = nextClipboardSeconds;
+  if (nextClipboardSeconds <= 0) {
+    if (state.clipboardTimer) clearTimeout(state.clipboardTimer);
+    state.clipboardTimer = null;
+    state.lastCopiedValue = null;
+  }
   savePrefs();
   touchActivity();
   hideModal('settingsModal');
@@ -10310,6 +10450,31 @@ function renderQrToImage(imgEl, text) {
   qr.make();
   const svg = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
   imgEl.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  imgEl.classList.remove('hidden');
+  $('loginQrPlaceholder').classList.add('hidden');
+  $('loginQrFrame').classList.remove('is-expired');
+}
+
+function showQrPlaceholder() {
+  const img = $('loginQrImg');
+  img.classList.add('hidden');
+  img.removeAttribute('src');
+  $('loginQrPlaceholder').classList.remove('hidden');
+  $('loginQrFrame').classList.remove('is-expired');
+}
+
+function showQrSessionExpired() {
+  stopQrLoginFlow(false);
+  $('loginTabPassword').setAttribute('aria-selected', 'false');
+  $('loginTabQr').setAttribute('aria-selected', 'true');
+  $('loginPasswordPane').classList.add('hidden');
+  $('loginQrPane').classList.remove('hidden');
+  $('loginError').classList.add('hidden');
+  $('loginQrError').classList.add('hidden');
+  showQrPlaceholder();
+  $('loginQrStatus').textContent = '登录已退出，请重新扫码';
+  $('loginQrCountdown').textContent = '';
+  $('loginQrRefreshBtn').disabled = false;
 }
 
 function stopQrLoginFlow(clearUi) {
@@ -10323,9 +10488,8 @@ function stopQrLoginFlow(clearUi) {
   q.pollSecret = '';
   q.expiresAt = 0;
   if (clearUi) {
-    $('loginQrImg').removeAttribute('src');
-    $('loginQrFrame').classList.remove('is-expired');
-    $('loginQrStatus').textContent = '正在生成登录二维码…';
+    showQrPlaceholder();
+    $('loginQrStatus').textContent = '登录已退出，请重新扫码';
     $('loginQrCountdown').textContent = '';
     $('loginQrError').classList.add('hidden');
     $('loginQrRefreshBtn').disabled = false;
@@ -10382,6 +10546,7 @@ async function pollQrLoginOnce() {
       stopQrLoginFlow(true);
       state.csrfToken = csrf;
       syncClock(res.serverNow);
+      setLoginMethod('qr');
       enterVault();
       toast('手机扫码登录成功');
       return;

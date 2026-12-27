@@ -57,6 +57,7 @@ import com.muse.vault.core.GroupFilter
 import com.muse.vault.core.VaultUiState
 import com.muse.vault.ui.theme.LocalMuseColors
 import com.muse.vault.ui.theme.MonoNumeric
+import kotlin.math.roundToInt
 
 /**
  * 账号总览：登录后的默认落地页。
@@ -75,6 +76,8 @@ fun OverviewContent(
     val total = state.summaryTotal
     val withTotp = state.summaryWithTotp
     val untagged = state.summaryUntagged
+    val totpRatio = if (total > 0) withTotp.toFloat() / total.toFloat() else 0f
+    val totpPercent = (totpRatio * 100f).roundToInt()
     val recent = state.accounts.take(6)
     val distribution = state.tags
         .map { tag -> tag to (state.tagCounts.firstOrNull { it.name.equals(tag, ignoreCase = true) }?.count ?: 0) }
@@ -90,7 +93,8 @@ fun OverviewContent(
             OverviewHeroCard(
                 total = total,
                 withTotp = withTotp,
-                tagCount = state.tags.size,
+                totpRatio = totpRatio,
+                totpPercent = totpPercent,
                 onAddAccount = onAddAccount,
                 onOpenTags = onOpenTags,
             )
@@ -269,7 +273,8 @@ private fun OverviewCard(
 private fun OverviewHeroCard(
     total: Int,
     withTotp: Int,
-    tagCount: Int,
+    totpRatio: Float,
+    totpPercent: Int,
     onAddAccount: () -> Unit,
     onOpenTags: () -> Unit,
 ) {
@@ -305,11 +310,11 @@ private fun OverviewHeroCard(
                         size = arcSize,
                         style = Stroke(width = stroke, cap = StrokeCap.Round),
                     )
-                    if (total > 0) {
+                    if (total > 0 && totpRatio > 0f) {
                         drawArc(
                             color = colors.accent,
                             startAngle = -90f,
-                            sweepAngle = 360f,
+                            sweepAngle = 360f * totpRatio.coerceIn(0f, 1f),
                             useCenter = false,
                             topLeft = Offset(inset, inset),
                             size = arcSize,
@@ -318,7 +323,7 @@ private fun OverviewHeroCard(
                     }
                 }
                 Text(
-                    text = if (total == 0) "—" else "100%",
+                    text = if (total == 0) "—" else "$totpPercent%",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = colors.accent,
                 )
@@ -353,7 +358,7 @@ private fun OverviewHeroCard(
                     text = if (total == 0) {
                         "新增账号时可顺手创建标签，数据只加密保存在你的 Worker"
                     } else {
-                        "$withTotp / $total 个账号已启用实时 2FA · $tagCount 个标签"
+                        "$withTotp / $total 个账号已启用实时 2FA"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,

@@ -78,6 +78,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     private var bootstrapJob: Job? = null
     private var searchJob: Job? = null
     private var pageGeneration: Int = 0
+    private var groupBeforeSearch: GroupFilter? = null
 
     init {
         viewModelScope.launch {
@@ -337,6 +338,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     fun selectGroup(group: GroupFilter) {
         if (_state.value.group == group && _state.value.searchQuery.isBlank()) return
+        groupBeforeSearch = null
         pageGeneration++
         _state.update {
             it.copy(
@@ -367,6 +369,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             closeSearch()
             return
         }
+        groupBeforeSearch = _state.value.group
         pageGeneration++
         _state.update {
             it.copy(
@@ -381,9 +384,19 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     fun closeSearch() {
         if (!_state.value.searchExpanded && _state.value.searchQuery.isBlank()) return
+        val restoreGroup = groupBeforeSearch ?: _state.value.group
+        groupBeforeSearch = null
         pageGeneration++
         searchJob?.cancel()
-        _state.update { it.copy(searchExpanded = false, searchQuery = "", accounts = emptyList(), hasMore = false) }
+        _state.update {
+            it.copy(
+                group = restoreGroup,
+                searchExpanded = false,
+                searchQuery = "",
+                accounts = emptyList(),
+                hasMore = false,
+            )
+        }
         viewModelScope.launch { loadFirstPage(showLoading = true) }
     }
 
@@ -403,7 +416,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     fun setTheme(theme: AppTheme) = container.store.setTheme(theme)
     fun setBiometricLock(enabled: Boolean) = container.store.setBiometricLock(enabled)
     fun setBlockScreenshots(enabled: Boolean) = container.store.setBlockScreenshots(enabled)
-    fun setClipboardClearSeconds(seconds: Int) = container.store.setClipboardClearSeconds(seconds)
+    fun setClipboardClearSeconds(seconds: Int) {
+        container.store.setClipboardClearSeconds(seconds)
+        if (seconds <= 0) container.clipboard.cancelPendingClear()
+    }
 
     fun visibleAccounts(): List<AccountMeta> {
         // 分页由服务端完成筛选/排序；这里只返回已加载的当前页，界面绝不一次性持有全量账号。
@@ -672,8 +688,12 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     fun copyText(label: String, text: String, successMessage: String) {
         val seconds = container.store.settings.value.clipboardClearSeconds
-        container.clipboard.copy(label, text, seconds)
-        val suffix = if (seconds > 0) "，$seconds 秒后自动清空" else ""
+        container.clipboard.copy(label, text, seconds) {
+            if (_auth.value is AuthState.LoggedIn) {
+                emitToast("已对剪切板内复制的账号数据执行清除")
+            }
+        }
+        val suffix = if (seconds > 0) "，将在 $seconds 秒后尝试清除剪贴板（尽力而为）" else ""
         emitToast(successMessage + suffix)
     }
 

@@ -45,9 +45,23 @@
       <div id="loginQrPane" class="hidden" role="tabpanel" aria-labelledby="loginTabQr">
         <div id="loginQrError" class="notice danger hidden" role="alert"></div>
         <div id="loginQrFrame" class="login-qr-frame">
-          <img id="loginQrImg" class="login-qr-img" alt="手机扫码登录二维码" width="220" height="220" />
+          <div id="loginQrPlaceholder" class="login-qr-placeholder" aria-hidden="true">
+            <svg viewBox="0 0 96 96" width="92" height="92" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="10" y="10" width="29" height="29" rx="5" stroke="currentColor" stroke-width="6"/>
+              <rect x="20" y="20" width="9" height="9" rx="2" fill="currentColor"/>
+              <rect x="57" y="10" width="29" height="29" rx="5" stroke="currentColor" stroke-width="6"/>
+              <rect x="67" y="20" width="9" height="9" rx="2" fill="currentColor"/>
+              <rect x="10" y="57" width="29" height="29" rx="5" stroke="currentColor" stroke-width="6"/>
+              <rect x="20" y="67" width="9" height="9" rx="2" fill="currentColor"/>
+              <rect x="51" y="51" width="10" height="10" rx="2.5" fill="currentColor"/>
+              <rect x="70" y="54" width="12" height="7" rx="3" fill="currentColor"/>
+              <rect x="56" y="70" width="8" height="12" rx="3" fill="currentColor"/>
+              <rect x="73" y="73" width="10" height="4" rx="2" fill="currentColor"/>
+            </svg>
+          </div>
+          <img id="loginQrImg" class="login-qr-img hidden" alt="手机扫码登录二维码" width="220" height="220" />
         </div>
-        <p id="loginQrStatus" class="login-qr-status" aria-live="polite">正在生成登录二维码…</p>
+        <p id="loginQrStatus" class="login-qr-status" aria-live="polite">登录已退出，请重新扫码</p>
         <p id="loginQrCountdown" class="login-qr-countdown" aria-live="polite"></p>
         <p class="hint">打开已登录的「账号保险箱」App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
         <button id="loginQrRefreshBtn" class="btn block mt-10" type="button">刷新二维码</button>
@@ -389,14 +403,14 @@
           </select>
         </div>
         <div class="block">
-          <label class="label" for="settingClipboardSeconds">复制密码 / 验证码后清空剪贴板</label>
+          <label class="label" for="settingClipboardSeconds">复制账号数据后尝试清除剪贴板（尽力而为）</label>
           <select id="settingClipboardSeconds" class="select">
-            <option value="15">15 秒后</option>
-            <option value="30">30 秒后</option>
-            <option value="60">60 秒后</option>
-            <option value="0">不清空</option>
+            <option value="15">15 秒后尝试</option>
+            <option value="30">30 秒后尝试</option>
+            <option value="60">60 秒后尝试</option>
+            <option value="0">不清除</option>
           </select>
-          <p class="hint">只有剪贴板里还是你刚复制的那份内容时才会清空，不会动你之后复制的东西。</p>
+          <p class="hint">只是尽力而为，并不保证 100% 清除：部分浏览器会限制后台读写的剪贴板，用完后仍建议自行清理剪贴板。选择「不清除」时不会尝试清除，也不会弹出清除提示。</p>
         </div>
         <div class="block">
           <span class="label">绑定手机</span>

@@ -1,5 +1,6 @@
 package com.muse.vault.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -100,6 +101,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
     var selectedAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var showEditor by remember { mutableStateOf(false) }
     var editingAccount by remember { mutableStateOf<AccountMeta?>(null) }
+    var returnToDetailAfterEdit by remember { mutableStateOf(false) }
     var showTags by remember { mutableStateOf(false) }
     var showAppearance by remember { mutableStateOf(false) }
     var showSecurity by remember { mutableStateOf(false) }
@@ -151,6 +153,40 @@ fun VaultScreen(viewModel: VaultViewModel) {
         scope.launch {
             drawerState.close()
             action()
+        }
+    }
+
+    val canNavigateBack = selectedAccountId != null ||
+        showEditor || showTags || showAppearance || showSecurity || showBackup ||
+        showTextTransfer || showLogoutConfirm || pendingWebLogin != null ||
+        drawerState.isOpen || state.searchExpanded || state.group !is GroupFilter.Overview
+
+    // 系统侧边返回 / 返回键：逐级关闭弹层、详情、搜索与分组，回到「账号总览」后再按一次才退出 App。
+    BackHandler(enabled = canNavigateBack) {
+        when {
+            showLogoutConfirm -> showLogoutConfirm = false
+            pendingWebLogin != null -> pendingWebLogin = null
+            selectedAccountId != null -> {
+                val id = selectedAccountId
+                if (id != null) viewModel.hideSecret(id)
+                selectedAccountId = null
+            }
+            showEditor -> {
+                val backToDetail = returnToDetailAfterEdit
+                val previousId = editingAccount?.id
+                showEditor = false
+                editingAccount = null
+                returnToDetailAfterEdit = false
+                if (backToDetail && previousId != null) selectedAccountId = previousId
+            }
+            showTags -> showTags = false
+            showAppearance -> showAppearance = false
+            showSecurity -> showSecurity = false
+            showBackup -> showBackup = false
+            showTextTransfer -> showTextTransfer = false
+            drawerState.isOpen -> scope.launch { drawerState.close() }
+            state.searchExpanded -> viewModel.closeSearch()
+            state.group !is GroupFilter.Overview -> viewModel.selectGroup(GroupFilter.Overview)
         }
     }
 
@@ -350,6 +386,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
                 FloatingActionButton(
                     onClick = {
                         editingAccount = null
+                        returnToDetailAfterEdit = false
                         showEditor = true
                     },
                     containerColor = colors.accent,
@@ -377,6 +414,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                 state = state,
                                 onAddAccount = {
                                     editingAccount = null
+                                    returnToDetailAfterEdit = false
                                     showEditor = true
                                 },
                                 onOpenTags = { showTags = true },
@@ -460,7 +498,8 @@ fun VaultScreen(viewModel: VaultViewModel) {
             onEdit = {
                 viewModel.hideSecret(selectedAccount.id)
                 selectedAccountId = null
-                            editingAccount = selectedAccount
+                editingAccount = selectedAccount
+                returnToDetailAfterEdit = true
                 showEditor = true
             },
             onDeleted = {
@@ -475,8 +514,19 @@ fun VaultScreen(viewModel: VaultViewModel) {
             viewModel = viewModel,
             editing = editingAccount,
             initialTags = if (editingAccount == null) viewModel.suggestedTagsForNewAccount() else emptyList(),
-            onDismiss = { showEditor = false },
-            onSaved = { showEditor = false },
+            onDismiss = {
+                val backToDetail = returnToDetailAfterEdit
+                val previousId = editingAccount?.id
+                showEditor = false
+                editingAccount = null
+                returnToDetailAfterEdit = false
+                if (backToDetail && previousId != null) selectedAccountId = previousId
+            },
+            onSaved = {
+                showEditor = false
+                editingAccount = null
+                returnToDetailAfterEdit = false
+            },
         )
     }
 

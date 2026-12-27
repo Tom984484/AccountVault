@@ -145,10 +145,10 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             Spacer(Modifier.height(18.dp))
             MuseDivider()
             Spacer(Modifier.height(16.dp))
-            SectionLabel("剪贴板自动清空")
+            SectionLabel("剪贴板清除（尽力而为）")
             Spacer(Modifier.height(4.dp))
             Text(
-                "复制密码、验证码或导出文本后，到期会先核对剪贴板仍是本次内容，再执行清空；若已被其他内容覆盖则不会动它。",
+                "复制账号数据后，会在到期时尽力尝试清除剪贴板。受系统权限与后台限制影响，不能保证 100% 成功；用完后仍建议自行清理剪贴板。「关闭」时不会尝试清除，也不会弹出清除提示。",
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.textSecondary,
             )

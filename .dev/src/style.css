@@ -647,6 +647,11 @@ details.advanced .grid-3{padding-bottom:10px}
   border:1px solid var(--border);border-radius:12px;background:#ffffff;
 }
 .login-qr-img{width:220px;height:220px;display:block;border-radius:4px;image-rendering:pixelated}
+.login-qr-placeholder{
+  width:220px;height:220px;display:grid;place-items:center;
+  color:var(--accent);background:var(--surface-2);border-radius:10px;
+}
+.login-qr-placeholder svg{opacity:.78}
 .login-qr-frame.is-expired .login-qr-img{opacity:.22;filter:grayscale(1)}
 .login-qr-status{font-size:13px;color:var(--text-2);text-align:center;line-height:1.55;margin-bottom:4px}
 .login-qr-countdown{
