@@ -36,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,16 +47,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.muse.vault.core.BatchImportResponse
+import com.muse.vault.core.BoundedTextResult
 import com.muse.vault.core.GroupFilter
+import com.muse.vault.core.MAX_SENSITIVE_TEXT_BYTES
 import com.muse.vault.core.fileDateStamp
+import com.muse.vault.core.readBoundedUtf8Text
 import com.muse.vault.ui.VaultViewModel
 import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.components.MusePasswordField
 import com.muse.vault.ui.components.MuseTextField
 import com.muse.vault.ui.components.NoticeBox
+import com.muse.vault.ui.components.OnAppStopped
+import com.muse.vault.ui.components.OneShotPayload
 import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 import com.muse.vault.ui.theme.MonoNumeric
@@ -63,6 +70,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * 当前分组的文本导入 / 导出底部抽屉。
+ * 导入按 `账号----密码----2FA种子` 解析后调用批量导入接口；导出需再次输入管理员密码；
+ * 文件读写通过系统文件选择器完成，结果显示在本地状态中，不持久化敏感内容。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TextTransferSheet(
@@ -88,21 +100,53 @@ fun TextTransferSheet(
     var exportNotice by remember { mutableStateOf<String?>(null) }
     var exportedText by remember { mutableStateOf<String?>(null) }
 
+    // 每次进入后台推进一代：在途请求返回时若代数已变，不再把明文或结果写回界面状态。
+    var sensitiveEpoch by remember { mutableStateOf(0) }
+    // 仅一次系统“另存为”往返期间保管待写文本；界面 remember 状态在 ON_STOP 时照常清空。
+    val pendingExportText = remember { OneShotPayload<String>() }
+
+    fun clearSensitiveState() {
+        sensitiveEpoch += 1
+        importText = ""
+        importError = null
+        importResult = null
+        importFileName = ""
+        exportPassword = ""
+        exportError = null
+        exportNotice = null
+        exportedText = null
+    }
+
+    OnAppStopped { clearSensitiveState() }
+    DisposableEffect(Unit) {
+        onDispose { pendingExportText.clear() }
+    }
+
     val importFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
+                val epochAtStart = sensitiveEpoch
                 importError = null
                 importResult = null
-                val loaded = readTransferText(context, uri)
-                if (loaded == null) {
-                    importError = "读取 .txt 文件失败，请确认文件可访问且为 UTF-8 文本"
-                } else if (loaded.length > 2_000_000) {
-                    importError = "文本文件过大，请拆分为较小的文件"
-                } else {
-                    importText = loaded
-                    importFileName = transferDisplayName(context, uri) ?: "已选择的 .txt 文件"
+                val loaded = readBoundedUtf8Text(context, uri)
+                if (epochAtStart != sensitiveEpoch) return@launch
+                when (loaded) {
+                    is BoundedTextResult.Loaded -> {
+                        importText = loaded.text
+                        importFileName = transferDisplayName(context, uri) ?: "已选择的 .txt 文件"
+                    }
+                    BoundedTextResult.TooLarge -> {
+                        importText = ""
+                        importFileName = ""
+                        importError = "文本文件过大，最大允许 2 MiB（$MAX_SENSITIVE_TEXT_BYTES 字节）的 UTF-8 文本，请拆分为较小的文件"
+                    }
+                    BoundedTextResult.Unreadable -> {
+                        importText = ""
+                        importFileName = ""
+                        importError = "读取 .txt 文件失败，请确认文件可访问且为 UTF-8 文本"
+                    }
                 }
             }
         }
@@ -110,10 +154,12 @@ fun TextTransferSheet(
     val exportFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri: Uri? ->
-        val data = exportedText
+        val data = pendingExportText.take()
         if (uri != null && data != null) {
+            val epochAtStart = sensitiveEpoch
             scope.launch {
                 val saved = writeTransferText(context, uri, data)
+                if (epochAtStart != sensitiveEpoch) return@launch
                 exportNotice = if (saved) "导出文本已保存为 .txt 文件" else null
                 exportError = if (saved) null else "写入 .txt 文件失败，请重试或改用复制"
             }
@@ -229,6 +275,8 @@ fun TextTransferSheet(
                     singleLine = false,
                     minLines = 6,
                     maxLines = 11,
+                    keyboardType = KeyboardType.Ascii,
+                    autoCorrectEnabled = false,
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(
@@ -277,9 +325,12 @@ fun TextTransferSheet(
                             importError = null
                             importResult = null
                             importing = true
+                            val epochAtStart = sensitiveEpoch
+                            val submittedText = importText
                             scope.launch {
-                                val result = viewModel.importText(importText)
+                                val result = viewModel.importText(submittedText)
                                 importing = false
+                                if (epochAtStart != sensitiveEpoch) return@launch
                                 result.onSuccess { importResult = it }
                                     .onFailure { importError = it.message ?: "导入失败" }
                             }
@@ -342,10 +393,12 @@ fun TextTransferSheet(
                                 exportError = null
                                 exportNotice = null
                                 exporting = true
+                                val epochAtStart = sensitiveEpoch
+                                val password = exportPassword
                                 scope.launch {
-                                    val password = exportPassword
                                     val result = viewModel.exportText(password)
                                     exporting = false
+                                    if (epochAtStart != sensitiveEpoch) return@launch
                                     result.onSuccess { response ->
                                         exportedText = response.text
                                         exportPassword = ""
@@ -398,7 +451,10 @@ fun TextTransferSheet(
                     ) {
                         Button(
                             onClick = {
-                                exportFileLauncher.launch("vault-${sanitizedGroup}-${fileDateStamp()}.txt")
+                                exportedText?.let { text ->
+                                    pendingExportText.put(text)
+                                    exportFileLauncher.launch("vault-${sanitizedGroup}-${fileDateStamp()}.txt")
+                                }
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -414,7 +470,7 @@ fun TextTransferSheet(
                         OutlinedButton(
                             onClick = {
                                 exportedText?.let { text ->
-                                    viewModel.copyText("账号保险箱文本导出", text, "导出文本已复制")
+                                    viewModel.copyText("账号保险箱（AccountVault）文本导出", text, "导出文本已复制")
                                 }
                             },
                             modifier = Modifier
@@ -452,15 +508,6 @@ private suspend fun writeTransferText(context: Context, uri: Uri, text: String):
             } ?: return@runCatching false
             true
         }.getOrDefault(false)
-    }
-
-private suspend fun readTransferText(context: Context, uri: Uri): String? =
-    withContext(Dispatchers.IO) {
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-                reader.readText()
-            }
-        }.getOrNull()
     }
 
 private fun transferDisplayName(context: Context, uri: Uri): String? {

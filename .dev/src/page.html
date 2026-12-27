@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
-  <title>账号保险箱</title>
+  <title>账号保险箱（AccountVault）</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="shortcut icon" href="/favicon.ico" />
   <style nonce="${nonceAttr}">
@@ -21,7 +21,7 @@
           <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
         </svg>
       </div>
-      <h1 class="login-title">账号保险箱</h1>
+      <h1 class="login-title">账号保险箱（AccountVault）</h1>
 
       <div class="login-tabs" role="tablist" aria-label="登录方式">
         <button id="loginTabPassword" class="login-tab" type="button" role="tab" aria-selected="true" aria-controls="loginPasswordPane">主密码登录</button>
@@ -35,7 +35,7 @@
         <div class="block">
           <label class="label" for="adminPassword">管理员密码</label>
           <div class="input-wrap">
-            <input id="adminPassword" name="password" class="input" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required />
+            <input id="adminPassword" name="password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="请输入管理员密码" required />
             <button type="button" class="icon-btn in-input" id="toggleLoginPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
           </div>
         </div>
@@ -63,7 +63,7 @@
         </div>
         <p id="loginQrStatus" class="login-qr-status" aria-live="polite">登录已退出，请重新扫码</p>
         <p id="loginQrCountdown" class="login-qr-countdown" aria-live="polite"></p>
-        <p class="hint">打开已登录的「账号保险箱」App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
+        <p class="hint">打开已登录的「账号保险箱（AccountVault）」App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
         <button id="loginQrRefreshBtn" class="btn block mt-10" type="button">刷新二维码</button>
       </div>
     </form>
@@ -79,7 +79,7 @@
             <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
           </svg>
         </div>
-        <div class="brand-name">账号保险箱</div>
+        <div class="brand-name">账号保险箱（AccountVault）</div>
       </div>
 
       <nav class="nav" id="sideNav" aria-label="分组导航"></nav>
@@ -193,18 +193,18 @@
 
           <div class="block">
             <label class="label" for="fieldAccount">账号<span class="label-opt">和邮箱至少填一项</span></label>
-            <input id="fieldAccount" name="vault-account" class="input" type="text" maxlength="128" autocomplete="off" placeholder="用户名 / 手机号 / 平台账号" />
+            <input id="fieldAccount" name="vault-account" class="input" type="text" maxlength="128" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="用户名 / 手机号 / 平台账号" />
           </div>
 
           <div class="block">
             <label class="label" for="fieldEmail">邮箱</label>
-            <input id="fieldEmail" name="vault-email" class="input" type="email" maxlength="254" autocomplete="off" placeholder="name@example.com" />
+            <input id="fieldEmail" name="vault-email" class="input" type="email" maxlength="254" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="name@example.com" />
           </div>
 
           <div class="block">
             <label class="label" for="fieldPassword">密码<span class="label-opt" id="pwdOptionalHint">必填</span></label>
             <div class="input-wrap">
-              <input id="fieldPassword" name="vault-password" class="input mono" type="password" maxlength="512" autocomplete="new-password" placeholder="账号密码" />
+              <input id="fieldPassword" name="vault-password" class="input mono" type="password" maxlength="512" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="账号密码" />
               <button type="button" class="icon-btn in-input" id="toggleModalPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
             </div>
             <p id="editPwdHint" class="hint hidden">留空表示不修改原密码。</p>
@@ -212,7 +212,7 @@
 
           <div class="block">
             <label class="label" for="fieldTotpSecret">2FA 种子<span class="label-opt">可选</span></label>
-            <input id="fieldTotpSecret" name="vault-totp" class="input mono" type="text" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="Base32 种子，或直接粘贴 otpauth:// 链接" />
+            <input id="fieldTotpSecret" name="vault-totp" class="input mono" type="text" maxlength="1024" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Base32 种子，或直接粘贴 otpauth:// 链接" />
             <p id="editSeedHint" class="hint hidden">留空表示保持原有种子不变。</p>
             <div id="seedManageRow" class="seed-manage hidden">
               <span id="seedStateText" class="hint inline-hint"></span>
@@ -309,7 +309,7 @@
         <div id="textIoPanels">
           <div id="textIoImportPanel" class="block io-panel" role="tabpanel" aria-labelledby="textIoTabImport">
             <label class="label" for="batchImportText">导入</label>
-            <textarea id="batchImportText" class="textarea mono" spellcheck="false" placeholder="user1@example.com----MyPass123!----JBSWY3DPEHPK3PXP&#10;user2@example.com----NoTotpPass#2----&#10;user3@example.com----PlainPass#3"></textarea>
+            <textarea id="batchImportText" class="textarea mono" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="user1@example.com----MyPass123!----JBSWY3DPEHPK3PXP&#10;user2@example.com----NoTotpPass#2----&#10;user3@example.com----PlainPass#3"></textarea>
             <div class="file-row">
               <input id="batchImportFile" type="file" accept=".txt,text/plain" aria-label="选择 TXT 文件导入" />
             </div>
@@ -321,7 +321,7 @@
             <form id="textExportForm" autocomplete="off">
               <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
               <label class="label" for="textExportPwd">导出</label>
-              <input id="textExportPwd" name="admin-password" class="input" type="password" autocomplete="current-password" placeholder="输入管理员密码确认身份" />
+              <input id="textExportPwd" name="admin-password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入管理员密码确认身份" />
               <p class="hint">导出的是明文文本，请自己保管好。要连标签一起备份全部数据，用「备份与恢复」。</p>
               <div class="grid-2 mt-10">
                 <button id="doTextCopyExportBtn" type="button" class="btn">复制到剪贴板</button>
@@ -366,7 +366,7 @@
           <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <p id="pwdModalText" class="modal-text mb-12"></p>
           <div id="pwdModalError" class="notice danger hidden" role="alert"></div>
-          <input id="pwdModalInput" name="admin-password" class="input" type="password" autocomplete="current-password" aria-label="管理员密码" placeholder="管理员密码" />
+          <input id="pwdModalInput" name="admin-password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="管理员密码" placeholder="管理员密码" />
         </form>
       </div>
       <div class="modal-foot">
@@ -477,8 +477,8 @@
         <form id="backupExportForm" class="block" autocomplete="off">
           <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <span class="label">导出</span>
-          <p class="hint mt-0">备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时必须用同一个 ENCRYPTION_KEY。</p>
-          <input id="backupAdminPassword" name="admin-password" class="input mt-10" type="password" autocomplete="current-password" aria-label="管理员密码" placeholder="输入管理员密码确认身份" />
+          <p class="hint mt-0">备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时优先使用当前 ENCRYPTION_KEY；若备份由旧密钥加密，且服务端在密钥轮换期间仍配置对应的 ENCRYPTION_KEY_OLD，可恢复并自动改用当前主密钥重新保存。导入完成前须保留匹配的旧密钥。</p>
+          <input id="backupAdminPassword" name="admin-password" class="input mt-10" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="管理员密码" placeholder="输入管理员密码确认身份" />
           <button id="doExportBackupBtn" type="submit" class="btn primary block mt-10">下载加密备份</button>
         </form>
         <div class="divider"></div>
@@ -503,7 +503,7 @@
     </div>
   </div>
 
-  <!-- 服务不可用（运行时配置校验 503）：留在原地说明原因，不再自动刷新 -->
+  <!-- 服务不可用（运行时配置校验 503）：留在原地说明原因，不自动刷新 -->
   <div id="serviceDown" class="fatal hidden" role="alertdialog" aria-modal="true" aria-labelledby="serviceDownTitle" aria-describedby="serviceDownMsg">
     <div class="fatal-card">
       <div class="fatal-mark" aria-hidden="true">!</div>

@@ -59,6 +59,7 @@ import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.components.MusePasswordField
 import com.muse.vault.ui.components.MuseTextField
 import com.muse.vault.ui.components.NoticeBox
+import com.muse.vault.ui.components.OnAppStopped
 import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.components.TotpRing
 import com.muse.vault.ui.theme.LocalMuseColors
@@ -67,6 +68,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+/**
+ * 新增 / 编辑账号底部抽屉。
+ *
+ * @param editing 为 null 表示新增，否则为被编辑的账号
+ * @param initialTags 打开时预置的标签候选（来自当前分组）
+ * @param onDismiss 关闭抽屉
+ * @param onSaved 保存成功后通知上层
+ *
+ * 标签可在此即时创建并自动勾选；服务端创建失败时回滚选中态。
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AccountEditorSheet(
@@ -101,6 +112,12 @@ fun AccountEditorSheet(
     var tagError by remember(key) { mutableStateOf<String?>(null) }
     var tagBusy by remember(key) { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
+
+    // 密码与 2FA 种子仅保存在本组件的 remember 中；进入后台或锁屏时立即丢弃，回来需重新输入。
+    OnAppStopped {
+        password = ""
+        totpSecret = ""
+    }
 
     // 选中项也并入候选：新标签创建成功后无需等下一次界面重组就能立即出现并保持勾选。
     val allTagOptions = (state.tags + editing?.tags.orEmpty() + initialTags + selectedTags)
@@ -298,6 +315,8 @@ fun AccountEditorSheet(
                 singleLine = false,
                 minLines = 2,
                 maxLines = 4,
+                keyboardType = KeyboardType.Ascii,
+                autoCorrectEnabled = false,
             )
             Spacer(Modifier.height(5.dp))
             Text(

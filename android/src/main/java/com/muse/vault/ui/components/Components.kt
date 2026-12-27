@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -41,7 +39,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
@@ -57,6 +54,10 @@ import com.muse.vault.core.TotpDisplay
 import com.muse.vault.ui.theme.LocalMuseColors
 import com.muse.vault.ui.theme.MonoNumeric
 
+/**
+ * 跨页面复用的 Compose 小组件：品牌标志、头像、标签胶囊、TOTP 圆环/胶囊、输入框、提示框、分隔线。
+ * 只负责展示与交互回调，不直接访问 ViewModel、网络或持久化存储。
+ */
 @Composable
 fun BrandMark(modifier: Modifier = Modifier, size: Dp = 44.dp) {
     val colors = LocalMuseColors.current
@@ -228,6 +229,7 @@ fun MuseTextField(
     onImeAction: (() -> Unit)? = null,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     trailingIcon: @Composable (() -> Unit)? = null,
+    autoCorrectEnabled: Boolean = false,
 ) {
     val colors = LocalMuseColors.current
     OutlinedTextField(
@@ -242,7 +244,11 @@ fun MuseTextField(
         maxLines = maxLines,
         textStyle = MaterialTheme.typography.bodyLarge,
         visualTransformation = visualTransformation,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = imeAction),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = keyboardType,
+            imeAction = imeAction,
+            autoCorrectEnabled = autoCorrectEnabled,
+        ),
         keyboardActions = KeyboardActions(onDone = { onImeAction?.invoke() }),
         trailingIcon = trailingIcon,
         shape = RoundedCornerShape(13.dp),
@@ -286,6 +292,7 @@ fun MusePasswordField(
         imeAction = imeAction,
         onImeAction = onImeAction,
         visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+        autoCorrectEnabled = false,
         trailingIcon = {
             IconButton(onClick = { visible = !visible }, enabled = enabled) {
                 Icon(
@@ -341,35 +348,6 @@ fun MuseDivider(modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun SoftAction(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    danger: Boolean = false,
-) {
-    val colors = LocalMuseColors.current
-    val fg = if (danger) colors.danger else colors.accent
-    val bg = if (danger) colors.dangerSoft else colors.accentSoft
-    Surface(
-        onClick = onClick,
-        modifier = modifier,
-        enabled = enabled,
-        shape = RoundedCornerShape(12.dp),
-        color = bg,
-        contentColor = fg,
-        border = BorderStroke(1.dp, if (danger) colors.danger.copy(alpha = 0.25f) else colors.accentBorder),
-    ) {
-        Text(
-            text = text,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            style = MaterialTheme.typography.labelLarge,
-            color = fg,
-        )
-    }
-}
-
-@Composable
 fun InfoRow(
     label: String,
     modifier: Modifier = Modifier,
@@ -378,38 +356,6 @@ fun InfoRow(
     Column(modifier = modifier.fillMaxWidth()) {
         SectionLabel(label)
         Spacer(Modifier.height(5.dp))
-        content()
-    }
-}
-
-@Composable
-fun ClickableCopyText(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    monospace: Boolean = false,
-) {
-    val colors = LocalMuseColors.current
-    Text(
-        text = text,
-        modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 2.dp),
-        style = if (monospace) MonoNumeric.copy(fontSize = 14.sp) else MaterialTheme.typography.bodyLarge,
-        color = colors.textPrimary,
-    )
-}
-
-@Composable
-fun ChipRowBorder(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    val colors = LocalMuseColors.current
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(50))
-            .background(Color.Transparent)
-            .border(1.dp, colors.border, CircleShape),
-    ) {
         content()
     }
 }

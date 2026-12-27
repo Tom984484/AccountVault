@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -53,6 +55,11 @@ import com.muse.vault.ui.components.MuseTextField
 import com.muse.vault.ui.components.NoticeBox
 import com.muse.vault.ui.theme.LocalMuseColors
 
+/**
+ * 登录页：输入服务器地址与管理员密码登录，或打开 App 内扫码对话框扫描网页端的绑定二维码。
+ * 密码在提交时立即清空，只作为本次 viewModel.login() 的参数传递。
+ * 存在已保存会话但自动登录失败时，提示错误并提供重试入口。
+ */
 @Composable
 fun LoginScreen(viewModel: VaultViewModel) {
     val login by viewModel.login.collectAsStateWithLifecycle()
@@ -116,7 +123,7 @@ fun LoginScreen(viewModel: VaultViewModel) {
                 BrandMark(size = 54.dp)
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    text = "账号保险箱",
+                    text = "账号保险箱（AccountVault）",
                     style = MaterialTheme.typography.headlineMedium,
                     color = colors.textPrimary,
                 )
@@ -161,7 +168,7 @@ fun LoginScreen(viewModel: VaultViewModel) {
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "自动补全 https:// 并去掉末尾斜杠；http:// 明文地址会被拦截",
+                            text = "自动补全 https:// 并去掉末尾斜杠；仅支持公网 HTTPS 地址，http:// 明文、本机回环、内网与保留地址会被拦截",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.textSecondary,
                         )
@@ -257,7 +264,7 @@ fun LoginScreen(viewModel: VaultViewModel) {
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "强制 HTTPS · 令牌由 Keystore 加密保存 · 不记录敏感日志",
+                        text = "强制 HTTPS · 仅连接公网地址 · 令牌由 Keystore 加密保存 · 不记录敏感日志",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textSecondary,
                         textAlign = TextAlign.Center,
@@ -281,6 +288,93 @@ fun LoginScreen(viewModel: VaultViewModel) {
             onUnavailable = { message ->
                 showScanner = false
                 viewModel.onQrScanError(message)
+            },
+        )
+    }
+
+    // 扫码配对前的目标确认：展示规范化后的主机名与完整源站，用户手动确认前不兑换配对码、不改服务器地址。
+    login.pairConfirmation?.let { confirmation ->
+        AlertDialog(
+            onDismissRequest = { if (!login.busy) viewModel.cancelQrLogin() },
+            containerColor = colors.card,
+            titleContentColor = colors.textPrimary,
+            textContentColor = colors.textSecondary,
+            title = {
+                Text(
+                    text = "确认绑定到该服务器？",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "二维码要求把此设备绑定到下面的服务器。请仅在你本人刚刚通过网页端生成绑定二维码，并且完全认得该地址时继续。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.secondarySurface,
+                        border = BorderStroke(1.dp, colors.border),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "目标主机",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary,
+                            )
+                            Text(
+                                text = confirmation.host,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.textPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "完整地址",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary,
+                            )
+                            Text(
+                                text = confirmation.origin,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.accentSoft,
+                        border = BorderStroke(1.dp, colors.accentBorder),
+                    ) {
+                        Text(
+                            text = "确认后，本机会把绑定请求与登录凭证发送到上述服务器。如果这不是你的服务器，请立即取消；取消不会发起网络请求，也不会更改当前服务器地址。",
+                            modifier = Modifier.padding(10.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.accent,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !login.busy,
+                    onClick = { viewModel.confirmQrLogin() },
+                ) {
+                    Text("确认并绑定", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !login.busy,
+                    onClick = { viewModel.cancelQrLogin() },
+                ) {
+                    Text("取消", color = colors.textSecondary)
+                }
             },
         )
     }

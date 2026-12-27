@@ -1,0 +1,12 @@
+<resources>
+    <!-- windowLightNavigationBar is only available from API 27. -->
+    <style name="Theme.MuseVault" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/launch_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:colorAccent">#0F766E</item>
+    </style>
+</resources>

@@ -1,4 +1,4 @@
-/* 账号保险箱前端逻辑：全部走 DOM API，不拼 innerHTML */
+/* 账号保险箱（AccountVault）前端逻辑：全部走 DOM API，不拼 innerHTML */
 const PAGE_SIZES = [15, 50, 100];
 const DEFAULT_PAGE_SIZE = 15;
 const SNAPSHOT_KEY = 'vault_snapshot_v1';
@@ -11,6 +11,11 @@ const MASK = '••••••••••';
 const RING_R = 10;
 const RING_C = 2 * Math.PI * RING_R;
 const MODAL_IDS = ['accountModal', 'deleteModal', 'pwdModal', 'settingsModal', 'pairPhoneModal', 'backupModal', 'tagManageModal', 'textIoModal'];
+const TOTP_MIN_PERIOD = 15;
+const TOTP_MAX_PERIOD = 300;
+const MAX_TEXT_IMPORT_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_BACKUP_FILE_BYTES = 2 * 1024 * 1024;
+const OBJECT_URL_REVOKE_DELAY_MS = 1000;
 
 const state = {
   authenticated: /*__AUTH__*/ false,
@@ -40,6 +45,11 @@ const state = {
   hiddenTimer: null,
   clipboardTimer: null,
   lastCopiedValue: null,
+  lastCopiedSensitive: false,
+  clipboardClearSeq: 0,       // 新复制或显式遗忘时递增，使旧定时器和已移交清理失效；锁定不清
+  clipboardLockEpoch: 0,      // 每次清空页面状态时递增，用于识别跨越锁屏的在途复制
+  clipboardAttemptSeq: 0,     // 每次复制尝试的唯一编号
+  clipboardLastWriteSeq: 0,   // 最近一次成功写入剪贴板的复制尝试编号
   pairPhoneTimer: null,
   pairPhoneExpiresAt: 0,
   loginMethod: '',
@@ -428,7 +438,10 @@ function flashCopied(btn) {
   }, 1300);
 }
 
+// 成功复制按偏好定时尝试清除；sensitive 标记密码、种子、验证码和导出明文。锁定/退出会立即尝试清除所有 pending 复制；跨越锁屏才完成的写入不登记，改为尝试直接清掉。
 async function copyText(text, label, sensitive = false, btn = null) {
+  const copyEpoch = state.clipboardLockEpoch;
+  const copyAttempt = ++state.clipboardAttemptSeq;
   let ok = false;
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -438,7 +451,7 @@ async function copyText(text, label, sensitive = false, btn = null) {
   } catch {
     ok = false;
   }
-  if (!ok) {
+  if (!ok && copyEpoch === state.clipboardLockEpoch) {
     try {
       const ta = el('textarea', 'offscreen');
       ta.value = text;
@@ -452,57 +465,101 @@ async function copyText(text, label, sensitive = false, btn = null) {
     }
   }
   if (!ok) {
-    toast('复制失败，浏览器可能没给剪贴板权限', 'error');
+    if (copyEpoch === state.clipboardLockEpoch) toast('复制失败，浏览器可能没给剪贴板权限', 'error');
+    return;
+  }
+  state.clipboardLastWriteSeq = copyAttempt;
+  if (copyEpoch !== state.clipboardLockEpoch) {
+    // 这次写入在锁屏之后才落进剪贴板：不再登记定时器，只尝试清除它自己的值。
+    // 晚到的写入已经覆盖了剪贴板，其他 pending 登记（例如重新登录后的新复制）也不再成立。
+    forgetClipboardClear();
+    await clearCopiedClipboard(text, null, copyAttempt).catch(() => {});
     return;
   }
   flashCopied(btn);
   const sec = state.prefs.clipboardSeconds;
   if (sec > 0) {
     toast((label || '内容') + '已复制，将在 ' + sec + ' 秒后尝试清除剪贴板（尽力而为）');
-    scheduleClipboardClear(text, sec);
+    scheduleClipboardClear(text, sec, sensitive, copyAttempt);
   } else {
+    forgetClipboardClear();
     toast((label || '内容') + '已复制');
   }
 }
 
-function scheduleClipboardClear(expected, seconds) {
+// 显式遗忘当前 pending，并使旧定时器和已经移交的清理失效；清空页面状态时不能调用它。
+function forgetClipboardClear() {
   if (state.clipboardTimer) clearTimeout(state.clipboardTimer);
+  state.clipboardTimer = null;
+  state.lastCopiedValue = null;
+  state.lastCopiedSensitive = false;
+  state.clipboardClearSeq += 1;
+}
+
+function isClipboardOwner(seq, writeSeq) {
+  return (seq === null || state.clipboardClearSeq === seq)
+    && (writeSeq === null || state.clipboardLastWriteSeq === writeSeq);
+}
+
+// 尽力清空剪贴板：能读取时仅在仍是本次写入值时写空；读取被拒时沿用定时清除的降级策略，继续尝试写空。
+// 每次异步返回后先核对归属，已被新复制或显式遗忘取代就放弃。
+async function clearCopiedClipboard(expected, seq = state.clipboardClearSeq, writeSeq = state.clipboardLastWriteSeq) {
+  if (navigator.clipboard && navigator.clipboard.readText) {
+    try {
+      const current = await navigator.clipboard.readText();
+      if (!isClipboardOwner(seq, writeSeq)) return 'stale';
+      if (current !== expected) return current ? 'changed' : 'cleared';
+    } catch {
+      // 页面不可见、无焦点或未授权读取时无法核对；仍继续尽力尝试写入空内容。
+    }
+  }
+  if (!isClipboardOwner(seq, writeSeq)) return 'stale';
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText('');
+    } else {
+      const ta = el('textarea', 'offscreen');
+      ta.value = '';
+      ta.setAttribute('readonly', 'true');
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    return 'cleared';
+  } catch {
+    return 'failed';
+  }
+}
+
+function scheduleClipboardClear(expected, seconds, sensitive = false, writeSeq = state.clipboardLastWriteSeq) {
+  forgetClipboardClear();
+  const seq = state.clipboardClearSeq;
   state.lastCopiedValue = expected;
-  state.clipboardTimer = setTimeout(async () => {
+  state.lastCopiedSensitive = Boolean(sensitive);
+  let timerId = null;
+  timerId = setTimeout(async () => {
+    if (state.clipboardTimer !== timerId) return;
+    if (!isClipboardOwner(seq, writeSeq)) {
+      state.clipboardTimer = null;
+      state.lastCopiedValue = null;
+      state.lastCopiedSensitive = false;
+      return;
+    }
     state.clipboardTimer = null;
     const target = state.lastCopiedValue;
     state.lastCopiedValue = null;
+    state.lastCopiedSensitive = false;
     if (!target || state.prefs.clipboardSeconds <= 0) return;
-    try {
-      let stillOwned = true;
-      if (navigator.clipboard && navigator.clipboard.readText) {
-        try {
-          const current = await navigator.clipboard.readText();
-          if (current && current !== target) stillOwned = false;
-        } catch {
-          // 浏览器可能禁止读取；仍继续尽力尝试写入空内容
-        }
-      }
-      if (!stillOwned) {
-        toast('剪切板内容已变化，未覆盖新内容');
-        return;
-      }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText('');
-      } else {
-        const ta = el('textarea', 'offscreen');
-        ta.value = '';
-        ta.setAttribute('readonly', 'true');
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-      }
-    } catch {
-      // 已尽力发起清除尝试，但浏览器可能静默拒绝
+    const result = await clearCopiedClipboard(target, seq, writeSeq);
+    if (result === 'stale') return;
+    if (result === 'changed') {
+      toast('剪切板内容已变化，未覆盖新内容');
+      return;
     }
-    toast('已对剪切板内复制的账号数据执行清除');
+    if (result === 'cleared' || result === 'failed') toast('已对剪切板内复制的账号数据执行清除');
   }, seconds * 1000);
+  state.clipboardTimer = timerId;
 }
 
 /* ---------- 锁定与清理 ---------- */
@@ -513,6 +570,15 @@ function closeAllModals() {
 }
 
 function wipeSensitiveState() {
+  const pendingClipboard = state.lastCopiedValue;
+  const pendingClearSeq = state.clipboardClearSeq;
+  const pendingWriteSeq = state.clipboardLastWriteSeq;
+  // 取消当前 pending 的定时器但不递增 clipboardClearSeq：已经移交的清理仍应完成。
+  if (state.clipboardTimer) clearTimeout(state.clipboardTimer);
+  state.clipboardTimer = null;
+  state.lastCopiedValue = null;
+  state.lastCopiedSensitive = false;
+  state.clipboardLockEpoch += 1;
   stopQrLoginFlow(true);
   state.accounts = [];
   state.tags = [];
@@ -541,10 +607,42 @@ function wipeSensitiveState() {
   stopTotpLoop();
   resetTotpRequests();
   clearSnapshot();
+  if (pendingClipboard) {
+    clearCopiedClipboard(pendingClipboard, pendingClearSeq, pendingWriteSeq).catch(() => {});
+  }
 }
 
-async function lockVault(message) {
+/**
+ * 锁定并清除页面明文。options.logoutMode：
+ * - 'best-effort'（默认）：先完成本地锁定，再尽力通知服务端撤销；
+ * - 'await'：主动退出时等待服务端确认撤销，失败则保留当前登录状态供重试；
+ * - 'skip'：会话已失效或服务端已撤销，不再重复请求。
+ * 返回是否已完成本地锁定。
+ */
+async function lockVault(message, options = {}) {
+  const mode = options.logoutMode || 'best-effort';
   const hadCsrf = state.csrfToken;
+  const requestLogout = () => fetch('/api/logout', {
+    method: 'POST',
+    headers: { 'X-CSRF-Token': hadCsrf },
+  });
+  if (mode === 'await') {
+    if (!hadCsrf) {
+      toast('退出失败：本页登录校验信息已丢失，请刷新页面后重试', 'error');
+      return false;
+    }
+    try {
+      const res = await requestLogout();
+      if (!res.ok && res.status !== 401) {
+        const hint = res.status === 403 ? '安全校验未通过，请刷新页面后重试' : '请稍后重试';
+        toast('退出失败：服务端未确认撤销登录状态（HTTP ' + res.status + '），' + hint, 'error');
+        return false;
+      }
+    } catch {
+      toast('退出失败：无法连接服务器，登录状态尚未确认撤销，请重试', 'error');
+      return false;
+    }
+  }
   const wasQrLogin = state.loginMethod === 'qr';
   const sessionExpired = typeof message === 'string' && message.includes('登录状态已失效');
   state.authenticated = false;
@@ -553,12 +651,11 @@ async function lockVault(message) {
   $('vaultView').classList.add('hidden');
   $('loginView').classList.remove('hidden');
   stopAutoLockWatchers();
-  if (hadCsrf) {
-    fetch('/api/logout', { method: 'POST', headers: { 'X-CSRF-Token': hadCsrf } }).catch(() => {});
-  }
+  if (hadCsrf && mode === 'best-effort') requestLogout().catch(() => {});
   if (message) toast(message);
   showLogin(sessionExpired && wasQrLogin);
   if (!(sessionExpired && wasQrLogin)) $('adminPassword').focus();
+  return true;
 }
 
 function touchActivity() {
@@ -613,8 +710,8 @@ function parseTotpInputClient(raw) {
   if (!input) return { empty: true };
   let secret = input;
   let algorithm = $('fieldTotpAlgorithm').value || 'SHA1';
-  let digits = Number($('fieldTotpDigits').value) || 6;
-  let period = Number($('fieldTotpPeriod').value) || 30;
+  let digits = Number($('fieldTotpDigits').value);
+  let period = Number($('fieldTotpPeriod').value);
   let fromUri = false;
 
   if (/^otpauth:\/\//i.test(input)) {
@@ -623,19 +720,33 @@ function parseTotpInputClient(raw) {
       if (u.hostname.toLowerCase() !== 'totp') return { error: '只认 otpauth://totp/ 链接' };
       secret = (u.searchParams.get('secret') || '').trim();
       if (!secret) return { error: '链接里没有 secret 参数' };
-      const a = (u.searchParams.get('algorithm') || 'SHA1').toUpperCase().replace('-', '');
-      if (['SHA1', 'SHA256', 'SHA512'].includes(a)) algorithm = a;
-      const d = Number(u.searchParams.get('digits'));
-      if (d === 6 || d === 8) digits = d;
-      const p = Number(u.searchParams.get('period'));
-      if (Number.isInteger(p) && p >= 15 && p <= 300) period = p;
+      const a = u.searchParams.get('algorithm');
+      if (a) algorithm = a;
+      const d = u.searchParams.get('digits');
+      if (d) digits = Number(d);
+      const p = u.searchParams.get('period');
+      if (p) period = Number(p);
       fromUri = true;
     } catch {
       return { error: 'otpauth:// 链接格式不对' };
     }
   }
 
+  algorithm = String(algorithm || '').trim().toUpperCase().replace('-', '');
+  if (!['SHA1', 'SHA256', 'SHA512'].includes(algorithm)) {
+    return { error: 'TOTP 算法仅支持 SHA1、SHA256 或 SHA512' };
+  }
+  if (!Number.isInteger(digits) || (digits !== 6 && digits !== 8)) {
+    return { error: 'TOTP 验证码位数仅支持 6 位或 8 位' };
+  }
+  if (!Number.isInteger(period) || period < TOTP_MIN_PERIOD || period > TOTP_MAX_PERIOD) {
+    return { error: 'TOTP 刷新周期须为 ' + TOTP_MIN_PERIOD + ' 至 ' + TOTP_MAX_PERIOD + ' 秒之间的整数' };
+  }
+
   const clean = secret.replace(/[\s-]/g, '').replace(/=+$/g, '').toUpperCase();
+  if (clean.length > 256) {
+    return { error: '种子不能超过 256 位' };
+  }
   if (clean.length < 8 || !/^[A-Z2-7]+$/.test(clean)) {
     return { error: '种子至少 8 位，只能包含 A-Z 和 2-7' };
   }
@@ -658,15 +769,26 @@ function base32ToBytes(clean) {
 }
 
 async function computeClientTotp(parsed) {
-  const keyBytes = base32ToBytes(parsed.secret);
-  if (!keyBytes || keyBytes.length < 5) return null;
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.secret !== 'string') return null;
   const hashMap = { SHA1: 'SHA-1', SHA256: 'SHA-256', SHA512: 'SHA-512' };
+  const algorithm = String(parsed.algorithm || '').trim().toUpperCase().replace('-', '');
+  const digits = Number(parsed.digits);
+  const period = Number(parsed.period);
+  if (!Object.prototype.hasOwnProperty.call(hashMap, algorithm)) return null;
+  if (!Number.isInteger(digits) || (digits !== 6 && digits !== 8)) return null;
+  if (!Number.isInteger(period) || period < TOTP_MIN_PERIOD || period > TOTP_MAX_PERIOD) return null;
+  const clean = parsed.secret.replace(/[\s-]/g, '').replace(/=+$/g, '').toUpperCase();
+  if (clean.length < 8 || clean.length > 256) return null;
+  const keyBytes = base32ToBytes(clean);
+  if (!keyBytes || keyBytes.length < 5) return null;
   const nowMs = Date.now() + state.serverOffsetMs;
-  const counter = Math.floor(nowMs / 1000 / parsed.period);
+  if (!Number.isFinite(nowMs) || nowMs < 0) return null;
+  const counter = Math.floor(nowMs / 1000 / period);
+  if (!Number.isSafeInteger(counter) || counter < 0) return null;
   const buf = new Uint8Array(8);
   let temp = counter;
   for (let i = 7; i >= 0; i--) { buf[i] = temp & 0xff; temp = Math.floor(temp / 256); }
-  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: hashMap[parsed.algorithm] || 'SHA-1' }, false, ['sign']);
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: hashMap[algorithm] }, false, ['sign']);
   const hmac = new Uint8Array(await crypto.subtle.sign('HMAC', key, buf));
   const offset = hmac[hmac.length - 1] & 0x0f;
   const bin =
@@ -674,7 +796,7 @@ async function computeClientTotp(parsed) {
     ((hmac[offset + 1] & 0xff) << 16) |
     ((hmac[offset + 2] & 0xff) << 8) |
     (hmac[offset + 3] & 0xff);
-  return String(bin % Math.pow(10, parsed.digits)).padStart(parsed.digits, '0');
+  return String(bin % Math.pow(10, digits)).padStart(digits, '0');
 }
 
 function formatCode(code) {
@@ -718,8 +840,37 @@ async function apiFetch(url, options = {}) {
     throw new Error(message);
   }
   if (res.status === 401 && url !== '/api/login' && !options.skipAuthRedirect) {
-    await lockVault('登录状态已失效，请重新解锁');
+    await lockVault('登录状态已失效，请重新解锁', { logoutMode: 'skip' });
     throw new Error(data.error || '未登录');
+  }
+  if (res.status === 403 && state.authenticated && url !== '/api/login' && url !== '/api/session') {
+    // 403 可能是 CSRF/Origin 等请求校验失败，也可能会话已失效：绕过 apiFetch 直接核验，避免递归。
+    let session = null;
+    try {
+      const probe = await fetch('/api/session', { cache: 'no-store', headers: { Accept: 'application/json' } });
+      if (probe.ok) session = await probe.json().catch(() => null);
+    } catch {
+      session = null;
+    }
+    if (session && session.authenticated === false) {
+      const msg = '登录状态已失效，请重新解锁';
+      await lockVault(msg, { logoutMode: 'skip' });
+      throw new Error(msg);
+    }
+    const detail = data && data.error ? '（' + data.error + '）' : '';
+    if (session && session.authenticated === true) {
+      const refreshed = typeof session.csrfToken === 'string' && session.csrfToken && session.csrfToken !== state.csrfToken;
+      if (typeof session.csrfToken === 'string' && session.csrfToken) state.csrfToken = session.csrfToken;
+      syncClock(session.serverNow);
+      const msg = refreshed
+        ? '操作被拒绝（HTTP 403）' + detail + '：登录状态仍有效，已刷新校验令牌，请重试。'
+        : '操作被拒绝（HTTP 403）' + detail + '：登录状态仍有效，请刷新页面或稍后重试。';
+      toast(msg, 'error');
+      throw new Error(msg);
+    }
+    const msg = '操作被拒绝（HTTP 403）' + detail + '：暂时无法核验登录状态，请稍后重试或刷新页面。';
+    toast(msg, 'error');
+    throw new Error(msg);
   }
   if (!res.ok) throw new Error(data.error || '请求失败（' + res.status + '）');
   return data;
@@ -1560,7 +1711,6 @@ function buildSecretCell(item, field, label) {
   const value = cachedSecret(item.id, field);
   const shown = isRevealed(item.id, field) && value !== null;
   const val = el('span', 'cell-val mono tx' + (shown ? '' : ' masked'), shown ? value : MASK);
-  val.title = shown ? value : '已隐藏';
   cell.appendChild(val);
   const btns = el('div', 'cell-btns');
   btns.append(
@@ -1617,7 +1767,7 @@ function buildField(item, label, field, value, opts = {}) {
   const content = el('div', 'field-text');
   content.appendChild(el('div', 'field-name', label));
   const val = el('div', 'field-val tx' + (opts.mono ? ' mono' : '') + (opts.masked ? ' masked' : '') + (opts.muted ? ' muted' : ''), value);
-  if (!opts.masked && !opts.muted && value) val.title = value;
+  if (!opts.sensitive && !opts.masked && !opts.muted && value) val.title = value;
   content.appendChild(val);
   row.appendChild(content);
 
@@ -1639,12 +1789,12 @@ function buildFields(item) {
 
   const pwd = cachedSecret(item.id, 'password');
   const pwdShown = isRevealed(item.id, 'password') && pwd !== null;
-  grid.appendChild(buildField(item, '密码', 'password', pwdShown ? pwd : MASK, { mono: true, masked: !pwdShown, toggle: true }));
+  grid.appendChild(buildField(item, '密码', 'password', pwdShown ? pwd : MASK, { mono: true, masked: !pwdShown, toggle: true, sensitive: true }));
 
   if (item.has_totp) {
     const seed = cachedSecret(item.id, 'totp_secret');
     const seedShown = isRevealed(item.id, 'totp_secret') && seed !== null;
-    grid.appendChild(buildField(item, '2FA 种子', 'totp_secret', seedShown ? seed : MASK, { mono: true, masked: !seedShown, toggle: true }));
+    grid.appendChild(buildField(item, '2FA 种子', 'totp_secret', seedShown ? seed : MASK, { mono: true, masked: !seedShown, toggle: true, sensitive: true }));
   } else {
     grid.appendChild(buildField(item, '2FA 种子', 'totp_secret', '未设置', { muted: true }));
   }
@@ -1763,7 +1913,7 @@ async function handleListClick(e) {
   }
 }
 
-/* ---------- 本地增量更新：增删改后用接口返回的元数据就地改，不再整表重拉 ---------- */
+/* ---------- 本地增量更新：增删改后用接口返回的元数据就地更新，不整表重拉 ---------- */
 function upsertAccountLocally(account) {
   if (!account || !account.id) return;
   const idx = state.accounts.findIndex((a) => a.id === account.id);
@@ -2169,7 +2319,7 @@ async function runExport(mode) {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_REVOKE_DELAY_MS);
       toast('已导出 ' + res.count + ' 条');
     }
     $('textExportPwd').value = '';
@@ -2289,7 +2439,19 @@ $('loginForm').addEventListener('submit', async (e) => {
 });
 
 $('lockNowBtn').addEventListener('click', () => lockVault('已锁定，页面上的明文已清除'));
-$('logoutBtn').addEventListener('click', () => lockVault('已退出登录'));
+$('logoutBtn').addEventListener('click', async () => {
+  const btn = $('logoutBtn');
+  if (btn.disabled) return;
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '退出中…';
+  try {
+    await lockVault('已退出登录', { logoutMode: 'await' });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+});
 
 $('addAccountBtn').addEventListener('click', () => openAccountModal(null));
 $('emptyAddBtn').addEventListener('click', () => openAccountModal(null));
@@ -2368,8 +2530,21 @@ $('textIoTabs').addEventListener('keydown', (e) => {
 $('batchImportFile').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  $('batchImportText').value = await file.text();
-  toast('已读入 ' + file.name);
+  if (file.size > MAX_TEXT_IMPORT_FILE_BYTES) {
+    e.target.value = '';
+    const msg = 'TXT 文件超过 2 MB，未读取。请拆分文件后分批导入。';
+    $('textIoError').textContent = msg;
+    $('textIoError').classList.remove('hidden');
+    toast(msg, 'error');
+    return;
+  }
+  try {
+    $('textIoError').classList.add('hidden');
+    $('batchImportText').value = await file.text();
+    toast('已读入 ' + file.name);
+  } catch {
+    toast('读取 TXT 文件失败，请重试', 'error');
+  }
 });
 $('doBatchImportBtn').addEventListener('click', runImport);
 $('doTextCopyExportBtn').addEventListener('click', () => runExport('copy'));
@@ -2561,11 +2736,7 @@ $('saveSettingsBtn').addEventListener('click', () => {
   state.prefs.hiddenLock = $('settingHiddenLock').value;
   const nextClipboardSeconds = Number($('settingClipboardSeconds').value);
   state.prefs.clipboardSeconds = nextClipboardSeconds;
-  if (nextClipboardSeconds <= 0) {
-    if (state.clipboardTimer) clearTimeout(state.clipboardTimer);
-    state.clipboardTimer = null;
-    state.lastCopiedValue = null;
-  }
+  if (nextClipboardSeconds <= 0) forgetClipboardClear();
   savePrefs();
   touchActivity();
   hideModal('settingsModal');
@@ -2574,7 +2745,7 @@ $('saveSettingsBtn').addEventListener('click', () => {
 $('revokeAllSessionsBtn').addEventListener('click', async () => {
   try {
     await apiFetch('/api/sessions/revoke-all', { method: 'POST', body: JSON.stringify({}) });
-    await lockVault('所有会话已撤销，请重新解锁');
+    await lockVault('所有会话已撤销，请重新解锁', { logoutMode: 'skip' });
   } catch (err) {
     toast(err.message || '撤销失败', 'error');
   }
@@ -2783,7 +2954,7 @@ async function pollQrLoginOnce() {
     } else if (res.status === 'approved') {
       $('loginQrStatus').textContent = '手机已确认，正在完成登录…';
     } else {
-      $('loginQrStatus').textContent = '请用已登录的账号保险箱 App 扫描二维码';
+      $('loginQrStatus').textContent = '请用已登录的账号保险箱（AccountVault） App 扫描二维码';
     }
   } catch (err) {
     if (!q.active) return;
@@ -2823,7 +2994,7 @@ async function startQrLogin() {
     q.expiresAt = Number(res.expires_at) || (Date.now() + 90 * 1000);
     q.active = true;
     renderQrToImage($('loginQrImg'), res.qr_token);
-    $('loginQrStatus').textContent = '请用已登录的账号保险箱 App 扫描二维码';
+    $('loginQrStatus').textContent = '请用已登录的账号保险箱（AccountVault） App 扫描二维码';
     updateLoginQrCountdown();
     const interval = Math.max(1500, Number(res.poll_interval_ms) || 2000);
     q.pollTimer = setInterval(pollQrLoginOnce, interval);
@@ -2855,7 +3026,7 @@ async function revokeSession(sessionId, isCurrent) {
   try {
     const res = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' });
     if (res.current || isCurrent) {
-      await lockVault('当前设备已退出登录');
+      await lockVault('当前设备已退出登录', { logoutMode: 'skip' });
       return;
     }
     toast('已退出该设备');
@@ -2892,7 +3063,7 @@ async function loadSessionsList() {
       }
       const metaText = (s.type === 'web'
         ? (s.browser || '未知浏览器') + ' · ' + (s.os || '未知系统') + ' · IP ' + (s.ipMasked || '未知')
-        : '账号保险箱 App · Android') + ' · 最近活跃 ' + formatSessionTime(s.lastActiveAt);
+        : '账号保险箱（AccountVault） App · Android') + ' · 最近活跃 ' + formatSessionTime(s.lastActiveAt);
       main.append(name, el('div', 'session-meta', metaText));
       const btn = el('button', 'btn sm session-revoke', '退出');
       btn.type = 'button';
@@ -2939,7 +3110,7 @@ $('backupExportForm').addEventListener('submit', async (e) => {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_REVOKE_DELAY_MS);
     $('backupAdminPassword').value = '';
     toast('备份已下载，共 ' + res.backup.record_count + ' 条');
   } catch (err) {
@@ -2964,6 +3135,11 @@ $('backupRestoreForm').addEventListener('submit', async (e) => {
   }
   if (!file) {
     errBox.textContent = '先选择备份文件';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (file.size > MAX_BACKUP_FILE_BYTES) {
+    errBox.textContent = '备份文件超过 2 MB，未读取。请选择不超过 2 MB 的加密备份。';
     errBox.classList.remove('hidden');
     return;
   }

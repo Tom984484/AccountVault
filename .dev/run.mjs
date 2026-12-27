@@ -1,5 +1,16 @@
-// 本地测试运行器：用 node:sqlite 模拟 D1，把 worker.js 原样作为 ES Module 加载。
-// 仅用于本地验证，不参与部署。
+/**
+ * 本地测试运行器：用 node:sqlite 模拟 D1，把 worker.js 原样作为 ES Module 加载。
+ *
+ * 用法（在仓库根目录执行）：node .dev/run.mjs
+ * 环境变量：PORT（默认 8787）、WORKER_PATH（默认 backend/worker.js）、
+ * DB_FILE（默认 .dev/.local-d1.sqlite）、ADMIN_PASSWORD、ENCRYPTION_KEY。
+ * 未设置后两项时使用本脚本内的本地测试默认值，切勿用于生产。
+ *
+ * 运行方式：把 worker.js 复制为 .dev/.worker-under-test.mjs 后 import，
+ * 以 ALLOW_INSECURE_LOCAL_DEV=true 调用 fetch，并把请求代理到仅监听 127.0.0.1 的 HTTP 服务。
+ * 运行环境要求 Node.js >= 22.5（使用内置 node:sqlite）。
+ * 仅用于本地验证，不参与部署。
+ */
 import { createServer } from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -8,6 +19,7 @@ import path from 'node:path';
 
 const WORKER_PATH = process.env.WORKER_PATH || path.resolve('backend', 'worker.js');
 const PORT = Number(process.env.PORT || 8787);
+const REQUEST_ORIGIN = `http://127.0.0.1:${PORT}`;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Adm1n!Passw0rd';
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'local-dev-encryption-key-0123456789abcdef-XYZ';
 
@@ -72,9 +84,11 @@ const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = Buffer.concat(chunks);
-    const url = `http://${req.headers.host || '127.0.0.1:' + PORT}${req.url}`;
+    // 只按本地监听的地址构造请求；外部 Host 头不参与 origin/URL，也不转发给 Worker。
+    const url = REQUEST_ORIGIN + (typeof req.url === 'string' && req.url.startsWith('/') ? req.url : '/');
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers)) {
+      if (k.toLowerCase() === 'host') continue;
       if (Array.isArray(v)) v.forEach((vv) => headers.append(k, vv));
       else if (v !== undefined) headers.set(k, v);
     }
@@ -102,5 +116,4 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`[runner] http://127.0.0.1:${PORT}  worker=${WORKER_PATH}`);
-  console.log(`[runner] ADMIN_PASSWORD=${ADMIN_PASSWORD}`);
 });

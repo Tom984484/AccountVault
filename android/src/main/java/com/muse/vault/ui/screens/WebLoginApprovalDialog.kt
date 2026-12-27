@@ -1,13 +1,11 @@
 package com.muse.vault.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +16,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,16 +26,29 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.muse.vault.core.ApiException
 import com.muse.vault.core.BiometricGate
 import com.muse.vault.core.WebLoginApproval
 import com.muse.vault.core.findFragmentActivity
 import com.muse.vault.ui.VaultViewModel
+import com.muse.vault.ui.components.MusePasswordField
 import com.muse.vault.ui.theme.LocalMuseColors
+import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * App 已登录状态下扫网页登录码后的二次确认。
- * 必须先展示浏览器/系统/网络摘要，用户确认；设备支持时再叠加生物识别或锁屏凭据。
+ *
+ * 流程：先展示浏览器/系统/网络摘要与实时倒计时并由用户确认；随后必须完成其中一种验证：
+ * 1) Keystore CryptoObject 绑定认证（API 30+ 允许强生物识别或设备锁屏凭据，API 26-29 仅强生物识别）；
+ * 2) 管理员密码回退：POST /api/mobile/reauth 由服务器验证成功后，才提交 approve。
+ * 设备不支持 CryptoObject、Activity 不可用、认证取消/失败、二维码过期时都不会直接提交 approve。
+ * 管理员密码只保存在本对话框的短暂输入状态中，提交时立即清空，不进入 ViewModel 状态或持久层。
  */
 @Composable
 fun WebLoginApprovalDialog(
@@ -47,25 +60,124 @@ fun WebLoginApprovalDialog(
     val colors = LocalMuseColors.current
     val context = LocalContext.current
     val activity = remember(context) { context.findFragmentActivity() }
-    val biometricAvailable = remember(context) { BiometricGate.isAvailable(context) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val remaining = ((approval.expiresAt - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+    val cryptoAvailable = remember(context) { BiometricGate.isAvailable(context) }
+    val disposed = remember(approval.qrToken) { AtomicBoolean(false) }
+    DisposableEffect(approval.qrToken) {
+        onDispose { disposed.set(true) }
+    }
 
-    val approveAction: () -> Unit = {
-        if (!busy) {
-            busy = true
-            error = null
-            viewModel.approveWebLogin(approval.qrToken) { result ->
-                busy = false
-                result.onSuccess { onApproved() }
-                    .onFailure { error = it.message ?: "确认登录网页失败，请重新扫码" }
-            }
+    var busy by remember(approval.qrToken) { mutableStateOf(false) }
+    var error by remember(approval.qrToken) { mutableStateOf<String?>(null) }
+    var promptShowing by remember(approval.qrToken) { mutableStateOf(false) }
+    // 没有可用 CryptoObject 或拿不到 Activity 时直接进入管理员密码模式，绝不直接批准。
+    var passwordMode by remember(approval.qrToken) { mutableStateOf(!cryptoAvailable || activity == null) }
+    var password by remember(approval.qrToken) { mutableStateOf("") }
+    var cooldownUntil by remember(approval.qrToken) { mutableStateOf(0L) }
+    var nowMs by remember(approval.qrToken) { mutableStateOf(System.currentTimeMillis()) }
+
+    // 切到后台/锁屏时立即清空尚未提交的管理员密码输入，回到前台后必须重新输入。
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, approval.qrToken) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) password = ""
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 每秒刷新剩余有效期与退避倒计时；到期后由下面的状态与点击守卫共同阻止提交。
+    LaunchedEffect(approval.qrToken) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+    val expired = nowMs >= approval.expiresAt
+    val remainingSeconds = ((approval.expiresAt - nowMs).coerceAtLeast(0L) + 999L) / 1000L
+    val cooldownSeconds = ((cooldownUntil - nowMs).coerceAtLeast(0L) + 999L) / 1000L
+    val canInteract = !busy && !promptShowing && !expired
+
+    val submitPassword: () -> Unit = submit@{
+        if (busy || promptShowing) return@submit
+        if (System.currentTimeMillis() >= approval.expiresAt) {
+            error = "二维码已过期，请重新扫码"
+            return@submit
+        }
+        val current = password
+        if (current.isEmpty()) {
+            error = "请输入管理员密码"
+            return@submit
+        }
+        if (System.currentTimeMillis() < cooldownUntil) {
+            error = "尝试次数过多，请 $cooldownSeconds 秒后再试"
+            return@submit
+        }
+        // 密码只作为本次服务器校验的一次性参数：先从输入框清除，再交给 ViewModel 在请求中使用。
+        password = ""
+        error = null
+        busy = true
+        viewModel.approveWebLoginWithPassword(approval.qrToken, approval.expiresAt, current) { result ->
+            busy = false
+            result.onSuccess { onApproved() }
+                .onFailure { failure ->
+                    error = failure.message ?: "管理员密码验证失败，请重试"
+                    val api = failure as? ApiException
+                    if (api?.status == 429) {
+                        val waitSeconds = (api.retryAfterSeconds ?: 30).coerceAtLeast(1).toLong()
+                        cooldownUntil = System.currentTimeMillis() + waitSeconds * 1000L
+                    }
+                }
         }
     }
 
+    val approveWithBiometric: () -> Unit = approve@{
+        if (busy || promptShowing) return@approve
+        val currentActivity = activity
+        if (!cryptoAvailable || currentActivity == null) {
+            passwordMode = true
+            error = "当前设备无法使用生物识别或设备锁屏验证，请输入管理员密码"
+            return@approve
+        }
+        if (System.currentTimeMillis() >= approval.expiresAt) {
+            error = "二维码已过期，请重新扫码"
+            return@approve
+        }
+        error = null
+        promptShowing = true
+        BiometricGate.authenticate(
+            activity = currentActivity,
+            qrToken = approval.qrToken,
+            expiresAt = approval.expiresAt,
+            title = "确认登录网页",
+            subtitle = "验证身份后允许该浏览器进入账号保险箱（AccountVault）",
+            onSuccess = { proof ->
+                promptShowing = false
+                if (!disposed.get() && !busy) {
+                    busy = true
+                    viewModel.approveWebLoginWithBiometric(proof) { result ->
+                        busy = false
+                        if (!disposed.get()) {
+                            result.onSuccess { onApproved() }
+                                .onFailure { error = it.message ?: "确认登录网页失败，请重新扫码" }
+                        }
+                    }
+                }
+            },
+            onFallback = { message ->
+                promptShowing = false
+                if (!disposed.get()) {
+                    passwordMode = true
+                    if (!message.isNullOrBlank()) error = message
+                }
+            },
+        )
+    }
+
+    val confirmEnabled = !busy && !promptShowing && !expired &&
+        (!passwordMode || (password.isNotEmpty() && cooldownSeconds == 0L))
+
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = { if (!busy && !promptShowing) onDismiss() },
         containerColor = colors.card,
         titleContentColor = colors.textPrimary,
         textContentColor = colors.textSecondary,
@@ -78,7 +190,7 @@ fun WebLoginApprovalDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "请在手机上核对这些信息，确认这是你刚刚在浏览器打开的账号保险箱登录页。",
+                    text = "请在手机上核对这些信息，确认这是你刚刚在浏览器打开的账号保险箱（AccountVault）登录页。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                 )
@@ -92,7 +204,7 @@ fun WebLoginApprovalDialog(
                         ApprovalSummaryRow("浏览器", approval.browser)
                         ApprovalSummaryRow("系统", approval.os)
                         ApprovalSummaryRow("网络地址", approval.ipMasked)
-                        ApprovalSummaryRow("剩余有效期", "$remaining 秒")
+                        ApprovalSummaryRow("剩余有效期", if (expired) "已过期" else "$remainingSeconds 秒")
                     }
                 }
                 Surface(
@@ -108,6 +220,14 @@ fun WebLoginApprovalDialog(
                         color = colors.accent,
                     )
                 }
+                if (expired) {
+                    Text(
+                        text = "二维码已过期，请重新扫码。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.danger,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
                 if (error != null) {
                     Text(
                         text = error.orEmpty(),
@@ -115,31 +235,74 @@ fun WebLoginApprovalDialog(
                         color = colors.danger,
                     )
                 }
-                if (biometricAvailable) {
+                if (passwordMode) {
                     Text(
-                        text = "继续需要先通过本机生物识别或锁屏验证。",
+                        text = if (cryptoAvailable && activity != null) {
+                            "请输入管理员密码，由服务器校验成功后再批准本次登录。"
+                        } else {
+                            "当前设备没有可用的强生物识别或设备锁屏凭据，请输入管理员密码，由服务器校验成功后再批准本次登录。"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textSecondary,
                     )
+                    MusePasswordField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = "管理员密码",
+                        placeholder = "ADMIN_PASSWORD",
+                        enabled = canInteract && cooldownSeconds == 0L,
+                        imeAction = ImeAction.Done,
+                        onImeAction = submitPassword,
+                    )
+                    Text(
+                        text = "管理员密码仅用于本次服务器二次验证，不会保存到本机。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                    )
+                    if (cooldownSeconds > 0L) {
+                        Text(
+                            text = "尝试次数过多，请 $cooldownSeconds 秒后再试。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.danger,
+                        )
+                    }
+                    if (cryptoAvailable && activity != null) {
+                        TextButton(
+                            onClick = {
+                                password = ""
+                                error = null
+                                passwordMode = false
+                            },
+                            enabled = canInteract,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("改用生物识别或设备锁屏验证", color = colors.accent)
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "继续需要先通过本机强生物识别或设备锁屏验证；验证结果会绑定到 Android Keystore 密钥。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                    )
+                    TextButton(
+                        onClick = {
+                            error = null
+                            passwordMode = true
+                        },
+                        enabled = canInteract,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("改用管理员密码验证", color = colors.accent)
+                    }
                 }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = !busy,
+                enabled = confirmEnabled,
                 onClick = {
-                    if (biometricAvailable && activity != null) {
-                        error = null
-                        BiometricGate.authenticate(
-                            activity = activity,
-                            title = "确认登录网页",
-                            subtitle = "验证身份后允许该浏览器进入账号保险箱",
-                            onSuccess = { approveAction() },
-                            onError = { error = it },
-                        )
-                    } else {
-                        approveAction()
-                    }
+                    if (passwordMode) submitPassword() else approveWithBiometric()
                 },
             ) {
                 if (busy) {
@@ -154,15 +317,15 @@ fun WebLoginApprovalDialog(
                     }
                 } else {
                     Text(
-                        text = if (biometricAvailable) "验证并确认" else "确认登录",
-                        color = colors.accent,
+                        text = "验证并确认",
+                        color = if (confirmEnabled) colors.accent else colors.textSecondary,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
         },
         dismissButton = {
-            TextButton(enabled = !busy, onClick = onDismiss) {
+            TextButton(enabled = !busy && !promptShowing, onClick = onDismiss) {
                 Text("取消", color = colors.textSecondary)
             }
         },

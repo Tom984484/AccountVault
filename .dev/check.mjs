@@ -1,4 +1,12 @@
-// 静态自检：app.js 里 $('x') 引用的 id 必须在 page.html 里存在；class 也要在 style.css 里定义
+/**
+ * 网页模板静态自检（在仓库根目录执行）：node .dev/check.mjs
+ * - app.js 中 $('x') 引用的 id 必须在 page.html 中存在；
+ * - JS / HTML 使用的 class 必须在 style.css 中定义；
+ * - 禁止 innerHTML / outerHTML / insertAdjacentHTML / document.write、内联 style 与内联事件属性；
+ *   内联事件扫描覆盖 page.html、app.js 与第三方 qrcode.js，拒绝任意 on[a-z]+\s*= 写法（不区分大小写）；
+ * - 脚本标签必须带 nonce。
+ * 缺失 id / class 或出现禁止写法时以非零退出码结束；未使用的 id 只提示不算错。
+ */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -6,6 +14,7 @@ const SRC = path.resolve('.dev/src');
 const js = readFileSync(path.join(SRC, 'app.js'), 'utf8');
 const html = readFileSync(path.join(SRC, 'page.html'), 'utf8');
 const css = readFileSync(path.join(SRC, 'style.css'), 'utf8');
+const qrLib = readFileSync(path.join(SRC, 'qrcode.js'), 'utf8');
 
 const htmlIds = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
 const jsIds = new Set([...js.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]));
@@ -32,7 +41,14 @@ const problems = [];
 if (/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(jsCode)) problems.push('app.js 出现了 innerHTML 类写法');
 if (/style\s*=/.test(html.replace(/<style[\s\S]*?<\/style>/g, ''))) problems.push('page.html 出现了内联 style 属性');
 if (/<script(?![^>]*nonce)/.test(html)) problems.push('page.html 有脚本缺 nonce');
-if (/on(click|change|input|submit)\s*=/.test(html)) problems.push('page.html 出现了内联事件属性');
+const inlineEventHits = [];
+for (const [name, text] of [['page.html', html], ['app.js', js], ['qrcode.js', qrLib]]) {
+  for (const m of text.matchAll(/\son[a-z]+\s*=/gi)) {
+    const line = text.slice(0, m.index).split('\n').length;
+    inlineEventHits.push(name + ':' + line + ' (' + m[0].trim() + ')');
+  }
+}
+if (inlineEventHits.length) problems.push('前端源码出现了内联事件属性：' + inlineEventHits.join('、'));
 
 console.log('缺少的 id：', missingIds.length ? missingIds.join(', ') : '无');
 console.log('HTML 里未被 JS 引用的 id：', unusedIds.length ? unusedIds.join(', ') : '无');

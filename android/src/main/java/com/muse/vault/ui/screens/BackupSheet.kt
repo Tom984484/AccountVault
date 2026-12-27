@@ -38,6 +38,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,17 +48,27 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.muse.vault.core.BoundedTextResult
+import com.muse.vault.core.MAX_SENSITIVE_TEXT_BYTES
 import com.muse.vault.core.fileDateStamp
+import com.muse.vault.core.readBoundedUtf8Text
 import com.muse.vault.ui.VaultViewModel
 import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.components.MusePasswordField
 import com.muse.vault.ui.components.NoticeBox
+import com.muse.vault.ui.components.OnAppStopped
+import com.muse.vault.ui.components.OneShotPayload
 import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * 加密 JSON 备份底部抽屉：导出前验证管理员密码并把结果写入用户选择的文件；
+ * 导入时读取备份文件、再次验证密码，并选择冲突策略（skip / merge-new / overwrite）。
+ * 密码只在输入框与本次请求间传递，不写入持久化状态。
+ */
 private const val CONFLICT_SKIP = "skip"
 private const val CONFLICT_MERGE_NEW = "merge-new"
 private const val CONFLICT_OVERWRITE = "overwrite"
@@ -84,13 +95,38 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
     var importError by remember { mutableStateOf<String?>(null) }
     var importNotice by remember { mutableStateOf<String?>(null) }
 
+    // 每次进入后台推进一代：在途请求或文件读取返回时若代数已变，不再把敏感内容写回界面状态。
+    var sensitiveEpoch by remember { mutableStateOf(0) }
+    // 仅一次系统“另存为”往返期间保管待写备份 JSON；界面 remember 状态在 ON_STOP 时照常清空。
+    val pendingExportJson = remember { OneShotPayload<String>() }
+
+    fun clearSensitiveState() {
+        sensitiveEpoch += 1
+        exportPassword = ""
+        exportedJson = null
+        exportError = null
+        exportNotice = null
+        importPassword = ""
+        importJson = null
+        importFileName = ""
+        importError = null
+        importNotice = null
+    }
+
+    OnAppStopped { clearSensitiveState() }
+    DisposableEffect(Unit) {
+        onDispose { pendingExportJson.clear() }
+    }
+
     val exportFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri: Uri? ->
-        val json = exportedJson
+        val json = pendingExportJson.take()
         if (uri != null && json != null) {
+            val epochAtStart = sensitiveEpoch
             scope.launch {
                 val saved = writeTextFile(context, uri, json)
+                if (epochAtStart != sensitiveEpoch) return@launch
                 exportNotice = if (saved) "加密备份已保存到所选文件" else null
                 exportError = if (saved) null else "写入备份文件失败，请重试或改用复制"
             }
@@ -101,16 +137,26 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
+                val epochAtStart = sensitiveEpoch
                 importError = null
                 importNotice = null
-                val loaded = readTextFile(context, uri)
-                if (loaded == null) {
-                    importError = "读取备份文件失败，请确认文件可访问"
-                } else if (loaded.length > 3_000_000) {
-                    importError = "备份文件过大，最大允许 2 MB 的加密备份"
-                } else {
-                    importJson = loaded
-                    importFileName = displayName(context, uri) ?: "已选择的备份文件"
+                val loaded = readBoundedUtf8Text(context, uri)
+                if (epochAtStart != sensitiveEpoch) return@launch
+                when (loaded) {
+                    is BoundedTextResult.Loaded -> {
+                        importJson = loaded.text
+                        importFileName = displayName(context, uri) ?: "已选择的备份文件"
+                    }
+                    BoundedTextResult.TooLarge -> {
+                        importJson = null
+                        importFileName = ""
+                        importError = "备份文件过大，最大允许 2 MiB（$MAX_SENSITIVE_TEXT_BYTES 字节）的加密备份"
+                    }
+                    BoundedTextResult.Unreadable -> {
+                        importJson = null
+                        importFileName = ""
+                        importError = "读取备份文件失败，请确认文件可访问"
+                    }
                 }
             }
         }
@@ -135,7 +181,7 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("加密备份与恢复", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
                     Text(
-                        "AES-256-GCM + 完整性签名，恢复时必须使用同一 ENCRYPTION_KEY",
+                        "AES-256-GCM + 完整性签名；恢复优先用当前 ENCRYPTION_KEY，轮换期可用 ENCRYPTION_KEY_OLD 解密旧备份，恢复后以当前主密钥重新加密保存",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textSecondary,
                     )
@@ -181,14 +227,16 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                             exportError = null
                             exportNotice = null
                             exporting = true
+                            val epochAtStart = sensitiveEpoch
+                            val password = exportPassword
                             scope.launch {
-                                val password = exportPassword
                                 val result = viewModel.exportBackup(password)
                                 exporting = false
+                                if (epochAtStart != sensitiveEpoch) return@launch
                                 result.onSuccess { json ->
                                     exportedJson = json
                                     exportPassword = ""
-                                    exportNotice = "已生成加密备份（${json.toByteArray().size} 字节），可保存为文件或复制"
+                                    exportNotice = "已生成加密备份（${json.toByteArray(Charsets.UTF_8).size} 字节），可保存为文件或复制"
                                 }.onFailure { exportError = it.message ?: "导出备份失败" }
                             }
                         }
@@ -221,7 +269,12 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Button(
-                        onClick = { exportFileLauncher.launch("vault-backup-${fileDateStamp()}.json") },
+                        onClick = {
+                            exportedJson?.let { json ->
+                                pendingExportJson.put(json)
+                                exportFileLauncher.launch("vault-backup-${fileDateStamp()}.json")
+                            }
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .height(46.dp),
@@ -236,7 +289,7 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                     OutlinedButton(
                         onClick = {
                             exportedJson?.let { json ->
-                                viewModel.copyText("账号保险箱加密备份", json, "加密备份已复制")
+                                viewModel.copyText("账号保险箱（AccountVault）加密备份", json, "加密备份已复制")
                             }
                         },
                         modifier = Modifier
@@ -269,7 +322,7 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             SectionLabel("从加密备份恢复")
             Spacer(Modifier.height(4.dp))
             Text(
-                "选择之前导出的加密 JSON 文件。备份必须由当前 Worker 的同一个 ENCRYPTION_KEY 加密。",
+                "选择之前导出的加密 JSON 文件。恢复优先用当前 Worker 的 ENCRYPTION_KEY；密钥轮换期可配置 ENCRYPTION_KEY_OLD 解密旧备份，恢复后以当前主密钥重新加密保存。",
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.textSecondary,
             )
@@ -363,10 +416,13 @@ fun BackupSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                             importError = null
                             importNotice = null
                             importing = true
+                            val epochAtStart = sensitiveEpoch
+                            val password = importPassword
+                            val mode = conflictMode
                             scope.launch {
-                                val password = importPassword
-                                val result = viewModel.importBackup(password, conflictMode, json)
+                                val result = viewModel.importBackup(password, mode, json)
                                 importing = false
+                                if (epochAtStart != sensitiveEpoch) return@launch
                                 result.onSuccess { response ->
                                     importNotice = "恢复完成：新增 ${response.imported}，跳过 ${response.skipped}，覆盖 ${response.overwritten}（备份共 ${response.totalInBackup} 条）"
                                     importPassword = ""
@@ -412,15 +468,6 @@ private suspend fun writeTextFile(context: Context, uri: Uri, text: String): Boo
             } ?: return@runCatching false
             true
         }.getOrDefault(false)
-    }
-
-private suspend fun readTextFile(context: Context, uri: Uri): String? =
-    withContext(Dispatchers.IO) {
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-                reader.readText()
-            }
-        }.getOrNull()
     }
 
 private fun displayName(context: Context, uri: Uri): String? {

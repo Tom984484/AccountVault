@@ -45,6 +45,11 @@ import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 
+/**
+ * 侧边抽屉：展示账号总览 / 全部账号 / 未分组 / 标签分组入口与数量，
+ * 以及标签管理、外观、安全、备份、扫一扫登录网页、退出登录等操作入口。
+ * 只通过回调通知 VaultScreen，不直接操作 ViewModel。
+ */
 @Composable
 fun VaultDrawerContent(
     state: VaultUiState,
@@ -78,7 +83,7 @@ fun VaultDrawerContent(
                 Spacer(Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = "账号保险箱",
+                        text = "账号保险箱（AccountVault）",
                         style = MaterialTheme.typography.titleLarge,
                         color = colors.textPrimary,
                     )

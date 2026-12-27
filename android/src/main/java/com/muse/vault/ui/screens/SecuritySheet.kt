@@ -60,6 +60,10 @@ import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 import kotlinx.coroutines.launch
 
+/**
+ * 安全设置底部抽屉：应用启动生物识别锁、禁止截屏、剪贴板清除时长与已登录设备列表。
+ * 设置修改立即写入 SecureStore；刷新设备与退出设备经 ViewModel 发起，并展示结果/错误。
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
@@ -119,14 +123,14 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             Spacer(Modifier.height(14.dp))
 
             SettingSwitchRow(
-                title = "应用启动生物识别锁",
+                title = "应用启动锁",
                 subtitle = if (biometricAvailable) {
-                    "回到 App 时使用指纹、面容或设备锁屏凭据解锁；锁定后清空内存中的明文缓存"
+                    "回到 App 时优先使用强生物识别或设备锁屏凭据解锁；不可用时需输入管理员密码，锁定后清空内存中的明文缓存"
                 } else {
-                    "此设备未配置可用的生物识别或锁屏凭据"
+                    "此设备未配置可用的强生物识别或锁屏凭据；启用后每次解锁需输入管理员密码并由服务器验证"
                 },
                 checked = settings.biometricLock,
-                enabled = biometricAvailable || settings.biometricLock,
+                enabled = true,
                 onCheckedChange = viewModel::setBiometricLock,
             )
             Spacer(Modifier.height(8.dp))

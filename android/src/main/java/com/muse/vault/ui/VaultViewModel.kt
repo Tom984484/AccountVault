@@ -15,12 +15,14 @@ import com.muse.vault.core.AppTheme
 import com.muse.vault.core.AuthState
 import com.muse.vault.core.BackupImportResponse
 import com.muse.vault.core.BatchImportResponse
+import com.muse.vault.core.BiometricApprovalProof
 import com.muse.vault.core.GroupFilter
 import com.muse.vault.core.LiveTotp
 import com.muse.vault.core.LoginRequest
 import com.muse.vault.core.LoginUiState
 import com.muse.vault.core.PairExchangeRequest
 import com.muse.vault.core.PairQrPayload
+import com.muse.vault.core.PairQrConfirmation
 import com.muse.vault.core.RevealedSecret
 import com.muse.vault.core.SessionDto
 import com.muse.vault.core.ServerAddress
@@ -49,6 +51,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.floor
 
 /**
@@ -79,6 +82,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     private var searchJob: Job? = null
     private var pageGeneration: Int = 0
     private var groupBeforeSearch: GroupFilter? = null
+    /** 待用户确认的扫码配对码：只存在于内存，确认前不发请求，取消、失败或登出即丢弃。 */
+    private var pendingPairCode: String? = null
 
     init {
         viewModelScope.launch {
@@ -101,16 +106,24 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         val store = container.store
         if (!store.hasSession()) {
             stopTicker()
+            pendingPairCode = null
             _state.value = VaultUiState()
+            val storageNotice = if (store.consumeSessionClearedNotice()) {
+                "本机安全存储已重建，请重新登录。"
+            } else {
+                null
+            }
             _login.value = LoginUiState(
                 checking = false,
                 serverInput = store.baseUrl,
+                error = storageNotice,
                 hasStoredSession = false,
             )
             _auth.value = AuthState.LoggedOut
             return
         }
 
+        pendingPairCode = null
         _login.update {
             it.copy(
                 checking = true,
@@ -118,6 +131,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 error = null,
                 hasStoredSession = false,
                 serverInput = store.baseUrl,
+                pairConfirmation = null,
             )
         }
         try {
@@ -126,7 +140,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             loadFirstPage(showLoading = true)
         } catch (e: ApiException) {
             if (e.status == 401 || e.status == 403) {
-                store.clearCredentials()
+                withContext(Dispatchers.IO) { store.clearCredentials() }
                 stopTicker()
                 _state.value = VaultUiState()
                 _auth.value = AuthState.LoggedOut
@@ -179,7 +193,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             _login.update { it.copy(error = e.message ?: "服务器地址无效") }
             return
         }
-        _login.update { it.copy(busy = true, error = null, serverInput = normalized) }
+        pendingPairCode = null
+        _login.update { it.copy(busy = true, error = null, serverInput = normalized, pairConfirmation = null) }
         viewModelScope.launch {
             try {
                 val deviceId = container.store.ensureDeviceId()
@@ -190,7 +205,13 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                         LoginRequest(password = password, deviceId = deviceId, deviceName = deviceName),
                     )
                 }
-                container.store.saveSession(normalized, deviceId, deviceName, tokens)
+                val saved = withContext(Dispatchers.IO) {
+                    container.store.saveSession(normalized, deviceId, deviceName, tokens)
+                }
+                if (!saved) {
+                    _login.update { it.copy(busy = false, error = "本机安全存储写入失败，登录凭证未保存，请重试") }
+                    return@launch
+                }
                 _login.update { it.copy(busy = false, error = null, serverInput = normalized) }
                 enterVault()
                 loadFirstPage(showLoading = true)
@@ -206,11 +227,12 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     fun loginWithQr(rawPayload: String) {
         if (_login.value.busy) return
+        if (_login.value.pairConfirmation != null) return
         val payload = runCatching {
             AppJson.decodeFromString<PairQrPayload>(rawPayload)
         }.getOrNull()
         if (payload == null || payload.serverUrl.isBlank() || payload.pairCode.isBlank()) {
-            emitToast("二维码内容无法识别，请使用账号保险箱网页端生成的绑定二维码")
+            emitToast("二维码内容无法识别，请使用账号保险箱（AccountVault）网页端生成的绑定二维码")
             return
         }
         val normalized = try {
@@ -219,19 +241,73 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             emitToast("二维码服务器地址无效：${e.message ?: "仅支持 HTTPS"}")
             return
         }
-        _login.update { it.copy(busy = true, error = null, serverInput = normalized) }
+        val pairCode = payload.pairCode.trim()
+        if (pairCode.isEmpty()) {
+            emitToast("二维码内容无法识别，请使用账号保险箱（AccountVault）网页端生成的绑定二维码")
+            return
+        }
+        val host = normalized.toHttpUrlOrNull()?.host ?: normalized
+        // 这里只准备确认信息：不发配对请求、不改 serverInput、不覆盖 store.baseUrl。
+        // 只有用户在确认弹窗中手动点「确认并绑定」后，confirmQrLogin() 才会使用目标服务器。
+        pendingPairCode = pairCode
+        _login.update {
+            it.copy(
+                error = null,
+                pairConfirmation = PairQrConfirmation(origin = normalized, host = host),
+            )
+        }
+    }
+
+    /** 用户取消扫码配对：丢弃待确认的配对码，不发起任何网络请求，也不改变服务器地址。 */
+    fun cancelQrLogin() {
+        if (_login.value.busy) return
+        pendingPairCode = null
+        if (_login.value.pairConfirmation != null) {
+            _login.update { it.copy(pairConfirmation = null) }
+            emitToast("已取消扫码绑定，未连接该服务器")
+        }
+    }
+
+    /**
+     * 用户已在确认弹窗中核对并手动确认规范化后的目标服务器，才真正兑换配对码并保存会话。
+     * 配对码一次性消费；请求失败后必须重新扫码，不会残留可重放的待确认目标。
+     */
+    fun confirmQrLogin() {
+        if (_login.value.busy) return
+        val confirmation = _login.value.pairConfirmation ?: return
+        val pairCode = pendingPairCode
+        pendingPairCode = null
+        if (pairCode.isNullOrBlank()) {
+            _login.update { it.copy(pairConfirmation = null) }
+            emitToast("二维码绑定信息已失效，请重新扫码")
+            return
+        }
+        _login.update {
+            it.copy(
+                busy = true,
+                error = null,
+                serverInput = confirmation.origin,
+                pairConfirmation = null,
+            )
+        }
         viewModelScope.launch {
             try {
                 val deviceId = container.store.ensureDeviceId()
                 val deviceName = container.defaultDeviceName()
                 val tokens = withContext(Dispatchers.IO) {
                     container.repository.exchangePair(
-                        normalized,
-                        PairExchangeRequest(payload.pairCode.trim(), deviceId, deviceName),
+                        confirmation.origin,
+                        PairExchangeRequest(pairCode, deviceId, deviceName),
                     )
                 }
-                container.store.saveSession(normalized, deviceId, deviceName, tokens)
-                _login.update { it.copy(busy = false, error = null, serverInput = normalized) }
+                val saved = withContext(Dispatchers.IO) {
+                    container.store.saveSession(confirmation.origin, deviceId, deviceName, tokens)
+                }
+                if (!saved) {
+                    _login.update { it.copy(busy = false, error = "本机安全存储写入失败，登录凭证未保存，请重新扫码绑定") }
+                    return@launch
+                }
+                _login.update { it.copy(busy = false, error = null, serverInput = confirmation.origin) }
                 enterVault()
                 loadFirstPage(showLoading = true)
                 emitToast("扫码绑定成功，已进入保险箱")
@@ -264,6 +340,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     private fun handleSessionExpired() {
         stopTicker()
+        pendingPairCode = null
         _state.value = VaultUiState()
         _auth.value = AuthState.LoggedOut
         _login.update {
@@ -273,6 +350,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 hasStoredSession = false,
                 serverInput = container.store.baseUrl,
                 error = "登录状态已失效，请重新登录或扫码绑定。",
+                pairConfirmation = null,
             )
         }
     }
@@ -286,7 +364,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             } catch (e: Exception) {
                 // 网络不可达时仍然清除本机凭证；服务端设备可稍后在网页端撤销
             }
-            container.store.clearCredentials()
+            pendingPairCode = null
+            val cleared = withContext(Dispatchers.IO) { container.store.clearCredentials() }
             container.clipboard.clearIfOwned()
             stopTicker()
             _state.value = VaultUiState()
@@ -298,7 +377,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 hasStoredSession = false,
             )
             _auth.value = AuthState.LoggedOut
-            emitToast("已退出当前设备")
+            emitToast(
+                if (cleared) "已退出当前设备"
+                else "已退出当前设备；本机凭证清除未完成，请重新登录"
+            )
         }
     }
 
@@ -424,16 +506,6 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     fun visibleAccounts(): List<AccountMeta> {
         // 分页由服务端完成筛选/排序；这里只返回已加载的当前页，界面绝不一次性持有全量账号。
         return _state.value.accounts
-    }
-
-    fun groupCount(group: GroupFilter): Int {
-        val current = _state.value
-        return when (group) {
-            GroupFilter.Overview, GroupFilter.All -> current.summaryTotal
-            GroupFilter.Untagged -> current.summaryUntagged
-            is GroupFilter.Tag -> current.tagCounts
-                .firstOrNull { it.name.equals(group.name, ignoreCase = true) }?.count ?: 0
-        }
     }
 
     fun suggestedTagsForNewAccount(): List<String> {
@@ -683,7 +755,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             emitToast("验证码正在加载，请稍候")
             return
         }
-        copyText("账号保险箱验证码", display.code, "验证码已复制")
+        copyText("账号保险箱（AccountVault）验证码", display.code, "验证码已复制")
     }
 
     fun copyText(label: String, text: String, successMessage: String) {
@@ -738,11 +810,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
         val existing = _state.value.revealed[accountId]
         if (existing != null) {
-            copyText("账号保险箱密码", existing.password, "密码已复制")
+            copyText("账号保险箱（AccountVault）密码", existing.password, "密码已复制")
             return
         }
         revealSecret(accountId) { result ->
-            result.onSuccess { copyText("账号保险箱密码", it.password, "密码已复制") }
+            result.onSuccess { copyText("账号保险箱（AccountVault）密码", it.password, "密码已复制") }
                 .onFailure { emitToast("读取密码失败：${it.message ?: "请稍后重试"}") }
         }
     }
@@ -950,22 +1022,106 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun approveWebLogin(qrToken: String, onDone: (Result<Unit>) -> Unit) {
+    /**
+     * 管理员密码二次确认（应用锁密码回退、网页登录审批回退共用）。
+     * 密码只作为本次请求的一次性参数传给服务器，不进入 StateFlow、日志或持久层；
+     * 服务器验证失败（401/429/网络错误）一律返回失败。
+     */
+    fun reauthenticateAdmin(password: String, onDone: (Result<Unit>) -> Unit) {
+        if (password.isEmpty()) {
+            onDone(Result.failure(ApiException("请输入管理员密码", 400)))
+            return
+        }
+        if (_auth.value !is AuthState.LoggedIn) {
+            onDone(Result.failure(ApiException("登录状态已失效，请重新登录", 401)))
+            return
+        }
+        viewModelScope.launch { onDone(verifyAdminPassword(password)) }
+    }
+
+    private suspend fun verifyAdminPassword(password: String): Result<Unit> {
+        return try {
+            withContext(Dispatchers.IO) { container.repository.reauthenticateAdmin(password) }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            Result.failure(ApiException("验证管理员密码失败，请稍后重试", 0))
+        }
+    }
+
+    /**
+     * 生物识别/设备凭据路径：只接受 [com.muse.vault.core.BiometricGate] 在 Keystore CryptoObject
+     * 挑战真实完成后签发的一次性凭据。凭据被消费后立即作废；过期或非登录态不会提交 approve。
+     */
+    fun approveWebLoginWithBiometric(proof: BiometricApprovalProof, onDone: (Result<Unit>) -> Unit) {
+        if (!proof.consume()) {
+            onDone(Result.failure(ApiException("身份验证已失效，请重新验证", 401)))
+            return
+        }
+        if (_auth.value !is AuthState.LoggedIn) {
+            onDone(Result.failure(ApiException("登录状态已失效，请重新登录", 401)))
+            return
+        }
+        if (System.currentTimeMillis() >= proof.expiresAt) {
+            onDone(Result.failure(ApiException("二维码已过期，请重新扫码", 0)))
+            return
+        }
+        viewModelScope.launch { onDone(performQrApproval(proof.qrToken)) }
+    }
+
+    /**
+     * 管理员密码回退路径：先向服务器 POST /api/mobile/reauth 校验密码，成功后才提交 approve。
+     * 密码错误、限流、网络失败或二维码过期都不会调用 approve；密码不进入任何状态。
+     */
+    fun approveWebLoginWithPassword(
+        qrToken: String,
+        expiresAt: Long,
+        password: String,
+        onDone: (Result<Unit>) -> Unit,
+    ) {
+        if (_auth.value !is AuthState.LoggedIn) {
+            onDone(Result.failure(ApiException("登录状态已失效，请重新登录", 401)))
+            return
+        }
+        if (password.isEmpty()) {
+            onDone(Result.failure(ApiException("请输入管理员密码", 400)))
+            return
+        }
+        if (System.currentTimeMillis() >= expiresAt) {
+            onDone(Result.failure(ApiException("二维码已过期，请重新扫码", 0)))
+            return
+        }
         viewModelScope.launch {
-            try {
-                val response = withContext(Dispatchers.IO) { container.repository.approveQrLogin(qrToken) }
-                if (response.ok && response.status == "approved") {
-                    onDone(Result.success(Unit))
-                } else {
-                    onDone(Result.failure(ApiException("确认登录网页失败，请重新扫码", 0)))
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ApiException) {
-                onDone(Result.failure(e))
-            } catch (e: Exception) {
-                onDone(Result.failure(ApiException("确认登录网页失败，请稍后重试", 0)))
+            val verified = verifyAdminPassword(password)
+            if (verified.isFailure) {
+                onDone(verified)
+                return@launch
             }
+            if (System.currentTimeMillis() >= expiresAt) {
+                onDone(Result.failure(ApiException("二维码已过期，请重新扫码", 0)))
+                return@launch
+            }
+            onDone(performQrApproval(qrToken))
+        }
+    }
+
+    private suspend fun performQrApproval(qrToken: String): Result<Unit> {
+        return try {
+            val response = withContext(Dispatchers.IO) { container.repository.approveQrLogin(qrToken) }
+            if (response.ok && response.status == "approved") {
+                Result.success(Unit)
+            } else {
+                Result.failure(ApiException("确认登录网页失败，请重新扫码", 0))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            Result.failure(ApiException("确认登录网页失败，请稍后重试", 0))
         }
     }
 
@@ -994,7 +1150,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         return try {
             val response = withContext(Dispatchers.IO) { container.repository.deleteSession(deviceId) }
             if (response.current == true || response.currentDevice == true) {
-                container.session.expire()
+                // 清除凭证使用同步提交，放在 IO 线程执行，避免阻塞主线程。
+                withContext(Dispatchers.IO) { container.session.expire() }
             } else {
                 loadDevices()
             }

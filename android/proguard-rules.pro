@@ -1,4 +1,6 @@
-# Kotlinx Serialization: keep generated serializers referenced only through reflection by the converter
+# Kotlinx Serialization: the Retrofit converter resolves DTO serializers at runtime.
+# Generated serializers and the serializer() accessor on @Serializable classes stay intact;
+# the companion field is kept only on classes annotated with @Serializable.
 -keepattributes *Annotation*, InnerClasses, Signature, Exceptions
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
@@ -7,8 +9,9 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 -keep,includedescriptorclasses class com.muse.vault.**$$serializer { *; }
--keepclassmembers class com.muse.vault.** {
-    *** Companion;
+-if @kotlinx.serialization.Serializable class com.muse.vault.**
+-keepclassmembers class <1> {
+    static <1>$* Companion;
 }
 -keepclasseswithmembers class com.muse.vault.** {
     kotlinx.serialization.KSerializer serializer(...);

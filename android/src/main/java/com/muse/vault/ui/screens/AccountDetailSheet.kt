@@ -46,6 +46,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.muse.vault.core.AccountMeta
 import com.muse.vault.core.TotpMath
@@ -57,12 +59,22 @@ import com.muse.vault.ui.components.MuseAvatar
 import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.components.MuseTagPill
 import com.muse.vault.ui.components.NoticeBox
+import com.muse.vault.ui.components.OnAppStopped
 import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.components.TotpPill
 import com.muse.vault.ui.theme.LocalMuseColors
 import com.muse.vault.ui.theme.MonoNumeric
 import kotlinx.coroutines.launch
 
+/**
+ * 账号详情底部抽屉：展示账号元数据，按需向服务端读取密码/2FA 种子，支持显示/隐藏与复制。
+ * 删除入口在右上角，点击后在本组件内二次确认；底部右侧按钮为「取消」。
+ *
+ * @param account 要展示的账号元数据
+ * @param onDismiss 关闭抽屉
+ * @param onEdit 请求进入编辑
+ * @param onDeleted 删除成功后通知上层刷新列表
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AccountDetailSheet(
@@ -74,6 +86,7 @@ fun AccountDetailSheet(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val colors = LocalMuseColors.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val secret = state.revealed[account.id]
@@ -83,10 +96,20 @@ fun AccountDetailSheet(
     var deleteError by remember(account.id) { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember(account.id) { mutableStateOf(false) }
 
+    // 离开前台时收起明文并丢弃缓存的敏感字段；回到前台后需重新点击“显示”或复制。
+    OnAppStopped {
+        showSensitive = false
+        revealError = null
+        viewModel.hideSecret(account.id)
+    }
+
     val reveal = {
         revealError = null
         viewModel.revealSecret(account.id) { result ->
-            result.onFailure {
+            result.onSuccess {
+                // 请求在途期间已进入后台：立即丢弃迟到的明文缓存。
+                if (!showSensitive) viewModel.hideSecret(account.id)
+            }.onFailure {
                 showSensitive = false
                 revealError = it.message ?: "读取失败，请稍后重试"
             }
@@ -96,11 +119,15 @@ fun AccountDetailSheet(
         if (account.hasTotp) {
             val current = secret?.totpSecret
             if (current != null) {
-                viewModel.copyText("账号保险箱 2FA 种子", current, "2FA 种子已复制")
+                viewModel.copyText("账号保险箱（AccountVault） 2FA 种子", current, "2FA 种子已复制")
             } else {
                 viewModel.revealSecret(account.id) { result ->
                     result.onSuccess {
-                        viewModel.copyText("账号保险箱 2FA 种子", it.totpSecret, "2FA 种子已复制")
+                        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                            viewModel.copyText("账号保险箱（AccountVault） 2FA 种子", it.totpSecret, "2FA 种子已复制")
+                        } else {
+                            viewModel.hideSecret(account.id)
+                        }
                     }.onFailure {
                         revealError = it.message ?: "读取失败，请稍后重试"
                     }
@@ -210,7 +237,7 @@ fun AccountDetailSheet(
                     )
                     if (account.account.isNotBlank()) {
                         IconButton(
-                            onClick = { viewModel.copyText("账号保险箱-账号", account.account, "账号已复制") },
+                            onClick = { viewModel.copyText("账号保险箱（AccountVault）-账号", account.account, "账号已复制") },
                             modifier = Modifier.size(34.dp),
                         ) {
                             Icon(
@@ -235,7 +262,7 @@ fun AccountDetailSheet(
                     )
                     if (account.email.isNotBlank()) {
                         IconButton(
-                            onClick = { viewModel.copyText("账号保险箱-邮箱", account.email, "邮箱已复制") },
+                            onClick = { viewModel.copyText("账号保险箱（AccountVault）-邮箱", account.email, "邮箱已复制") },
                             modifier = Modifier.size(34.dp),
                         ) {
                             Icon(

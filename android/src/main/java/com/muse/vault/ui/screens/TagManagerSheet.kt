@@ -50,6 +50,10 @@ import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 import kotlinx.coroutines.launch
 
+/**
+ * 标签管理底部抽屉：创建、重命名、删除标签，并提供常用平台快捷项。
+ * 重命名/删除由服务端同步更新关联账号上的标签；操作结果用于刷新抽屉内列表。
+ */
 private val PRESET_PLATFORMS = listOf(
     "Google", "GitHub", "X", "Discord", "TikTok",
     "PayPal", "OpenAI", "Apple", "Microsoft", "Telegram",

@@ -4,6 +4,12 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
+/**
+ * 网络 DTO 与界面状态模型。
+ * 字段名与 backend/worker.js 的 JSON 键一致；服务端可能省略的字段都带默认值。
+ * 界面状态类（AuthState、GroupFilter、AppSettings 等）仅用于 Compose 状态，不参与序列化。
+ */
+
 /* ==================== 原生移动端认证 DTO ==================== */
 
 @Serializable
@@ -18,6 +24,10 @@ data class RefreshRequest(
     val deviceId: String,
     val refreshToken: String,
 )
+
+/** 二次验密请求：仅用于确认当前持令牌用户知道管理员密码，不换取任何新令牌，也不会写入持久层。 */
+@Serializable
+data class AdminReauthRequest(val password: String)
 
 @Serializable
 data class PairExchangeRequest(
@@ -52,6 +62,7 @@ data class TokenResponse(
 data class ErrorDto(
     val error: String = "请求失败",
     val code: String? = null,
+    val retryAfterSeconds: Int? = null,
 )
 
 @Serializable
@@ -383,6 +394,16 @@ data class LoginUiState(
     val busy: Boolean = false,
     val error: String? = null,
     val hasStoredSession: Boolean = false,
+    val pairConfirmation: PairQrConfirmation? = null,
+)
+
+/**
+ * 扫码配对的目标确认信息：只含规范化后的服务器源站与主机名，供界面明确展示并由用户手动确认。
+ * 二维码里的配对码只保存在 ViewModel 的私有字段中，不进入该模型、界面状态或日志。
+ */
+data class PairQrConfirmation(
+    val origin: String,
+    val host: String,
 )
 
 data class VaultUiState(

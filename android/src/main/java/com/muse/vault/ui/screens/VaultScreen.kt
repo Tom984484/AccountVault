@@ -84,6 +84,11 @@ import com.muse.vault.ui.theme.LocalMuseColors
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
 
+/**
+ * 登录后的主界面：账号总览 / 账号列表 / 卡片网格、侧边抽屉、搜索、排序、视图切换与无感分页，
+ * 同时是账号详情、编辑、标签管理、安全、备份、外观、文本导入导出与扫码登录等弹层的宿主。
+ * 系统返回键逐级关闭弹层、详情、搜索与分组，回到「账号总览」后再按一次才退出 App。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VaultScreen(viewModel: VaultViewModel) {
@@ -545,7 +550,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
             onDismiss = { pendingWebLogin = null },
             onApproved = {
                 pendingWebLogin = null
-                viewModel.onQrScanError("已确认登录网页，浏览器将自动进入账号保险箱")
+                viewModel.onQrScanError("已确认登录网页，浏览器将自动进入账号保险箱（AccountVault）")
             },
         )
     }

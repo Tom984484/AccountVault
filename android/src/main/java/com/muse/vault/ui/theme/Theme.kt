@@ -19,6 +19,10 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.muse.vault.core.AppTheme
 
+/**
+ * 应用主题：浅色 / 深色 / 跟随系统三套配色与等宽数字字体 [MonoNumeric]。
+ * [LocalMuseColors] 提供自定义色板；[MuseVaultTheme] 按 [AppTheme] 选择色板并设置系统栏图标颜色。
+ */
 data class MuseColors(
     val background: Color,
     val card: Color,

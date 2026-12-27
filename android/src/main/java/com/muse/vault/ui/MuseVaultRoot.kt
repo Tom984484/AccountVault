@@ -42,6 +42,11 @@ import com.muse.vault.ui.screens.LoginScreen
 import com.muse.vault.ui.screens.VaultScreen
 import com.muse.vault.ui.theme.LocalMuseColors
 
+/**
+ * 应用根 Composable：根据 [AuthState] 在启动页、登录页与保险箱界面之间切换，
+ * 收集 ViewModel 的 Toast/错误事件，并在 [locked] 为 true 时显示应用锁遮罩。
+ * 锁屏遮罩会消费全部点击，防止触达下方内容。
+ */
 @Composable
 fun MuseVaultRoot(
     viewModel: VaultViewModel,
@@ -102,7 +107,7 @@ private fun SplashScreen() {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             BrandMark(size = 58.dp)
             Spacer(Modifier.height(16.dp))
-            Text("账号保险箱", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
+            Text("账号保险箱（AccountVault）", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
             Spacer(Modifier.height(6.dp))
             Text(
                 "正在恢复加密会话…",
@@ -152,7 +157,7 @@ private fun AppLockOverlay(onRequestUnlock: () -> Unit) {
             Text("应用已锁定", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
             Spacer(Modifier.height(6.dp))
             Text(
-                "验证指纹、面容或设备锁屏凭据后继续查看保险箱。已显示的密码与验证码缓存已清空。",
+                "验证指纹、面容、设备锁屏凭据或管理员密码后继续查看保险箱。已显示的密码与验证码缓存已清空。",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary,
                 textAlign = TextAlign.Center,

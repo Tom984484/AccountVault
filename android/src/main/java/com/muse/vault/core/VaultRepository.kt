@@ -20,6 +20,15 @@ class VaultRepository(
 
     suspend fun refreshForStartup(): TokenResponse = hub.forceRefreshForStartup()
 
+    /**
+     * 管理员密码二次确认。密码只作为本次请求体发送给当前已登录的服务器，不落盘、不记日志。
+     * 失败抛 ApiException：401 密码错误、429 限流（retryAfterSeconds 可用于退避倒计时）。
+     */
+    suspend fun reauthenticateAdmin(password: String) {
+        val response = apiCall { api().reauthAdmin(AdminReauthRequest(password)) }
+        if (!response.ok) throw ApiException("管理员密码验证失败，请重试", 401)
+    }
+
     suspend fun getAccounts(
         limit: Int = PAGE_SIZE,
         offset: Int = 0,

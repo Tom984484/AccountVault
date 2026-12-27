@@ -14,3 +14,18 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 # Set secrets out-of-band instead of putting them in [vars]:
 #   npx wrangler secret put ADMIN_PASSWORD --config backend/wrangler.toml
 #   npx wrangler secret put ENCRYPTION_KEY --config backend/wrangler.toml
+#
+# Secret requirements:
+#   ADMIN_PASSWORD  : at least 6 characters incl. upper/lower-case letters, a digit and a special character
+#                     (the 6-character minimum is intentionally preserved by project policy; longer random values are recommended).
+#   ENCRYPTION_KEY  : at least 32 UTF-8 bytes of high-entropy random material.
+#
+# Optional, only during a controlled key rotation (never set permanently):
+#   npx wrangler secret put ENCRYPTION_KEY_OLD --config backend/wrangler.toml
+#   ENCRYPTION_KEY_OLD lets decryptRecord / backup restore read old ciphertexts as a read-only fallback
+#   (backup restore still verifies the HMAC first and re-encrypts restored rows with the current ENCRYPTION_KEY).
+#   Remove the secret after all records have been re-encrypted.
+#
+# ALLOW_INSECURE_LOCAL_DEV=true is for the local loopback Node runner only. Never set it in production:
+# with it, HTTPS enforcement and Secure/__Host- cookies are relaxed, but only when the request host is
+# localhost / 127.0.0.1 / ::1.

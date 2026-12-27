@@ -61,7 +61,8 @@ import kotlin.math.roundToInt
 
 /**
  * 账号总览：登录后的默认落地页。
- * 只展示聚合状态、分组分布与最近 6 条账号，不会把全部账号一次性甩到屏幕上。
+ * 展示运行状态环、全部账号数、已启用 2FA 数、未分组数与标签分布，以及最近 6 条账号；
+ * 新增、标签管理、切换分组与打开账号均通过回调交给 VaultScreen。
  */
 @Composable
 fun OverviewContent(

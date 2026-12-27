@@ -14,8 +14,18 @@ import com.muse.vault.core.VaultRepository
  * 注意：这里绝不保存管理员密码或任何明文种子；令牌由 SecureStore 加密保存。
  */
 class AppContainer(context: Context) {
-    val store: SecureStore = SecureStore(context)
-    val clipboard: ClipboardHelper = ClipboardHelper(context)
+    private val appContext: Context = context.applicationContext
+
+    /**
+     * 安全存储初始化自行处理 Keystore / 加密首选项损坏并重建；若构造阶段仍抛出未预期异常，
+     * 这里退回不落盘的只读空态（sessionCleared 为 true），让应用进入登录页而不是启动崩溃循环。
+     */
+    val store: SecureStore = try {
+        SecureStore(appContext)
+    } catch (_: Exception) {
+        SecureStore.unavailable(appContext)
+    }
+    val clipboard: ClipboardHelper = ClipboardHelper(appContext)
     val session: SessionManager = SessionManager(store)
     val hub: NetworkHub = NetworkHub(store, session)
     val repository: VaultRepository = VaultRepository(hub, store)
@@ -31,12 +41,14 @@ class AppContainer(context: Context) {
     }
 }
 
+/** Application 入口：进程启动时创建唯一的 [AppContainer]，供 Activity 与 ViewModel 使用。 */
 class MuseVaultApp : Application() {
     lateinit var container: AppContainer
         private set
 
     override fun onCreate() {
         super.onCreate()
+        // 容器在应用进程启动时一次性创建；安全存储损坏不会以异常形式逃逸到这里。
         container = AppContainer(this)
     }
 }

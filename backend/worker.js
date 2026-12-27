@@ -1,10 +1,20 @@
 /**
- * Muse Vault - Security Hardened Edition v2 (Single-File Bundle)
- * 由 scripts/build.mjs 自动构建，源码位于 src/ 目录。
- * 绑定要求：
- * - D1 Database: DB
- * - Secret: ADMIN_PASSWORD (>= 6 位，含大小写英文字母、数字、特殊字符)
- * - Secret: ENCRYPTION_KEY (>= 32 字节 UTF-8 高强度随机密钥)
+ * 账号保险箱（AccountVault）Cloudflare Worker 单文件实现
+ *
+ * 同一个 Worker 同时提供：
+ * - 网页端界面（GET /、/login 返回的 HTML/CSS/JS 内嵌于本文件）
+ * - 网页端 Cookie + CSRF API
+ * - 原生 Android App 使用的 Bearer API
+ *
+ * 部署绑定与变量：
+ * - D1 Database 绑定：DB
+ * - Secret ADMIN_PASSWORD：至少 6 位，且含大写字母、小写字母、数字、特殊字符
+ * - Secret ENCRYPTION_KEY：UTF-8 字节长度至少 32 字节的高强度随机密钥
+ * - 可选 Secret ENCRYPTION_KEY_OLD：仅密钥轮换期间用于只读回退
+ * - 可选变量 ALLOW_INSECURE_LOCAL_DEV：仅本地运行器使用，生产环境不得设置
+ *
+ * 文件按 MODULE 注释分段。除 renderAppPage 由 .dev/src 经 .dev/build.mjs 生成外，
+ * 其余代码都以本文件为唯一源码。账号、会话、设备、配对码与限流状态均以密文写入 D1。
  */
 
 /* ==================== MODULE: src/crypto.js ==================== */
@@ -13,7 +23,7 @@
  * 加密与密钥派生模块 (AES-256-GCM + HKDF-SHA256 + AAD)
  * - 强制 ENCRYPTION_KEY 至少 32 字节（按 UTF-8 字节长度计算）
  * - v2 密文：独立 96-bit 随机 IV + AAD 绑定记录 ID 与上下文
- * - 兼容读取旧版 v1 密文（无 AAD，使用 v1 HKDF 上下文）
+ * - 兼容读取 v1 密文格式（无 AAD，使用 v1 HKDF 上下文）
  */
 
 const MIN_ENCRYPTION_KEY_BYTES = 32;
@@ -108,7 +118,7 @@ async function deriveAesKeyV2(secret, saltText = 'muse-vault-d1-encryption-salt-
 }
 
 /**
- * 派生旧版 v1 AES-256-GCM 密钥（仅用于兼容解密历史数据）
+ * 派生 v1 密文格式的 AES-256-GCM 密钥（仅用于读取 v1 密文）
  */
 async function deriveAesKeyV1(secret) {
   const cacheKey = 'v1|' + secret;
@@ -210,9 +220,10 @@ async function encryptRecordV2(recordId, data, secret) {
 
 /**
  * 解密记录：
- * - 支持 v2（带 AAD 验证）
- * - 兼容旧版 v1（无 AAD）
- * - 支持可选旧密钥 ENCRYPTION_KEY_OLD 仅用于受控密钥轮换期间只读回退
+ * - v2：AES-256-GCM + AAD 校验
+ * - v1：无 AAD 的兼容格式
+ * - 可选 fallbackSecret（ENCRYPTION_KEY_OLD）仅在主密钥解密失败时尝试；
+ *   返回的 usedFallbackKey 供调用方判断是否需要重新加密
  */
 async function decryptRecord(recordId, payload, primarySecret, fallbackSecret = null) {
   if (typeof payload !== 'string') {
@@ -363,7 +374,13 @@ function parseTotpInput(rawInput, explicitConfig = {}) {
       period = Number(uriPeriod);
     }
 
-    const rawLabel = decodeURIComponent((parsedUrl.pathname || '').replace(/^\/+/, ''));
+    // 标签部分可能包含恶意/损坏的百分号编码（如 %E0%A4%A）；解码失败必须返回结构化字段错误，不能抛出 URIError 变成 500。
+    let rawLabel = '';
+    try {
+      rawLabel = decodeURIComponent((parsedUrl.pathname || '').replace(/^\/+/, ''));
+    } catch {
+      return { error: 'otpauth:// 链接的标签编码无效' };
+    }
     if (rawLabel) {
       labelAccount = rawLabel.includes(':') ? rawLabel.split(':').slice(1).join(':').trim() : rawLabel.trim();
     }
@@ -479,27 +496,6 @@ async function generateTotpCode(secret, options = {}, timestampMs = Date.now()) 
   return String(binary % mod).padStart(digits, '0');
 }
 
-async function generateCurrentAndNextTotp(secret, options = {}, nowMs = Date.now()) {
-  const period = Number.isInteger(Number(options.period)) && Number(options.period) >= MIN_PERIOD && Number(options.period) <= MAX_PERIOD
-    ? Number(options.period)
-    : 30;
-  const digits = SUPPORTED_DIGITS.has(Number(options.digits)) ? Number(options.digits) : 6;
-  const algorithm = normalizeAlgorithm(options.algorithm || DEFAULT_TOTP_CONFIG.algorithm) || 'SHA1';
-
-  const currentWindow = Math.floor(nowMs / 1000 / period);
-  const currentCode = await generateTotpCode(secret, { algorithm, digits, period }, currentWindow * period * 1000);
-  const nextCode = await generateTotpCode(secret, { algorithm, digits, period }, (currentWindow + 1) * period * 1000);
-
-  return {
-    code: currentCode,
-    nextCode,
-    window: currentWindow,
-    period,
-    digits,
-    algorithm,
-  };
-}
-
 /**
  * 一次性生成从当前时间窗口开始的连续多个窗口验证码。
  * 前端可按窗口序号直接取用，不必每到换码就回服务端要一次。
@@ -524,7 +520,7 @@ async function generateTotpWindowList(secret, options = {}, nowMs = Date.now(), 
     digits,
     algorithm,
     codes,
-    // 兼容部署前就已打开的旧页面（旧前端读的是单窗口的 code / nextCode）
+    // 同时返回单窗口字段 code / nextCode，供只读取这两个字段的调用方使用
     code: codes[0],
     nextCode: codes[1] || '',
   };
@@ -533,15 +529,16 @@ async function generateTotpWindowList(secret, options = {}, nowMs = Date.now(), 
 /* ==================== MODULE: src/database.js ==================== */
 
 /**
- * D1 数据库访问与非破坏性自动初始化模块
- * - 保留原有 DB 绑定名称与 muse_accounts 表（确保旧数据无缝平滑升级）
- * - 兼容已有旧表结构，自动补充 version 列（乐观锁）
- * - 会话、登录限流、账号时间戳一律密文入库：D1 里不再保存明文会话信息与时间记录
- * - 首次运行会把旧的明文会话 / 限流表迁移或清理，并把账号的创建/更新时间挪进密文
+ * D1 数据库访问与幂等自动初始化
+ * - DB 绑定名与 muse_accounts 表名固定，保持对既有数据的兼容
+ * - 已有表缺少 version 列时自动补齐（乐观锁）
+ * - 会话、登录限流、设备、配对码、扫码状态一律以密文存储：D1 中不含明文会话信息与时间记录
+ * - 首次请求若检测到既有明文会话/限流表，会幂等迁移或清理，并把账号的创建/更新时间写入密文
  */
 
 let schemaReadyPromise = null;
 
+// 仅用于测试/隔离环境在切换 D1 绑定后重置「建表已完成」缓存；生产请求不会调用。
 function resetSchemaCache() {
   schemaReadyPromise = null;
 }
@@ -557,7 +554,7 @@ async function ensureDatabaseSchema(db, env) {
 }
 
 async function initSchema(db, env) {
-  // 1. 账号主表（与原版完全兼容，绝不破坏历史数据）
+  // 1. 账号主表（表名与列保持稳定，不破坏既有数据）
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS muse_accounts (
@@ -647,7 +644,7 @@ async function initSchema(db, env) {
 }
 
 /**
- * 一次性迁移：把旧版明文表里的内容搬进加密表 / 清掉，并把账号的明文时间戳挪进密文。
+ * 一次性迁移：把既有明文表里的数据搬进加密表或清理，并把账号的明文时间戳挪进密文。
  * 幂等：没有旧数据时不会产生任何写入。
  */
 async function migrateLegacyPlaintextTables(db, env) {
@@ -655,7 +652,7 @@ async function migrateLegacyPlaintextTables(db, env) {
   const done = await db.prepare("SELECT key FROM vault_meta WHERE key = 'storage_v2_migrated'").first();
   if (done) return;
 
-  // a) 旧会话表：把未过期的会话加密搬进 admin_sessions_v2，然后删掉旧表
+  // a) 既有明文会话表 admin_sessions：把未过期的会话加密搬进 admin_sessions_v2，然后删除该表
   const legacyTable = await db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'admin_sessions'")
     .first();
@@ -678,7 +675,6 @@ async function migrateLegacyPlaintextTables(db, env) {
             last_active_at: r.last_active_at,
             expires_at: r.expires_at,
             revoked: 0,
-            ua_hash: r.ua_hash || '',
           },
           env.ENCRYPTION_KEY
         );
@@ -689,14 +685,16 @@ async function migrateLegacyPlaintextTables(db, env) {
         // 跳过坏行
       }
     }
-    if (stmts.length > 0) await db.batch(stmts);
+    for (let i = 0; i < stmts.length; i += CLEANUP_BATCH_SIZE) {
+      await db.batch(stmts.slice(i, i + CLEANUP_BATCH_SIZE));
+    }
     await db.prepare('DROP TABLE IF EXISTS admin_sessions').run();
   }
 
   // b) 旧限流表只是临时计数，直接删除（限流状态会重置，不影响账号数据）
   await db.prepare('DROP TABLE IF EXISTS login_rate_limits').run();
 
-  // c) vault_meta 的 updated_at 不再保留明文时间
+  // c) vault_meta 的 updated_at 不保留明文时间（固定写 0）
   await db.prepare('UPDATE vault_meta SET updated_at = 0 WHERE updated_at != 0').run();
 
   // d) 账号的 created_at / updated_at：写进密文 payload，并把明文列清零
@@ -738,7 +736,7 @@ async function migrateLegacyPlaintextTables(db, env) {
 }
 
 /**
- * 一次性清理历史误写入的内部保留标签（尤其 __OVERVIEW__）：
+ * 一次性清理误写入的内部保留标签（尤其 __OVERVIEW__）：
  * 从账号密文与自定义标签列表中移除，避免网页端点击该标签被当作保留 scope 跳回总览。
  * 使用 vault_meta 标记保证只执行一次；读取时 normalizeTags 也同步过滤，双层兜底。
  */
@@ -779,7 +777,9 @@ async function cleanupReservedInternalTags(db, env) {
       // 解不开的记录原样保留，交由正常列表的 broken 处理
     }
   }
-  if (stmts.length > 0) await db.batch(stmts);
+  for (let i = 0; i < stmts.length; i += CLEANUP_BATCH_SIZE) {
+    await db.batch(stmts.slice(i, i + CLEANUP_BATCH_SIZE));
+  }
 
   const tagsRow = await getVaultMeta(db, TAGS_META_KEY);
   if (tagsRow) {
@@ -842,7 +842,7 @@ async function insertRawAccount(db, { id, payload }) {
     )
     .bind(id, payload)
     .run();
-  if (!res || res.success === false) {
+  if (!res || res.success === false || (res.meta?.changes ?? 0) !== 1) {
     throw new Error('数据库写入失败');
   }
   return res;
@@ -885,6 +885,70 @@ function updateRawAccountStmt(db, { id, payload, expectedVersion }) {
     .bind(payload, id, expectedVersion);
 }
 
+/**
+ * M-5：分批写入并逐条校验 D1 返回的 meta.changes。
+ * - 每条 op = { stmt, expectChanges=1, verify?, meta? }；只有 changes 等于预期才算 applied。
+ * - changes 为 0（版本冲突 / 条件不满足）或异常值进入 conflicts，调用方必须如实报告，不能计入成功数。
+ * - 某一批 db.batch 抛错 / 返回结果数量不符时立即停止：该批按 D1 语义视为未生效，之前已确认的批次保留在 applied。
+ * - 兼容极简本地 D1 mock（结果没有数值 meta.changes）时，可用 op.verify() 回读确认；真实 D1 永远走 changes 校验。
+ */
+async function runCheckedWriteBatch(db, ops) {
+  const applied = [];
+  const conflicts = [];
+  for (let i = 0; i < ops.length; i += CLEANUP_BATCH_SIZE) {
+    const chunk = ops.slice(i, i + CLEANUP_BATCH_SIZE);
+    let results;
+    try {
+      results = await db.batch(chunk.map((op) => op.stmt));
+    } catch (err) {
+      return {
+        applied,
+        conflicts,
+        failed: { message: err instanceof Error ? err.message : String(err), startIndex: i },
+      };
+    }
+    if (!Array.isArray(results) || results.length !== chunk.length) {
+      return { applied, conflicts, failed: { message: '批量写入返回结果数量不匹配', startIndex: i } };
+    }
+    for (let j = 0; j < chunk.length; j++) {
+      const op = chunk[j];
+      const result = results[j];
+      const meta = op.meta || {};
+      if (!result || result.success === false) {
+        conflicts.push({ ...meta, reason: 'write_failed' });
+        continue;
+      }
+      const rawChanges = result.meta ? result.meta.changes : undefined;
+      if (typeof rawChanges !== 'number' || !Number.isFinite(rawChanges)) {
+        let verified = false;
+        if (typeof op.verify === 'function') {
+          try {
+            verified = Boolean(await op.verify());
+          } catch {
+            verified = false;
+          }
+        }
+        if (verified) applied.push(meta);
+        else conflicts.push({ ...meta, reason: 'unverified' });
+        continue;
+      }
+      if (rawChanges === (op.expectChanges ?? 1)) {
+        applied.push(meta);
+      } else if (rawChanges === 0) {
+        conflicts.push({ ...meta, reason: 'conflict' });
+      } else {
+        conflicts.push({ ...meta, reason: 'unexpected_changes', changes: rawChanges });
+      }
+    }
+  }
+  return { applied, conflicts, failed: null };
+}
+
+async function accountPayloadMatches(db, id, expectedPayload) {
+  const row = await db.prepare('SELECT payload FROM muse_accounts WHERE id = ?').bind(id).first();
+  return Boolean(row && row.payload === expectedPayload);
+}
+
 async function getVaultMeta(db, key) {
   return db
     .prepare('SELECT key, payload, updated_at FROM vault_meta WHERE key = ?')
@@ -901,7 +965,7 @@ async function setVaultMeta(db, key, payload) {
     )
     .bind(key, payload, 0)
     .run();
-  if (!res || res.success === false) {
+  if (!res || res.success === false || (res.meta?.changes ?? 0) !== 1) {
     throw new Error('元数据写入失败');
   }
   return res;
@@ -930,6 +994,9 @@ const GLOBAL_SOFT_THRESHOLD = 12; // 窗口内全站累计失败超过它后，�
 const GLOBAL_MAX_DELAY_MS = 2000;
 const BASE_LOCKOUT_SECONDS = 60;
 const MAX_LOCKOUT_SECONDS = 3600; // 最长锁定 1 小时
+const FAIL_CLOSED_RETRY_AFTER_SECONDS = 3; // CAS 冲突耗尽 / 限流状态不可写时的保底等待时长（fail-closed）
+const REAUTH_FAIL_THRESHOLD = 5; // 二次验密独立命名空间：每个窗口内同一「会话/设备 + IP」的尝试次数上限
+const CLEANUP_BATCH_SIZE = 100; // 所有清理/批量写入按 ≤100 条分片，避免单条 D1 语句参数/子请求过大
 
 /* ==================== 配置与密码强度校验 ==================== */
 
@@ -971,8 +1038,9 @@ function validateRuntimeConfig(env) {
   const encKey = typeof env?.ENCRYPTION_KEY === 'string' ? env.ENCRYPTION_KEY : '';
   const encKeyBytes = getUtf8ByteLength(encKey);
   if (encKeyBytes < MIN_ENCRYPTION_KEY_BYTES) {
+    // 安全提示：绝不回显实际字节数/字符数（未认证访问者可见 503 响应），只给出最低要求。
     details.push(
-      `ENCRYPTION_KEY 强度不足：当前 UTF-8 字节长度为 ${encKeyBytes} 字节（字符长度 ${encKey.length}），必须至少为 ${MIN_ENCRYPTION_KEY_BYTES} 字节高强度随机密钥。`
+      `ENCRYPTION_KEY 长度不足，必须至少为 ${MIN_ENCRYPTION_KEY_BYTES} 字节（UTF-8）的高强度随机密钥。`
     );
   }
 
@@ -985,18 +1053,37 @@ function validateRuntimeConfig(env) {
   return null;
 }
 
-function isInsecureLocalDevAllowed(env) {
-  return String(env?.ALLOW_INSECURE_LOCAL_DEV || '').toLowerCase() === 'true';
+const LOCAL_DEV_LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function isLoopbackRequestHost(request) {
+  try {
+    return LOCAL_DEV_LOOPBACK_HOSTNAMES.has(new URL(request.url).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 非安全本地开发模式必须同时满足：显式开关 + 请求 URL 的主机名是回环地址。
+ * 仅设置环境变量而暴露在非回环主机（生产误配 / 通过反代或隧道转发）时一律不降级 HTTPS 与 Cookie。
+ */
+function isInsecureLocalDevAllowed(env, request) {
+  if (String(env?.ALLOW_INSECURE_LOCAL_DEV || '').toLowerCase() !== 'true') return false;
+  return Boolean(request) && isLoopbackRequestHost(request);
 }
 
 function enforceHttps(request, env) {
-  if (isInsecureLocalDevAllowed(env)) {
+  if (isInsecureLocalDevAllowed(env, request)) {
     return null;
   }
-  const url = new URL(request.url);
-  const forwardedProto = (request.headers.get('X-Forwarded-Proto') || '').toLowerCase();
-  const isHttps = url.protocol === 'https:' || forwardedProto === 'https';
-  if (!isHttps) {
+  // 只以 Worker 实际接收到的 URL 协议为准；不再信任客户端可伪造的 X-Forwarded-Proto。
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return jsonResponse({ error: '请求地址无效' }, 400);
+  }
+  if (url.protocol !== 'https:') {
     return jsonResponse({ error: '生产环境强制使用 HTTPS 访问' }, 403);
   }
   return null;
@@ -1008,7 +1095,9 @@ function generateCspNonce() {
   return randomTokenBase64Url(16);
 }
 
-function buildSecurityHeaders({ isHtml = false, cspNonce = null, isHttps = true } = {}) {
+// HSTS 由入口按本次请求的真实协议统一附加（见 applyTransportSecurityHeaders），
+// 因此这里的默认值是不输出 HSTS，避免本地 HTTP 开发响应误带 HSTS。
+function buildSecurityHeaders({ isHtml = false, cspNonce = null, isHttps = false } = {}) {
   const headers = {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
@@ -1157,16 +1246,26 @@ async function validateCsrf(request, session) {
 
 /* ==================== D1 持久化登录限流（加密存储：单 IP 锁定 + 全站失败降速） ==================== */
 
-function getClientIp(request) {
-  return (
-    request.headers.get('CF-Connecting-IP') ||
-    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-    'unknown'
-  );
+/**
+ * 客户端 IP（用于限流分桶）：
+ * - Cloudflare 生产环境只信任由边缘写入的 CF-Connecting-IP，绝不读取客户端可控的 X-Forwarded-For。
+ * - 仅当显式开启 ALLOW_INSECURE_LOCAL_DEV 且请求主机为回环地址时，才允许本地 Node 运行器回退到
+ *   X-Forwarded-For 首项（便于本地测试多 IP），否则退回 127.0.0.1。
+ * - 其余情况（无 CF 头的直接访问）统一归入 'unknown' 桶，由限流整体兜底。
+ */
+function getClientIp(request, env = null) {
+  const cfConnectingIp = (request.headers.get('CF-Connecting-IP') || '').trim();
+  if (cfConnectingIp) return cfConnectingIp.slice(0, 128);
+  if (env && isInsecureLocalDevAllowed(env, request)) {
+    const forwarded = (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim();
+    if (forwarded && forwarded.length <= 64) return forwarded;
+    return '127.0.0.1';
+  }
+  return 'unknown';
 }
 
-function getClientIpScopeKey(request) {
-  return `ip:${getClientIp(request)}`;
+function getClientIpScopeKey(request, env = null) {
+  return `ip:${getClientIp(request, env)}`;
 }
 
 function maskClientIp(ip) {
@@ -1266,11 +1365,11 @@ function lockSecondsForLevel(level) {
  * - 锁定到期后重新给一轮名额，并保留 lockLevel，下一次锁得更久（指数退避）
  */
 async function reserveLoginAttempt(env, request, nowMs = Date.now()) {
-  const ipKey = getClientIpScopeKey(request);
+  const ipKey = getClientIpScopeKey(request, env);
   const id = await keyedIndexId(env, 'limit', ipKey);
   const result = { blocked: false, retryAfterSeconds: 0 };
 
-  await mutateLimitState(env, id, (cur) => {
+  const mutation = await mutateLimitState(env, id, (cur) => {
     let n = 0;
     let w = nowMs;
     let l = 0;
@@ -1297,6 +1396,11 @@ async function reserveLoginAttempt(env, request, nowMs = Date.now()) {
     }
     return { n, w, l, lv };
   });
+  // H-1：CAS 重试耗尽（mutation.ok === false）时绝不能放行——按 fail-closed 直接拒绝并给出保底等待时长。
+  if (!mutation.ok) {
+    result.blocked = true;
+    result.retryAfterSeconds = Math.max(result.retryAfterSeconds, FAIL_CLOSED_RETRY_AFTER_SECONDS);
+  }
 
   return result;
 }
@@ -1305,11 +1409,11 @@ async function reserveLoginAttempt(env, request, nowMs = Date.now()) {
  * 密码校验失败后调用：达到阈值时上锁（指数退避），并给全站失败计数加一，返回需要给这次失败响应加的延迟。
  */
 async function recordLoginFailure(env, request, nowMs = Date.now()) {
-  const ipKey = getClientIpScopeKey(request);
+  const ipKey = getClientIpScopeKey(request, env);
   const id = await keyedIndexId(env, 'limit', ipKey);
   let retryAfterSeconds = 0;
 
-  await mutateLimitState(env, id, (cur) => {
+  const mutation = await mutateLimitState(env, id, (cur) => {
     const st = cur ? { ...cur } : { n: 1, w: nowMs, l: 0, lv: 0 };
     const n = Number(st.n) || 1;
     const l = Number(st.l) || 0;
@@ -1325,12 +1429,16 @@ async function recordLoginFailure(env, request, nowMs = Date.now()) {
     }
     return null; // 还没到阈值：名额已在进入登录时原子预占过，这里不用再写
   });
+  // 失败计数写入未能确认（并发冲突耗尽）时同样按 fail-closed 返回保底等待时长，避免静默丢失退避状态。
+  if (!mutation.ok) {
+    retryAfterSeconds = Math.max(retryAfterSeconds, FAIL_CLOSED_RETRY_AFTER_SECONDS);
+  }
 
   const delayMs = await bumpGlobalFailure(env, nowMs);
   return { retryAfterSeconds, delayMs };
 }
 
-// 全站失败计数：只用来给「失败响应」加延迟（拖慢分布式撞库），不再用它把管理员整体锁在门外
+// 全站失败计数：只用于给「失败响应」加延迟（拖慢分布式撞库），不锁定管理员
 async function bumpGlobalFailure(env, nowMs) {
   const id = await keyedIndexId(env, 'limit', LOGIN_LIMIT_GLOBAL_SCOPE);
   let count = 0;
@@ -1351,9 +1459,231 @@ async function bumpGlobalFailure(env, nowMs) {
 }
 
 async function clearIpLoginFailures(env, request) {
-  const ipKey = getClientIpScopeKey(request);
+  const ipKey = getClientIpScopeKey(request, env);
   const id = await keyedIndexId(env, 'limit', ipKey);
   await env.DB.prepare('DELETE FROM login_limits_v2 WHERE id = ?').bind(id).run().catch(() => {});
+}
+
+/* ==================== H-2：管理员密码二次验密独立限流 ==================== */
+
+/**
+ * 二次验密限流命名空间：principal（网页会话 sid 或移动设备 storeId）+ 客户端 IP。
+ * 与主登录的 `ip:<ip>` / `global:admin` 完全隔离：这里成功/失败都不会重置或清除主登录计数。
+ */
+function getReauthScopeKey(request, env, session, mobileAuth) {
+  let principal = '';
+  if (mobileAuth?.storeId) principal = `mdev:${mobileAuth.storeId}`;
+  else if (session?.sid) principal = `session:${session.sid}`;
+  if (!principal) return '';
+  return `reauth:${principal}|ip:${getClientIp(request, env)}`;
+}
+
+async function reserveReauthAttempt(env, scopeKey, nowMs = Date.now()) {
+  const id = await keyedIndexId(env, 'limit', scopeKey);
+  const result = { blocked: false, retryAfterSeconds: 0 };
+  const mutation = await mutateLimitState(env, id, (cur) => {
+    let n = 0;
+    let w = nowMs;
+    let l = 0;
+    let lv = 0;
+    if (cur) {
+      n = Number(cur.n) || 0;
+      w = Number(cur.w) || nowMs;
+      l = Number(cur.l) || 0;
+      lv = Number(cur.lv) || 0;
+      if (nowMs - w >= RATE_WINDOW_MS) { n = 0; w = nowMs; l = 0; lv = 0; }
+    }
+    if (l > nowMs) {
+      result.blocked = true;
+      result.retryAfterSeconds = Math.max(1, Math.ceil((l - nowMs) / 1000));
+      return null;
+    }
+    if (l > 0) { n = 0; l = 0; }
+    n += 1;
+    if (n > REAUTH_FAIL_THRESHOLD) {
+      lv += 1;
+      const lockSec = lockSecondsForLevel(lv);
+      l = nowMs + lockSec * 1000;
+      result.blocked = true;
+      result.retryAfterSeconds = lockSec;
+    }
+    return { n, w, l, lv };
+  });
+  if (!mutation.ok) {
+    result.blocked = true;
+    result.retryAfterSeconds = Math.max(result.retryAfterSeconds, FAIL_CLOSED_RETRY_AFTER_SECONDS);
+  }
+  return result;
+}
+
+async function recordReauthFailure(env, scopeKey, nowMs = Date.now()) {
+  const id = await keyedIndexId(env, 'limit', scopeKey);
+  let retryAfterSeconds = 0;
+  const mutation = await mutateLimitState(env, id, (cur) => {
+    const st = cur ? { ...cur } : { n: 1, w: nowMs, l: 0, lv: 0 };
+    const n = Number(st.n) || 1;
+    const l = Number(st.l) || 0;
+    if (l > nowMs) {
+      retryAfterSeconds = Math.max(1, Math.ceil((l - nowMs) / 1000));
+      return null;
+    }
+    if (n >= REAUTH_FAIL_THRESHOLD) {
+      const lv = (Number(st.lv) || 0) + 1;
+      const lockSec = lockSecondsForLevel(lv);
+      retryAfterSeconds = lockSec;
+      return { ...st, lv, l: nowMs + lockSec * 1000 };
+    }
+    return null;
+  });
+  if (!mutation.ok) {
+    retryAfterSeconds = Math.max(retryAfterSeconds, FAIL_CLOSED_RETRY_AFTER_SECONDS);
+  }
+  return { retryAfterSeconds };
+}
+
+async function clearReauthFailures(env, scopeKey) {
+  const id = await keyedIndexId(env, 'limit', scopeKey);
+  await env.DB.prepare('DELETE FROM login_limits_v2 WHERE id = ?').bind(id).run().catch(() => {});
+}
+
+/**
+ * 统一的「先预占、再验密、失败退避、成功清零」二次验密闸门。
+ * 返回 { ok: true } 或 { ok: false, reason: 'rate_limited', retryAfterSeconds } / { ok: false, reason: 'wrong_password' }。
+ */
+async function verifyAdminPasswordForReauth(request, env, session, mobileAuth, inputPassword, nowMs = Date.now()) {
+  const scopeKey = getReauthScopeKey(request, env, session, mobileAuth);
+  if (!scopeKey) return { ok: false, reason: 'rate_limited', retryAfterSeconds: FAIL_CLOSED_RETRY_AFTER_SECONDS };
+  const gate = await reserveReauthAttempt(env, scopeKey, nowMs);
+  if (gate.blocked) return { ok: false, reason: 'rate_limited', retryAfterSeconds: gate.retryAfterSeconds };
+  const valid = await verifyAdminPassword(inputPassword, env);
+  if (!valid) {
+    const fail = await recordReauthFailure(env, scopeKey, nowMs);
+    if (fail.retryAfterSeconds > 0) {
+      return { ok: false, reason: 'rate_limited', retryAfterSeconds: fail.retryAfterSeconds };
+    }
+    return { ok: false, reason: 'wrong_password' };
+  }
+  await clearReauthFailures(env, scopeKey);
+  return { ok: true };
+}
+
+function reauthRateLimitedResponse(retryAfterSeconds) {
+  const seconds = Math.max(1, Number(retryAfterSeconds) || FAIL_CLOSED_RETRY_AFTER_SECONDS);
+  return jsonResponse(
+    {
+      error: `尝试次数过多，请 ${seconds} 秒后再试`,
+      code: 'too_many_attempts',
+      retryAfterSeconds: seconds,
+    },
+    429,
+    { 'Retry-After': String(seconds) }
+  );
+}
+
+/* ==================== L-1：未认证端点宽松 IP 限流（独立命名空间） ==================== */
+
+const LOOSE_IP_WINDOW_MS = 60 * 1000; // 宽松限流固定 1 分钟窗口
+const QR_LOGIN_POLL_IP_LIMIT = 120; // 每 IP 每分钟最多轮询 120 次（正常 2 秒一轮 ≈ 30 次/分钟）
+const MOBILE_PAIR_EXCHANGE_IP_LIMIT = 30; // 每 IP 每分钟最多尝试兑换 30 次配对码
+const MOBILE_REFRESH_IP_LIMIT = 60; // 每 IP 每分钟最多尝试刷新 60 次
+
+/**
+ * 固定窗口 IP 限流：使用加密 login_limits_v2 的原子 CAS 预占，与主登录/二次验密计数完全隔离。
+ * 达到上限后不再写入（retryAfterSeconds 指向当前窗口结束时间）；CAS 耗尽时 fail-closed。
+ */
+async function enforceLooseIpRateLimit(env, request, bucket, limit, windowMs, nowMs = Date.now()) {
+  const id = await keyedIndexId(env, 'limit', `loose:${bucket}|ip:${getClientIp(request, env)}`);
+  const result = { blocked: false, retryAfterSeconds: 0 };
+  const mutation = await mutateLimitState(env, id, (cur) => {
+    let n = 0;
+    let w = nowMs;
+    if (cur) {
+      n = Number(cur.n) || 0;
+      w = Number(cur.w) || nowMs;
+      if (nowMs - w >= windowMs) { n = 0; w = nowMs; }
+    }
+    if (n >= limit) {
+      result.blocked = true;
+      result.retryAfterSeconds = Math.max(1, Math.ceil((w + windowMs - nowMs) / 1000));
+      return null;
+    }
+    return { n: n + 1, w, l: 0, lv: 0 };
+  });
+  if (!mutation.ok) {
+    result.blocked = true;
+    result.retryAfterSeconds = Math.max(result.retryAfterSeconds, FAIL_CLOSED_RETRY_AFTER_SECONDS);
+  }
+  return result;
+}
+
+function looseRateLimitResponse(gate) {
+  const seconds = Math.max(1, Number(gate.retryAfterSeconds) || FAIL_CLOSED_RETRY_AFTER_SECONDS);
+  return jsonResponse(
+    {
+      error: `请求过于频繁，请 ${seconds} 秒后再试`,
+      code: 'rate_limited',
+      retryAfterSeconds: seconds,
+    },
+    429,
+    { 'Retry-After': String(seconds) }
+  );
+}
+
+/* ==================== M-3：过期限流状态清理 + 粗粒度后台维护 ==================== */
+
+/**
+ * 清理过期的限流状态（含 login_limits_v2 的登录 / 二次验密 / 宽松 / 二维码创建等所有命名空间）：
+ * - 锁定未到期（l > now）或仍处于 RATE_WINDOW_MS 窗口内的记录保留；
+ * - 用「读到的 payload」做条件删除（CAS），避免把清理期间刚被并发刷新的新状态误删；
+ * - 单条坏记录只会被当作过期清理，不会中断整轮清理；分片 ≤100 条。
+ */
+async function purgeExpiredLoginLimits(env, nowMs = Date.now()) {
+  const res = await env.DB.prepare('SELECT id, payload FROM login_limits_v2').all();
+  const rows = res?.results || [];
+  const dead = [];
+  for (const row of rows) {
+    let expired = false;
+    try {
+      const dec = await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
+      const rec = dec.data || {};
+      const w = Number(rec.w) || 0;
+      const l = Number(rec.l) || 0;
+      const expiry = Math.max(w > 0 ? w + RATE_WINDOW_MS : 0, l > 0 ? l : 0);
+      expired = !Number.isFinite(expiry) || expiry <= nowMs;
+    } catch {
+      expired = true;
+    }
+    if (expired) dead.push({ id: row.id, payload: row.payload });
+  }
+  for (let i = 0; i < dead.length; i += CLEANUP_BATCH_SIZE) {
+    await env.DB.batch(
+      dead
+        .slice(i, i + CLEANUP_BATCH_SIZE)
+        .map((item) => env.DB.prepare('DELETE FROM login_limits_v2 WHERE id = ? AND payload = ?').bind(item.id, item.payload))
+    );
+  }
+}
+
+const COARSE_MAINTENANCE_INTERVAL_MS = 5 * 60 * 1000; // 每个 isolate 最多 5 分钟触发一次粗粒度清理
+let lastCoarseMaintenanceAt = 0;
+
+async function runCoarseMaintenance(env, nowMs = Date.now()) {
+  await purgeExpiredLoginLimits(env, nowMs).catch(() => {});
+  await purgeExpiredSessions(env, nowMs).catch(() => {});
+  await purgeExpiredMobileDevices(env, nowMs).catch(() => {});
+  await purgeExpiredMobilePairCodes(env, nowMs).catch(() => {});
+  await purgeExpiredQrLoginRecords(env, nowMs).catch(() => {});
+}
+
+function scheduleCoarseMaintenance(env, ctx, nowMs = Date.now()) {
+  if (!ctx || typeof ctx.waitUntil !== 'function') return;
+  if (nowMs - lastCoarseMaintenanceAt < COARSE_MAINTENANCE_INTERVAL_MS) return;
+  lastCoarseMaintenanceAt = nowMs;
+  try {
+    ctx.waitUntil(runCoarseMaintenance(env, nowMs).catch(() => {}));
+  } catch {
+    lastCoarseMaintenanceAt = 0;
+  }
 }
 
 function sleepMs(ms) {
@@ -1376,13 +1706,13 @@ const SESSION_IDLE_TIMEOUT_SECONDS = 30 * 60; // 30 分钟空闲超时
 const SESSION_TOUCH_INTERVAL_MS = 60 * 1000; // 每 60 秒节流更新 last_active_at
 
 
-function getSessionCookieName(env) {
-  return isInsecureLocalDevAllowed(env) ? 'muse_session' : '__Host-muse_session';
+function getSessionCookieName(env, request) {
+  return isInsecureLocalDevAllowed(env, request) ? 'muse_session' : '__Host-muse_session';
 }
 
-function buildSessionCookieHeader(env, token, maxAgeSeconds) {
-  const name = getSessionCookieName(env);
-  const securePart = isInsecureLocalDevAllowed(env) ? '' : '; Secure';
+function buildSessionCookieHeader(env, token, maxAgeSeconds, request) {
+  const name = getSessionCookieName(env, request);
+  const securePart = isInsecureLocalDevAllowed(env, request) ? '' : '; Secure';
   return `${name}=${token}; HttpOnly${securePart}; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}`;
 }
 
@@ -1444,7 +1774,11 @@ async function purgeExpiredSessions(env, nowMs = Date.now()) {
     }
   }
   if (dead.length === 0) return;
-  await env.DB.batch(dead.map((id) => env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(id)));
+  for (let i = 0; i < dead.length; i += CLEANUP_BATCH_SIZE) {
+    await env.DB.batch(
+      dead.slice(i, i + CLEANUP_BATCH_SIZE).map((id) => env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(id))
+    );
+  }
 }
 
 async function createServerSession(request, env, nowMs = Date.now()) {
@@ -1452,7 +1786,6 @@ async function createServerSession(request, env, nowMs = Date.now()) {
   const csrfToken = randomTokenBase64Url(32);
   const expiresAt = nowMs + SESSION_ABSOLUTE_TTL_SECONDS * 1000;
   const uaText = request.headers.get('User-Agent') || 'unknown';
-  const uaHash = await sha256Base64Url(uaText);
   const browserInfo = describeBrowser(uaText);
 
   const id = await sessionStoreId(env, sid);
@@ -1464,21 +1797,21 @@ async function createServerSession(request, env, nowMs = Date.now()) {
       last_active_at: nowMs,
       expires_at: expiresAt,
       revoked: 0,
-      ua_hash: uaHash.slice(0, 32),
+      // M-7：不再写入从未被校验的 ua_hash；会话绑定依赖 HttpOnly 签名 Cookie + 服务端可撤销记录。
       browser: browserInfo.browser,
       os: browserInfo.os,
-      ip_masked: maskClientIp(getClientIp(request)),
+      ip_masked: maskClientIp(getClientIp(request, env)),
     },
     env.ENCRYPTION_KEY
   );
 
   const res = await env.DB.prepare('INSERT INTO admin_sessions_v2 (id, payload) VALUES (?, ?)').bind(id, payload).run();
-  if (!res || res.success === false) {
+  if (!res || res.success === false || (res.meta?.changes ?? 0) !== 1) {
     throw new Error('创建会话失败');
   }
 
-  // 顺手清理已过期 / 已撤销的旧会话记录，避免表无限增长
-  await purgeExpiredSessions(env, nowMs).catch(() => {});
+  // M-3：不在创建会话的热路径同步全表扫描清理；过期/撤销记录由 ctx.waitUntil 粗粒度维护负责，
+  // 本请求自己的过期判定在 verifySession 中按单条记录精确处理。
 
   const token = await signSessionPayload(env, sid, Math.floor(expiresAt / 1000));
   return { sid, csrfToken, token, expiresAt };
@@ -1486,7 +1819,7 @@ async function createServerSession(request, env, nowMs = Date.now()) {
 
 async function verifySession(request, env, nowMs = Date.now()) {
   const cookies = parseCookies(request.headers.get('Cookie') || '');
-  const token = cookies[getSessionCookieName(env)];
+  const token = cookies[getSessionCookieName(env, request)];
   if (!token) return null;
 
   const parts = token.split('.');
@@ -1614,7 +1947,7 @@ async function handleLogin(request, env, nowMs = Date.now()) {
   }
 
   const session = await createServerSession(request, env, nowMs);
-  const cookieHeader = buildSessionCookieHeader(env, session.token, SESSION_ABSOLUTE_TTL_SECONDS);
+  const cookieHeader = buildSessionCookieHeader(env, session.token, SESSION_ABSOLUTE_TTL_SECONDS, request);
 
   return jsonResponse(
     {
@@ -1632,22 +1965,53 @@ async function handleLogin(request, env, nowMs = Date.now()) {
 async function handleLogout(request, env, session) {
   if (session?.sid) {
     const id = await sessionStoreId(env, session.sid);
-    await env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?')
-      .bind(id)
-      .run()
-      .catch(() => {});
+    // L-9 联动：服务端撤销失败绝不能吞成 200。响应必须为非 2xx，让前端不得误称“已退出”；
+    // 仍返回清除 Cookie 作为纵深防御（浏览器端凭证被清掉，但界面必须提示失败并允许重试）。
+    let res;
+    try {
+      res = await env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(id).run();
+    } catch {
+      res = null;
+    }
+    if (!res || res.success === false || typeof res.meta?.changes !== 'number') {
+      return jsonResponse(
+        { error: '退出登录未完成：服务端会话撤销失败，请重试', code: 'logout_failed' },
+        500,
+        { 'Set-Cookie': buildSessionCookieHeader(env, '', 0, request) }
+      );
+    }
+    // changes === 0 表示该会话已被并发请求撤销：目标已达成，可按成功处理。
   }
-  const clearCookie = buildSessionCookieHeader(env, '', 0);
+  const clearCookie = buildSessionCookieHeader(env, '', 0, request);
   return jsonResponse({ ok: true }, 200, { 'Set-Cookie': clearCookie });
 }
 
-async function handleRevokeAllSessions(env) {
-  await env.DB.prepare('DELETE FROM admin_sessions_v2').run();
-  // 移动端长期会话与尚未使用的扫码配对码也必须一并作废
-  await env.DB.prepare('DELETE FROM mobile_devices_v2').run().catch(() => {});
-  await env.DB.prepare('DELETE FROM mobile_pair_codes_v2').run().catch(() => {});
-  await env.DB.prepare('DELETE FROM qr_auth_v2').run().catch(() => {});
-  const clearCookie = buildSessionCookieHeader(env, '', 0);
+async function handleRevokeAllSessions(env, request) {
+  const revokeAllFailed = () => jsonResponse(
+    { error: '撤销全部会话未完成（部分会话可能仍有效），请重试', code: 'revoke_all_failed' },
+    500
+  );
+  try {
+    const deleteStatements = [
+      'DELETE FROM admin_sessions_v2',
+      // 移动端长期会话与尚未使用的扫码配对码也必须一并作废；任一失败都不得返回成功
+      'DELETE FROM mobile_devices_v2',
+      'DELETE FROM mobile_pair_codes_v2',
+      'DELETE FROM qr_auth_v2',
+    ];
+    for (const sql of deleteStatements) {
+      const res = await env.DB.prepare(sql).run();
+      // 逐条校验返回值：success:false 或缺少数值 meta.changes 都不得当作成功。
+      // 全表 DELETE 的 changes 可为任意非负数（0 也合法），所以这里只要求是 number。
+      if (!res || res.success === false || typeof res.meta?.changes !== 'number') {
+        // 可能已有前面的表被删除：保持“部分会话可能仍有效”的原文案；绝不返回 ok:true，也不清 Cookie。
+        return revokeAllFailed();
+      }
+    }
+  } catch {
+    return revokeAllFailed();
+  }
+  const clearCookie = buildSessionCookieHeader(env, '', 0, request);
   return jsonResponse({ ok: true, message: '已撤销所有会话，请重新登录' }, 200, {
     'Set-Cookie': clearCookie,
   });
@@ -1807,7 +2171,7 @@ async function signOutMobileSessionResponse(env, storeId, deviceId, deviceName, 
 /**
  * 创建设备长期会话。D1 只保存 keyedIndexId + v2 密文，refreshToken 明文不落库。
  * Refresh Token 内含签名代次（generation）：服务端只需保存当前 hash 与代次，
- * 任意已轮换的旧 Token 再次出现时都能被识别为重放，无需保存明文历史。
+ * 任意已轮换的 Refresh Token 再次出现时都能被识别为重放，无需保存令牌明文。
  */
 async function createMobileDeviceSession(env, deviceId, deviceName, nowMs) {
   const id = await keyedIndexId(env, 'mdev', deviceId);
@@ -1832,10 +2196,9 @@ async function createMobileDeviceSession(env, deviceId, deviceName, nowMs) {
   )
     .bind(id, payload)
     .run();
-  if (!res || res.success === false) {
+  if (!res || res.success === false || (res.meta?.changes ?? 0) !== 1) {
     throw new Error('创建设备会话失败');
   }
-  await purgeExpiredMobileDevices(env, nowMs).catch(() => {});
   return signOutMobileSessionResponse(
     env,
     id,
@@ -1864,9 +2227,9 @@ async function purgeExpiredMobileDevices(env, nowMs = Date.now()) {
       dead.push(row.id);
     }
   }
-  for (let i = 0; i < dead.length; i += 100) {
+  for (let i = 0; i < dead.length; i += CLEANUP_BATCH_SIZE) {
     await env.DB.batch(
-      dead.slice(i, i + 100).map((id) => env.DB.prepare('DELETE FROM mobile_devices_v2 WHERE id = ?').bind(id))
+      dead.slice(i, i + CLEANUP_BATCH_SIZE).map((id) => env.DB.prepare('DELETE FROM mobile_devices_v2 WHERE id = ?').bind(id))
     );
   }
 }
@@ -2029,6 +2392,10 @@ async function handleMobileRefresh(request, env, nowMs = Date.now()) {
   const browserBlocked = rejectBrowserOriginForMobileAuth(request);
   if (browserBlocked) return browserBlocked;
 
+  // L-1：未认证刷新接口按 IP 宽松限流，保护 HMAC 验签与 D1 查询资源；不影响主登录计数。
+  const refreshGate = await enforceLooseIpRateLimit(env, request, 'mobile-refresh', MOBILE_REFRESH_IP_LIMIT, LOOSE_IP_WINDOW_MS, nowMs);
+  if (refreshGate.blocked) return looseRateLimitResponse(refreshGate);
+
   const bodyRes = await readJsonBodySafe(request);
   if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
 
@@ -2127,16 +2494,50 @@ async function handleMobileRefresh(request, env, nowMs = Date.now()) {
 
 async function handleMobileLogout(env, mobileAuth) {
   if (mobileAuth?.storeId) {
-    await env.DB.prepare('DELETE FROM mobile_devices_v2 WHERE id = ?')
-      .bind(mobileAuth.storeId)
-      .run()
-      .catch(() => {});
+    // L-9 联动：设备会话撤销失败不得返回成功（否则 App 会误以为已登出）。
+    let res;
+    try {
+      res = await env.DB.prepare('DELETE FROM mobile_devices_v2 WHERE id = ?').bind(mobileAuth.storeId).run();
+    } catch {
+      res = null;
+    }
+    if (!res || res.success === false || typeof res.meta?.changes !== 'number') {
+      return jsonResponse(
+        { error: '退出未完成：服务端设备会话撤销失败，请重试', code: 'logout_failed' },
+        500
+      );
+    }
+    // changes === 0：该设备会话已被并发撤销，目标已达成。
   }
   return jsonResponse({ ok: true, message: '已退出当前设备并撤销其长期会话' }, 200);
 }
 
+/**
+ * H-2 新增：移动端无生物识别时的管理员密码回退验证（仅 Bearer）。
+ * - 请求：POST /api/mobile/reauth，JSON { password }
+ * - 成功：200 仅 { ok: true }；不返回/不轮换任何令牌、不修改 refresh 代次或过期时间。
+ * - 密码错误：401 { error, code: 'invalid_password' }；限流/锁定：429 + Retry-After + retryAfterSeconds。
+ * - 独立限流命名空间：Bearer 设备 storeId + 客户端 IP；成功仅清零本命名空间。
+ */
+async function handleMobileReauth(request, env, mobileAuth, nowMs = Date.now()) {
+  const bodyRes = await readJsonBodySafe(request);
+  if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
+
+  const password = typeof bodyRes.data?.password === 'string' ? bodyRes.data.password : '';
+  if (!password) {
+    return jsonResponse({ error: '请输入管理员密码', code: 'password_required' }, 400);
+  }
+
+  const reauth = await verifyAdminPasswordForReauth(request, env, null, mobileAuth, password, nowMs);
+  if (!reauth.ok) {
+    if (reauth.reason === 'rate_limited') return reauthRateLimitedResponse(reauth.retryAfterSeconds);
+    return jsonResponse({ error: '管理员密码错误', code: 'invalid_password' }, 401);
+  }
+  return jsonResponse({ ok: true }, 200);
+}
+
 async function handleListMobileDevices(env, currentStoreId = null, nowMs = Date.now()) {
-  await purgeExpiredMobileDevices(env, nowMs).catch(() => {});
+  // M-3：只做本请求必需的列表读取；过期/损坏记录的批量清理交给粗粒度后台维护，不再每次列表额外全表解密。
   const res = await env.DB.prepare('SELECT id, payload FROM mobile_devices_v2').all();
   const rows = res?.results || [];
   const devices = [];
@@ -2172,8 +2573,16 @@ async function handleDeleteMobileDevice(rawDeviceId, env, currentStoreId = null)
     return jsonResponse({ error: '无效的设备标识' }, 400);
   }
   const id = await keyedIndexId(env, 'mdev', deviceId);
-  const res = await env.DB.prepare('DELETE FROM mobile_devices_v2 WHERE id = ?').bind(id).run();
-  if ((res.meta?.changes ?? 0) === 0) {
+  let res;
+  try {
+    res = await env.DB.prepare('DELETE FROM mobile_devices_v2 WHERE id = ?').bind(id).run();
+  } catch {
+    res = null;
+  }
+  if (!res || res.success === false || typeof res.meta?.changes !== 'number') {
+    return jsonResponse({ error: '设备会话撤销失败，请稍后重试', code: 'device_delete_failed' }, 500);
+  }
+  if (res.meta.changes === 0) {
     return jsonResponse({ error: '设备会话不存在或已失效' }, 404);
   }
   return jsonResponse({
@@ -2197,8 +2606,10 @@ async function purgeExpiredMobilePairCodes(env, nowMs = Date.now()) {
       dead.push(row.id);
     }
   }
-  if (dead.length > 0) {
-    await env.DB.batch(dead.map((id) => env.DB.prepare('DELETE FROM mobile_pair_codes_v2 WHERE id = ?').bind(id)));
+  for (let i = 0; i < dead.length; i += CLEANUP_BATCH_SIZE) {
+    await env.DB.batch(
+      dead.slice(i, i + CLEANUP_BATCH_SIZE).map((id) => env.DB.prepare('DELETE FROM mobile_pair_codes_v2 WHERE id = ?').bind(id))
+    );
   }
 }
 
@@ -2207,11 +2618,10 @@ async function purgeExpiredMobilePairCodes(env, nowMs = Date.now()) {
  * 配对码只以 keyedIndexId 作为主键、payload 只存 v2 密文，60 秒过期且兑换一次即删除。
  */
 async function handleCreateMobilePairCode(request, env, nowMs = Date.now()) {
-  await purgeExpiredMobilePairCodes(env, nowMs).catch(() => {});
+  // M-3：不在配对码创建热路径同步全表清理；过期码由粗粒度维护清理，兑换时对单条记录精确判定过期。
   const url = new URL(request.url);
-  if ((request.headers.get('X-Forwarded-Proto') || '').toLowerCase() === 'https') {
-    url.protocol = 'https:';
-  }
+  // M-2：二维码里的 server_url 只取 Worker 实际收到的 URL origin，不再因客户端可伪造的
+  // X-Forwarded-Proto 而把 http 改写成 https。
   const serverUrl = url.origin;
   const pairCode = randomTokenBase64Url(24);
   const id = await keyedIndexId(env, 'pair', pairCode);
@@ -2243,6 +2653,10 @@ async function handleCreateMobilePairCode(request, env, nowMs = Date.now()) {
 async function handleExchangeMobilePairCode(request, env, nowMs = Date.now()) {
   const browserBlocked = rejectBrowserOriginForMobileAuth(request);
   if (browserBlocked) return browserBlocked;
+
+  // L-1：配对码兑换为未认证端点，按 IP 宽松限流。
+  const exchangeGate = await enforceLooseIpRateLimit(env, request, 'mobile-pair-exchange', MOBILE_PAIR_EXCHANGE_IP_LIMIT, LOOSE_IP_WINDOW_MS, nowMs);
+  if (exchangeGate.blocked) return looseRateLimitResponse(exchangeGate);
 
   const bodyRes = await readJsonBodySafe(request);
   if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
@@ -2319,7 +2733,7 @@ async function hashQrPollSecret(env, pollSecret) {
  * 但使用独立计数命名空间，避免用户正常刷新二维码把主密码登录名额耗尽。
  */
 async function reserveQrLoginCreateAttempt(env, request, nowMs = Date.now()) {
-  const scopeKey = 'qr-login-create:' + getClientIpScopeKey(request);
+  const scopeKey = 'qr-login-create:' + getClientIpScopeKey(request, env);
   const id = await keyedIndexId(env, 'limit', scopeKey);
   const result = { blocked: false, retryAfterSeconds: 0 };
   const mutation = await mutateLimitState(env, id, (cur) => {
@@ -2380,8 +2794,10 @@ async function purgeExpiredQrLoginRecords(env, nowMs = Date.now()) {
       dead.push(row.id);
     }
   }
-  if (dead.length > 0) {
-    await env.DB.batch(dead.map((id) => env.DB.prepare('DELETE FROM qr_auth_v2 WHERE id = ?').bind(id)));
+  for (let i = 0; i < dead.length; i += CLEANUP_BATCH_SIZE) {
+    await env.DB.batch(
+      dead.slice(i, i + CLEANUP_BATCH_SIZE).map((id) => env.DB.prepare('DELETE FROM qr_auth_v2 WHERE id = ?').bind(id))
+    );
   }
 }
 
@@ -2420,7 +2836,6 @@ async function handleCreateQrLogin(request, env, nowMs = Date.now()) {
     );
   }
 
-  await purgeExpiredQrLoginRecords(env, nowMs).catch(() => {});
   const qrToken = randomTokenBase64Url(32);
   const pollSecret = randomTokenBase64Url(32);
   const id = await keyedIndexId(env, 'qrlogin', qrToken);
@@ -2431,7 +2846,7 @@ async function handleCreateQrLogin(request, env, nowMs = Date.now()) {
     auth_binding: await getQrAuthBinding(env),
     browser: browser.browser,
     os: browser.os,
-    ip_masked: maskClientIp(getClientIp(request)),
+    ip_masked: maskClientIp(getClientIp(request, env)),
     created_at: nowMs,
     expires_at: nowMs + QR_LOGIN_TTL_MS,
     scanned_at: 0,
@@ -2492,7 +2907,7 @@ async function handleInspectQrLogin(request, env, mobileAuth, nowMs = Date.now()
       state: 'scanned',
       scanned_at: nowMs,
       scanned_by: mobileAuth.storeId,
-      scanned_device_name: mobileAuth.deviceName || '账号保险箱 App',
+      scanned_device_name: mobileAuth.deviceName || '账号保险箱（AccountVault） App',
     };
     const nextPayload = await encryptRecordV2(id, next, env.ENCRYPTION_KEY);
     const upd = await env.DB.prepare(
@@ -2576,7 +2991,7 @@ async function handleApproveQrLogin(request, env, mobileAuth, nowMs = Date.now()
     state: 'approved',
     approved_at: nowMs,
     approved_by: mobileAuth.storeId,
-    scanned_device_name: mobileAuth.deviceName || rec.scanned_device_name || '账号保险箱 App',
+    scanned_device_name: mobileAuth.deviceName || rec.scanned_device_name || '账号保险箱（AccountVault） App',
   };
   const nextPayload = await encryptRecordV2(id, next, env.ENCRYPTION_KEY);
   const upd = await env.DB.prepare(
@@ -2597,6 +3012,10 @@ async function handleApproveQrLogin(request, env, mobileAuth, nowMs = Date.now()
 async function handlePollQrLogin(request, env, nowMs = Date.now()) {
   const originCheck = validateOrigin(request);
   if (!originCheck.ok) return jsonResponse({ error: originCheck.error }, 403);
+
+  // L-1：扫码登录轮询为未认证端点，按 IP 宽松限流（正常每 2 秒一次，上限 120 次/分钟）。
+  const pollGate = await enforceLooseIpRateLimit(env, request, 'qr-login-poll', QR_LOGIN_POLL_IP_LIMIT, LOOSE_IP_WINDOW_MS, nowMs);
+  if (pollGate.blocked) return looseRateLimitResponse(pollGate);
 
   const bodyRes = await readJsonBodySafe(request);
   if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
@@ -2651,8 +3070,15 @@ async function handlePollQrLogin(request, env, nowMs = Date.now()) {
     return jsonResponse({ ok: false, error: '二维码已被使用，请刷新二维码', code: 'qr_consumed' }, 409);
   }
 
+  // M-7：换发新的网页 Cookie 会话前，先撤销本次请求携带的旧 Cookie 会话（防扫码登录会话固定/残留）。
+  const previousSession = await verifySession(request, env, nowMs);
+  if (previousSession?.sid) {
+    const prevId = await sessionStoreId(env, previousSession.sid);
+    await env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(prevId).run();
+  }
+
   const session = await createServerSession(request, env, nowMs);
-  const cookieHeader = buildSessionCookieHeader(env, session.token, SESSION_ABSOLUTE_TTL_SECONDS);
+  const cookieHeader = buildSessionCookieHeader(env, session.token, SESSION_ABSOLUTE_TTL_SECONDS, request);
   return jsonResponse(
     {
       ok: true,
@@ -2704,11 +3130,12 @@ async function handleListSessions(env, session, mobileAuth, nowMs = Date.now()) 
       deadWeb.push(row.id);
     }
   }
-  if (deadWeb.length > 0) {
-    await env.DB.batch(deadWeb.map((id) => env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(id))).catch(() => {});
+  for (let i = 0; i < deadWeb.length; i += CLEANUP_BATCH_SIZE) {
+    await env.DB.batch(
+      deadWeb.slice(i, i + CLEANUP_BATCH_SIZE).map((id) => env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(id))
+    ).catch(() => {});
   }
 
-  await purgeExpiredMobileDevices(env, nowMs).catch(() => {});
   const mobileRes = await env.DB.prepare('SELECT id, payload FROM mobile_devices_v2').all();
   for (const row of mobileRes?.results || []) {
     try {
@@ -2719,7 +3146,7 @@ async function handleListSessions(env, session, mobileAuth, nowMs = Date.now()) 
         id: row.id,
         type: 'mobile',
         deviceName: sanitizeMobileDeviceName(rec.device_name),
-        browser: '账号保险箱 App',
+        browser: '账号保险箱（AccountVault） App',
         os: 'Android',
         ipMasked: '—',
         createdAt: Number(rec.created_at) || 0,
@@ -2736,7 +3163,7 @@ async function handleListSessions(env, session, mobileAuth, nowMs = Date.now()) 
   return jsonResponse({ ok: true, sessions: out, serverNow: nowMs }, 200);
 }
 
-async function handleDeleteSessionById(rawId, env, session, mobileAuth) {
+async function handleDeleteSessionById(rawId, env, session, mobileAuth, request) {
   let id = rawId;
   try {
     id = decodeURIComponent(rawId);
@@ -2750,15 +3177,31 @@ async function handleDeleteSessionById(rawId, env, session, mobileAuth) {
   const currentMobileId = mobileAuth?.storeId || null;
 
   if (id.startsWith('session:')) {
-    const res = await env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(id).run();
-    if ((res.meta?.changes ?? 0) === 0) return jsonResponse({ error: '该网页会话不存在或已失效' }, 404);
+    let res;
+    try {
+      res = await env.DB.prepare('DELETE FROM admin_sessions_v2 WHERE id = ?').bind(id).run();
+    } catch {
+      res = null;
+    }
+    if (!res || res.success === false || typeof res.meta?.changes !== 'number') {
+      return jsonResponse({ error: '服务端会话撤销失败，请稍后重试', code: 'session_delete_failed' }, 500);
+    }
+    if (res.meta.changes === 0) return jsonResponse({ error: '该网页会话不存在或已失效' }, 404);
     const isCurrent = Boolean(currentWebId && id === currentWebId);
-    const headers = isCurrent ? { 'Set-Cookie': buildSessionCookieHeader(env, '', 0) } : {};
+    const headers = isCurrent ? { 'Set-Cookie': buildSessionCookieHeader(env, '', 0, request) } : {};
     return jsonResponse({ ok: true, id, current: isCurrent, message: '已退出该网页设备' }, 200, headers);
   }
 
-  const res = await env.DB.prepare('DELETE FROM mobile_devices_v2 WHERE id = ?').bind(id).run();
-  if ((res.meta?.changes ?? 0) === 0) return jsonResponse({ error: '该移动设备不存在或已失效' }, 404);
+  let res;
+  try {
+    res = await env.DB.prepare('DELETE FROM mobile_devices_v2 WHERE id = ?').bind(id).run();
+  } catch {
+    res = null;
+  }
+  if (!res || res.success === false || typeof res.meta?.changes !== 'number') {
+    return jsonResponse({ error: '移动设备会话撤销失败，请稍后重试', code: 'session_delete_failed' }, 500);
+  }
+  if (res.meta.changes === 0) return jsonResponse({ error: '该移动设备不存在或已失效' }, 404);
   return jsonResponse(
     { ok: true, id, current: Boolean(currentMobileId && id === currentMobileId), message: '已退出该移动设备' },
     200
@@ -2791,6 +3234,16 @@ const TAGS_META_KEY = 'custom_tags';
 const TAGS_META_AAD_ID = 'vault-meta-custom-tags';
 // 仅用于内部筛选的保留标签，绝不应写入账号或自定义标签
 const INTERNAL_TAG_SENTINELS = new Set(['__overview__', '__all__', '__untagged__']);
+// L-3：批量文本格式以换行分行、以 `----` 分列；这些字符会让导出结构歧义，普通写入接口予以拒绝。
+const TEXT_EXPORT_UNSAFE_RE = /----|[\r\n]/;
+
+// 标签名是否属于系统保留（全部分组 / 未分组 / 内部哨兵标签）
+function isReservedCustomTagName(name) {
+  const trimmed = String(name || '').trim();
+  const lower = trimmed.toLowerCase();
+  if (trimmed === '未分组' || trimmed === '全部账号') return true;
+  return INTERNAL_TAG_SENTINELS.has(lower);
+}
 
 function isValidRecordId(id) {
   return typeof id === 'string' && RECORD_ID_REGEX.test(id);
@@ -2850,7 +3303,9 @@ async function mergeCustomTags(env, newTags) {
   }
 }
 
-function validateAndNormalizeAccount(raw, existingData = null) {
+function validateAndNormalizeAccount(raw, existingData = null, options = {}) {
+  // options.allowTextUnsafe：仅供加密 JSON 备份恢复使用（JSON 不存在分隔符/换行歧义，可完整保留历史数据）。
+  const allowTextUnsafe = options?.allowTextUnsafe === true;
   const account = typeof raw?.account === 'string' ? raw.account.trim() : '';
   const email = typeof raw?.email === 'string' ? raw.email.trim() : '';
 
@@ -2860,6 +3315,15 @@ function validateAndNormalizeAccount(raw, existingData = null) {
   if (email.length > MAX_EMAIL_LEN) {
     return { error: `邮箱长度不能超过 ${MAX_EMAIL_LEN} 个字符` };
   }
+  // 仅在「新填/改动」的值上拦截；历史上已存在的这类字段仍可原样保留或改为安全值，不阻断编辑。
+  const existingAccount = typeof existingData?.account === 'string' ? existingData.account.trim() : '';
+  const existingEmail = typeof existingData?.email === 'string' ? existingData.email.trim() : '';
+  if (!allowTextUnsafe && TEXT_EXPORT_UNSAFE_RE.test(account) && account !== existingAccount) {
+    return { error: '账号不能包含 ---- 或换行符（会破坏批量文本导出格式）；请调整内容，或改用加密 JSON 备份保存' };
+  }
+  if (!allowTextUnsafe && TEXT_EXPORT_UNSAFE_RE.test(email) && email !== existingEmail) {
+    return { error: '邮箱不能包含 ---- 或换行符（会破坏批量文本导出格式）；请调整内容，或改用加密 JSON 备份保存' };
+  }
   if (email && !EMAIL_REGEX.test(email)) {
     return { error: '邮箱格式不正确' };
   }
@@ -2868,6 +3332,7 @@ function validateAndNormalizeAccount(raw, existingData = null) {
   }
 
   let password = typeof raw?.password === 'string' ? raw.password : '';
+  const passwordFromInput = password.length > 0;
   if (!password && existingData) {
     password = existingData.password || '';
   }
@@ -2876,6 +3341,14 @@ function validateAndNormalizeAccount(raw, existingData = null) {
   }
   if (password.length > MAX_PASSWORD_LEN) {
     return { error: `密码长度不能超过 ${MAX_PASSWORD_LEN} 个字符` };
+  }
+  if (
+    !allowTextUnsafe &&
+    passwordFromInput &&
+    password !== (existingData?.password || '') &&
+    TEXT_EXPORT_UNSAFE_RE.test(password)
+  ) {
+    return { error: '密码不能包含 ---- 或换行符（会破坏批量文本导出格式）；请改用加密 JSON 备份保存此类密码' };
   }
 
   let totpSecret = '';
@@ -2923,9 +3396,17 @@ function validateAndNormalizeAccount(raw, existingData = null) {
     totpPeriod = DEFAULT_TOTP_CONFIG.period;
   }
 
-  const tags = Array.isArray(raw?.tags)
-    ? normalizeTags(raw.tags)
-    : normalizeTags(existingData?.tags || []);
+  let tags;
+  if (Array.isArray(raw?.tags)) {
+    // L-3：普通创建/更新显式传入系统保留标签时直接 400，不再被 normalizeTags 静默过滤掉。
+    // 备份恢复（allowTextUnsafe）为兼容历史数据仍沿用 normalizeTags 过滤。
+    if (!allowTextUnsafe && raw.tags.some((t) => typeof t === 'string' && isReservedCustomTagName(t))) {
+      return { error: '标签名不能使用系统保留标签（__overview__、__all__、__untagged__、未分组、全部账号）' };
+    }
+    tags = normalizeTags(raw.tags);
+  } else {
+    tags = normalizeTags(existingData?.tags || []);
+  }
 
   return {
     data: {
@@ -3025,7 +3506,7 @@ async function handleListAccounts(env, options = {}) {
   const nowMs = Date.now();
 
   // App 无感分页模式：仍对元数据做统一筛选/排序，但只回传当前页与全局汇总；
-  // 网页端不带分页参数时继续返回原来的全量结构，保持 100% 兼容。
+  // 未携带分页参数时返回全量结构，供网页端使用。
   if (options.paginated) {
     const group = String(options.group || '').trim();
     const query = String(options.q || '').trim().toLowerCase().slice(0, 128);
@@ -3344,7 +3825,7 @@ async function handleCreateTag(request, env) {
   if (!rawName || rawName.length > MAX_TAG_LEN) {
     return jsonResponse({ error: `标签名称不能为空且不能超过 ${MAX_TAG_LEN} 个字符` }, 400);
   }
-  if (rawName === '未分组' || rawName === '全部账号') {
+  if (isReservedCustomTagName(rawName)) {
     return jsonResponse({ error: '不能使用系统保留分组名' }, 400);
   }
 
@@ -3356,6 +3837,83 @@ async function handleCreateTag(request, env) {
   return jsonResponse({ ok: true, tags: updated }, 201);
 }
 
+/**
+ * M-5：对包含指定标签的账号逐个用乐观锁（version CAS）更新标签。
+ * - 每批 ≤100 条，并逐条校验 meta.changes；changes=0 视为并发冲突。
+ * - 每轮基于最新快照重算；冲突的账号最多重试 3 轮，仍在冲突则如实返回 conflicts，绝不虚报 updatedAccounts。
+ * - 只在全部账号更新成功后，调用方才写入 vault_meta 的自定义标签（见 handleRenameTag / handleDeleteTag）。
+ */
+async function updateAccountsForTagChange(env, { matchName, transformTags, nowMs = Date.now() }) {
+  const targetLower = String(matchName).toLowerCase();
+  const doneIds = new Set();
+  let updatedAccounts = 0;
+  let lastConflicts = [];
+  const MAX_ROUNDS = 3;
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    const rows = await listRawAccounts(env.DB);
+    const ops = [];
+    for (const row of rows) {
+      if (doneIds.has(row.id)) continue;
+      try {
+        const dec = await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
+        const currentTags = normalizeTags(dec.data.tags || []);
+        if (!currentTags.some((t) => t.toLowerCase() === targetLower)) continue;
+        const nextTags = normalizeTags(transformTags(currentTags));
+        const nextData = withAccountTimestamps({ ...dec.data, tags: nextTags }, row, nowMs);
+        const newPayload = await encryptRecordV2(row.id, nextData, env.ENCRYPTION_KEY);
+        ops.push({
+          stmt: updateRawAccountStmt(env.DB, { id: row.id, payload: newPayload, expectedVersion: row.version ?? 1 }),
+          meta: { id: row.id },
+          expectChanges: 1,
+          verify: () => accountPayloadMatches(env.DB, row.id, newPayload),
+        });
+      } catch {
+        // 无法解密的记录保持原样，不覆盖
+      }
+    }
+    if (ops.length === 0) return { updatedAccounts, conflicts: [], failed: null };
+    const result = await runCheckedWriteBatch(env.DB, ops);
+    for (const item of result.applied) {
+      if (!doneIds.has(item.id)) {
+        doneIds.add(item.id);
+        updatedAccounts++;
+      }
+    }
+    if (result.failed) return { updatedAccounts, conflicts: result.conflicts, failed: result.failed };
+    lastConflicts = result.conflicts;
+    if (lastConflicts.length === 0) return { updatedAccounts, conflicts: [], failed: null };
+  }
+  return { updatedAccounts, conflicts: lastConflicts, failed: null };
+}
+
+function tagChangeWriteFailureResponse(accountResult) {
+  const partial = accountResult.updatedAccounts > 0;
+  return jsonResponse(
+    {
+      ok: false,
+      partial,
+      error: `账号标签更新过程中数据库写入失败（已成功 ${accountResult.updatedAccounts} 条，自定义标签未修改）；请刷新后重试`,
+      updatedAccounts: accountResult.updatedAccounts,
+      conflictCount: accountResult.conflicts.length,
+    },
+    500
+  );
+}
+
+function tagChangeConflictResponse(accountResult) {
+  return jsonResponse(
+    {
+      ok: false,
+      partial: accountResult.updatedAccounts > 0,
+      error: `有 ${accountResult.conflicts.length} 条账号因并发修改未能更新标签；已更新 ${accountResult.updatedAccounts} 条，自定义标签保持不变，请重试`,
+      updatedAccounts: accountResult.updatedAccounts,
+      conflictCount: accountResult.conflicts.length,
+      conflicts: accountResult.conflicts.map((c) => c.id).filter(Boolean).slice(0, 50),
+    },
+    409
+  );
+}
+
 async function handleRenameTag(request, env) {
   const bodyRes = await readJsonBodySafe(request);
   if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
@@ -3365,42 +3923,49 @@ async function handleRenameTag(request, env) {
   if (!oldName || !newName || newName.length > MAX_TAG_LEN) {
     return jsonResponse({ error: `标签名称不能为空且不能超过 ${MAX_TAG_LEN} 个字符` }, 400);
   }
-  if (newName === '未分组' || newName === '全部账号') {
+  if (isReservedCustomTagName(newName)) {
     return jsonResponse({ error: '不能使用系统保留分组名' }, 400);
   }
 
+  const oldLower = oldName.toLowerCase();
+  const newLower = newName.toLowerCase();
   const existingTags = await loadSavedCustomTags(env);
-  const replaced = existingTags.map((t) => (t.toLowerCase() === oldName.toLowerCase() ? newName : t));
-  if (!replaced.some((t) => t.toLowerCase() === newName.toLowerCase())) {
-    replaced.push(newName);
-  }
-  const updatedTags = await saveCustomTags(env, replaced);
-
-  // 同步更新所有关联账号的标签
-  const rows = await listRawAccounts(env.DB);
-  const now = Date.now();
-  const stmts = [];
-  let updatedAccounts = 0;
-  for (const row of rows) {
-    try {
-      const dec = await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
-      const currentTags = normalizeTags(dec.data.tags || []);
-      if (currentTags.some((t) => t.toLowerCase() === oldName.toLowerCase())) {
-        const nextTags = normalizeTags(
-          currentTags.map((t) => (t.toLowerCase() === oldName.toLowerCase() ? newName : t))
-        );
-        const nextData = withAccountTimestamps({ ...dec.data, tags: nextTags }, row, now);
-        const newPayload = await encryptRecordV2(row.id, nextData, env.ENCRYPTION_KEY);
-        stmts.push(updateRawAccountStmt(env.DB, { id: row.id, payload: newPayload, expectedVersion: row.version ?? 1 }));
-        updatedAccounts++;
-      }
-    } catch {
-      // 跳过无法解密的记录，不覆盖
+  // 先在内存中算出目标标签列表，但先不改 vault_meta —— 必须等账号全部更新成功后再写。
+  const replaced = [];
+  for (const t of existingTags) {
+    if (t.toLowerCase() === oldLower) {
+      if (!replaced.some((x) => x.toLowerCase() === newLower)) replaced.push(newName);
+    } else {
+      replaced.push(t);
     }
   }
-  if (stmts.length > 0) await env.DB.batch(stmts);
+  if (!replaced.some((t) => t.toLowerCase() === newLower)) {
+    replaced.push(newName);
+  }
 
-  return jsonResponse({ ok: true, tags: updatedTags, updatedAccounts }, 200);
+  const accountResult = await updateAccountsForTagChange(env, {
+    matchName: oldName,
+    transformTags: (currentTags) => currentTags.map((t) => (t.toLowerCase() === oldLower ? newName : t)),
+    nowMs: Date.now(),
+  });
+  if (accountResult.failed) return tagChangeWriteFailureResponse(accountResult);
+  if (accountResult.conflicts.length > 0) return tagChangeConflictResponse(accountResult);
+
+  let updatedTags;
+  try {
+    updatedTags = await saveCustomTags(env, replaced);
+  } catch {
+    return jsonResponse(
+      {
+        ok: false,
+        partial: accountResult.updatedAccounts > 0,
+        error: `账号标签已更新 ${accountResult.updatedAccounts} 条，但自定义标签元数据保存失败，请重试`,
+        updatedAccounts: accountResult.updatedAccounts,
+      },
+      500
+    );
+  }
+  return jsonResponse({ ok: true, tags: updatedTags, updatedAccounts: accountResult.updatedAccounts }, 200);
 }
 
 async function handleDeleteTag(request, env) {
@@ -3410,32 +3975,33 @@ async function handleDeleteTag(request, env) {
   const name = typeof bodyRes.data?.name === 'string' ? bodyRes.data.name.trim() : '';
   if (!name) return jsonResponse({ error: '缺少标签名称' }, 400);
 
+  const nameLower = name.toLowerCase();
   const existingTags = await loadSavedCustomTags(env);
-  const remaining = existingTags.filter((t) => t.toLowerCase() !== name.toLowerCase());
-  const updatedTags = await saveCustomTags(env, remaining);
+  const remaining = existingTags.filter((t) => t.toLowerCase() !== nameLower);
 
-  const rows = await listRawAccounts(env.DB);
-  const now = Date.now();
-  const stmts = [];
-  let updatedAccounts = 0;
-  for (const row of rows) {
-    try {
-      const dec = await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
-      const currentTags = normalizeTags(dec.data.tags || []);
-      if (currentTags.some((t) => t.toLowerCase() === name.toLowerCase())) {
-        const nextTags = currentTags.filter((t) => t.toLowerCase() !== name.toLowerCase());
-        const nextData = withAccountTimestamps({ ...dec.data, tags: nextTags }, row, now);
-        const newPayload = await encryptRecordV2(row.id, nextData, env.ENCRYPTION_KEY);
-        stmts.push(updateRawAccountStmt(env.DB, { id: row.id, payload: newPayload, expectedVersion: row.version ?? 1 }));
-        updatedAccounts++;
-      }
-    } catch {
-      // 跳过损坏记录
-    }
+  const accountResult = await updateAccountsForTagChange(env, {
+    matchName: name,
+    transformTags: (currentTags) => currentTags.filter((t) => t.toLowerCase() !== nameLower),
+    nowMs: Date.now(),
+  });
+  if (accountResult.failed) return tagChangeWriteFailureResponse(accountResult);
+  if (accountResult.conflicts.length > 0) return tagChangeConflictResponse(accountResult);
+
+  let updatedTags;
+  try {
+    updatedTags = await saveCustomTags(env, remaining);
+  } catch {
+    return jsonResponse(
+      {
+        ok: false,
+        partial: accountResult.updatedAccounts > 0,
+        error: `已从 ${accountResult.updatedAccounts} 条账号移除标签，但自定义标签元数据保存失败，请重试`,
+        updatedAccounts: accountResult.updatedAccounts,
+      },
+      500
+    );
   }
-  if (stmts.length > 0) await env.DB.batch(stmts);
-
-  return jsonResponse({ ok: true, tags: updatedTags, updatedAccounts }, 200);
+  return jsonResponse({ ok: true, tags: updatedTags, updatedAccounts: accountResult.updatedAccounts }, 200);
 }
 
 /* ==================== 账号----密码----2fa 批量导入与导出 ==================== */
@@ -3456,9 +4022,9 @@ function rowBelongsToGroup(itemTags, targetTag) {
 /**
  * 导入合并规则（对已有账号再导一行时）：
  * - 密码永远用新行；
- * - 新行是「邮箱----密码」这种拿邮箱当账号的写法时，不覆盖原来单独填的账号名；
- * - 新行没写 2FA 种子（两段式 账号----密码，或种子留空）→ 保留原来的种子及其算法/位数/周期；
- * - 新行没写邮箱 → 保留原来的邮箱。
+ * - 新行是「邮箱----密码」这种拿邮箱当账号的写法时，不覆盖已有记录单独填写的账号名；
+ * - 新行没写 2FA 种子（两段式 账号----密码，或种子留空）→ 保留已有记录的种子及其算法/位数/周期；
+ * - 新行没写邮箱 → 保留已有记录的邮箱。
  * 要清掉种子请在编辑弹窗里点「清除 2FA」。
  */
 function mergeImportedAccount(existing, incoming) {
@@ -3467,7 +4033,7 @@ function mergeImportedAccount(existing, incoming) {
   const useNewTotp = hasNewTotp || !hasOldTotp;
   return {
     ...incoming,
-    // 导入行把邮箱填在「账号」位置（account === email）时，别把原有账号名冲掉
+    // 导入行把邮箱填在「账号」位置（account === email）时，不覆盖已有账号名
     account: existing?.account && (!incoming.account || incoming.account === incoming.email)
       ? existing.account
       : incoming.account,
@@ -3484,15 +4050,22 @@ async function handleBatchTextImport(request, env) {
   if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
 
   const rawTag = typeof bodyRes.data?.tag === 'string' ? bodyRes.data.tag.trim() : '';
-  if (!rawTag || rawTag === '__ALL__' || rawTag === '全部账号') {
+  if (!rawTag || rawTag.toLowerCase() === '__all__' || rawTag === '全部账号') {
     return jsonResponse(
       { error: '文本导入仅支持在具体标签分组内进行，请先进入目标标签分组后再导入' },
       400
     );
   }
 
-  const targetTag = rawTag === '__UNTAGGED__' ? '__UNTAGGED__' : rawTag.slice(0, MAX_TAG_LEN);
+  // L-3：拒绝内部保留哨兵标签（__overview__ 等）与超长标签，不再静默截断/写入后又被过滤。
+  const targetTag = rawTag === '__UNTAGGED__' ? '__UNTAGGED__' : rawTag;
   const targetTags = targetTag === '__UNTAGGED__' ? [] : normalizeTags([targetTag]);
+  if (rawTag !== '__UNTAGGED__' && (rawTag.length > MAX_TAG_LEN || isReservedCustomTagName(rawTag) || targetTags.length === 0)) {
+    return jsonResponse(
+      { error: `目标标签名无效：不能使用系统保留标签，且长度不能超过 ${MAX_TAG_LEN} 个字符` },
+      400
+    );
+  }
 
   const text = typeof bodyRes.data?.text === 'string' ? bodyRes.data.text : '';
   if (!text.trim()) {
@@ -3600,10 +4173,8 @@ async function handleBatchTextImport(request, env) {
     if (accountAlias && !existingGroupMap.has(accountAlias)) existingGroupMap.set(accountAlias, entry);
   }
 
-  let imported = 0;
-  let updated = 0;
   const now = Date.now();
-  const stmts = [];
+  const ops = [];
 
   for (const [key, itemData] of dedupedMap.entries()) {
     const match = existingGroupMap.get(key);
@@ -3617,45 +4188,127 @@ async function handleBatchTextImport(request, env) {
           now
         );
         const encryptedPayload = await encryptRecordV2(match.row.id, mergedData, env.ENCRYPTION_KEY);
-        stmts.push(updateRawAccountStmt(env.DB, {
-          id: match.row.id,
-          payload: encryptedPayload,
-          expectedVersion: match.row.version ?? 1,
-        }));
-        updated++;
+        ops.push({
+          stmt: updateRawAccountStmt(env.DB, {
+            id: match.row.id,
+            payload: encryptedPayload,
+            expectedVersion: match.row.version ?? 1,
+          }),
+          meta: { kind: 'update', id: match.row.id, countAs: 'updated' },
+          expectChanges: 1,
+          verify: () => accountPayloadMatches(env.DB, match.row.id, encryptedPayload),
+        });
       } else {
         // 原记录同时属于多个标签分组 -> 从原记录剥离当前标签（保护其他平台），并在当前分组写入新记录
         const remainingTags = match.tags.filter((t) => t.toLowerCase() !== targetTag.toLowerCase());
         const detachedData = withAccountTimestamps({ ...match.data, tags: remainingTags }, match.row, now);
         const detachedPayload = await encryptRecordV2(match.row.id, detachedData, env.ENCRYPTION_KEY);
-        stmts.push(updateRawAccountStmt(env.DB, {
-          id: match.row.id,
-          payload: detachedPayload,
-          expectedVersion: match.row.version ?? 1,
-        }));
+        ops.push({
+          stmt: updateRawAccountStmt(env.DB, {
+            id: match.row.id,
+            payload: detachedPayload,
+            expectedVersion: match.row.version ?? 1,
+          }),
+          meta: { kind: 'update', action: 'detach', id: match.row.id, countAs: 'updated' },
+          expectChanges: 1,
+          verify: () => accountPayloadMatches(env.DB, match.row.id, detachedPayload),
+        });
 
         const newId = crypto.randomUUID();
         const newData = withAccountTimestamps({ ...mergeImportedAccount(match.data, itemData), tags: targetTags }, null, now);
         const encryptedPayload = await encryptRecordV2(newId, newData, env.ENCRYPTION_KEY);
-        stmts.push(insertRawAccountStmt(env.DB, { id: newId, payload: encryptedPayload }));
-        updated++;
+        ops.push({
+          stmt: insertRawAccountStmt(env.DB, { id: newId, payload: encryptedPayload }),
+          meta: { kind: 'insert', action: 'attach', id: newId, countAs: 'attached' },
+          expectChanges: 1,
+          verify: () => accountPayloadMatches(env.DB, newId, encryptedPayload),
+        });
       }
     } else {
       const id = crypto.randomUUID();
       const newData = withAccountTimestamps(itemData, null, now);
       const encryptedPayload = await encryptRecordV2(id, newData, env.ENCRYPTION_KEY);
-      stmts.push(insertRawAccountStmt(env.DB, { id, payload: encryptedPayload }));
-      imported++;
+      ops.push({
+        stmt: insertRawAccountStmt(env.DB, { id, payload: encryptedPayload }),
+        meta: { kind: 'insert', id, countAs: 'imported' },
+        expectChanges: 1,
+        verify: () => accountPayloadMatches(env.DB, id, encryptedPayload),
+      });
     }
   }
 
-  // 写入合并成 D1 batch()：一次 batch 只算 1 次查询额度，导入上百条也不会撞免费版的每次请求查询数上限
-  for (let i = 0; i < stmts.length; i += 100) {
-    await env.DB.batch(stmts.slice(i, i + 100));
+  // M-5：分片 ≤100 条执行并逐条校验 meta.changes；冲突/失败不计入成功数，如实返回 partial 与冲突明细。
+  const writeResult = await runCheckedWriteBatch(env.DB, ops);
+  let imported = 0;
+  let updated = 0;
+  let attached = 0;
+  for (const item of writeResult.applied) {
+    if (item.countAs === 'imported') imported++;
+    else if (item.countAs === 'updated') updated++;
+    else if (item.countAs === 'attached') attached++;
+  }
+  // 多标签剥离分支会同时产生一条 detach update（countAs=updated）与一条 attach insert（countAs=attached）；
+  // 判断 partial / 是否需要 mergeCustomTags 必须看「实际生效的写入语句数」，不能只看 imported+updated。
+  const appliedOps = writeResult.applied.length;
+  const conflictCount = writeResult.conflicts.length;
+  const countFields = { imported, updated, attached };
+
+  if (appliedOps > 0 && targetTags.length > 0) {
+    try {
+      await mergeCustomTags(env, targetTags);
+    } catch {
+      return jsonResponse(
+        {
+          ok: false,
+          partial: true,
+          error: `账号写入已生效 ${appliedOps} 项，但自定义标签元数据保存失败，请重试`,
+          tag: targetTag,
+          total: lines.length,
+          ...countFields,
+          dedupedInBatch,
+          conflictCount,
+        },
+        500
+      );
+    }
   }
 
-  if ((imported > 0 || updated > 0) && targetTags.length > 0) {
-    await mergeCustomTags(env, targetTags);
+  if (writeResult.failed) {
+    return jsonResponse(
+      {
+        ok: false,
+        partial: appliedOps > 0,
+        error: `批量写入中断：已确认生效 ${appliedOps} 项写入，其余未写入（该批已回滚）；请刷新后重试`,
+        tag: targetTag,
+        total: lines.length,
+        ...countFields,
+        dedupedInBatch,
+        failedCount: errors.length,
+        errors: errors.slice(0, 20),
+        conflictCount,
+      },
+      500
+    );
+  }
+  if (conflictCount > 0) {
+    return jsonResponse(
+      {
+        ok: false,
+        partial: appliedOps > 0,
+        error: `有 ${conflictCount} 项写入因并发修改未生效；已生效 ${appliedOps} 项写入，未成功部分未计入成功数，请刷新后重试`,
+        tag: targetTag,
+        total: lines.length,
+        ...countFields,
+        dedupedInBatch,
+        failedCount: errors.length,
+        errors: errors.slice(0, 20),
+        conflictCount,
+        conflicts: writeResult.conflicts
+          .map((c) => ({ id: c.id, action: c.action || c.kind || 'write', reason: c.reason }))
+          .slice(0, 50),
+      },
+      409
+    );
   }
 
   return jsonResponse(
@@ -3665,6 +4318,7 @@ async function handleBatchTextImport(request, env) {
       total: lines.length,
       imported,
       updated,
+      attached,
       dedupedInBatch,
       failedCount: errors.length,
       errors: errors.slice(0, 20),
@@ -3673,13 +4327,16 @@ async function handleBatchTextImport(request, env) {
   );
 }
 
-async function handleBatchTextExport(request, env) {
+async function handleBatchTextExport(request, env, session, mobileAuth, nowMs = Date.now()) {
   const bodyRes = await readJsonBodySafe(request);
   if (bodyRes.error) return jsonResponse({ error: bodyRes.error }, bodyRes.status);
 
   const password = typeof bodyRes.data?.password === 'string' ? bodyRes.data.password : '';
-  if (!(await verifyAdminPassword(password, env))) {
-    return jsonResponse({ error: '管理员密码验证失败，无法导出' }, 401);
+  // H-2：二次验密走独立限流命名空间（会话/设备 + IP），先预占再验密，失败退避，成功清零。
+  const reauth = await verifyAdminPasswordForReauth(request, env, session, mobileAuth, password, nowMs);
+  if (!reauth.ok) {
+    if (reauth.reason === 'rate_limited') return reauthRateLimitedResponse(reauth.retryAfterSeconds);
+    return jsonResponse({ error: '管理员密码验证失败，无法导出', code: 'invalid_password' }, 401);
   }
 
   const filterTag = typeof bodyRes.data?.tag === 'string' ? bodyRes.data.tag.trim() : '';
@@ -3696,6 +4353,7 @@ async function handleBatchTextExport(request, env) {
   const lines = [];
   let dedupedCount = 0;
   let brokenCount = 0;
+  let unsafeCount = 0;
 
   const decrypted = [];
   for (const row of rows) {
@@ -3712,6 +4370,15 @@ async function handleBatchTextExport(request, env) {
     const itemTags = normalizeTags(item.data.tags || []);
     if (!rowBelongsToGroup(itemTags, filterTag)) continue;
 
+    const acc = String(item.data.account || item.data.email || '');
+    const pwd = String(item.data.password || '');
+    const totp = String(item.data.totp_secret || '');
+    // L-3：历史数据里已包含 ---- 或换行符的记录无法无损写入文本格式，跳过并计数提示改用 JSON 备份。
+    if (TEXT_EXPORT_UNSAFE_RE.test(acc) || TEXT_EXPORT_UNSAFE_RE.test(pwd) || TEXT_EXPORT_UNSAFE_RE.test(totp)) {
+      unsafeCount++;
+      continue;
+    }
+
     const dedupeKey = getAccountEmailKey(item.data.account, item.data.email);
     if (dedupeKey && seenKeys.has(dedupeKey)) {
       dedupedCount++;
@@ -3719,9 +4386,6 @@ async function handleBatchTextExport(request, env) {
     }
     if (dedupeKey) seenKeys.add(dedupeKey);
 
-    const acc = item.data.account || item.data.email || '';
-    const pwd = item.data.password || '';
-    const totp = item.data.totp_secret || '';
     lines.push(totp ? `${acc}----${pwd}----${totp}` : `${acc}----${pwd}`);
   }
 
@@ -3732,6 +4396,10 @@ async function handleBatchTextExport(request, env) {
       count: lines.length,
       dedupedCount,
       brokenCount,
+      unsafeCount,
+      warning: unsafeCount > 0
+        ? `有 ${unsafeCount} 条记录包含 ---- 或换行符，无法安全写入文本格式，已跳过；请改用加密 JSON 备份导出`
+        : '',
       text: lines.join('\n'),
     },
     200
@@ -3741,7 +4409,7 @@ async function handleBatchTextExport(request, env) {
 /* ==================== MODULE: src/backup.js ==================== */
 
 /**
- * 加密备份、安全恢复与受控 v1->v2 迁移模块
+ * 加密备份、安全恢复与受控的 v1 到 v2 密文升级模块
  * - 导出前强制重新验证管理员密码
  * - 完整保留账号的 tags 标签分组信息
  * - 恢复前完整校验格式、版本、HMAC 签名和解密结果，任一步失败均不改动现有 D1 数据
@@ -3774,15 +4442,18 @@ function buildBackupAad(version, exportedAt, recordCount) {
   return textEncoder.encode(`${BACKUP_FORMAT}|v${version}|${exportedAt}|${recordCount}`);
 }
 
-async function handleExportBackup(request, env) {
+async function handleExportBackup(request, env, session, mobileAuth, nowMs = Date.now()) {
   const bodyRes = await readJsonBodySafe(request);
   if (bodyRes.error) {
     return jsonResponse({ error: bodyRes.error }, bodyRes.status);
   }
 
   const password = typeof bodyRes.data?.password === 'string' ? bodyRes.data.password : '';
-  if (!(await verifyAdminPassword(password, env))) {
-    return jsonResponse({ error: '管理员密码验证失败，无法导出备份' }, 401);
+  // H-2：二次验密独立限流（会话/设备 + IP），成功只清零本命名空间，不影响主登录计数。
+  const reauth = await verifyAdminPasswordForReauth(request, env, session, mobileAuth, password, nowMs);
+  if (!reauth.ok) {
+    if (reauth.reason === 'rate_limited') return reauthRateLimitedResponse(reauth.retryAfterSeconds);
+    return jsonResponse({ error: '管理员密码验证失败，无法导出备份', code: 'invalid_password' }, 401);
   }
 
   const rows = await listRawAccounts(env.DB);
@@ -3849,21 +4520,24 @@ async function handleExportBackup(request, env) {
     iv: ivB64,
     ciphertext: ctB64,
     integrity_hmac: bytesToBase64Url(new Uint8Array(macBuffer)),
-    notice: '此备份文件已使用当前 ENCRYPTION_KEY 加密，恢复时必须使用相同的 ENCRYPTION_KEY。请妥善保管密钥与备份文件。',
+    notice: '此备份文件已使用导出时的 ENCRYPTION_KEY 加密。恢复时可使用相同密钥，或在密钥轮换期间把旧密钥配置为 ENCRYPTION_KEY_OLD、由当前 ENCRYPTION_KEY 验签解密后以新主密钥重新加密入库。请妥善保管密钥与备份文件。',
   };
 
   return jsonResponse({ backup: backupEnvelope }, 200);
 }
 
-async function handleImportBackup(request, env) {
+async function handleImportBackup(request, env, session, mobileAuth, nowMs = Date.now()) {
   const bodyRes = await readJsonBodySafe(request, MAX_BACKUP_BODY_BYTES);
   if (bodyRes.error) {
     return jsonResponse({ error: bodyRes.error }, bodyRes.status);
   }
 
   const password = typeof bodyRes.data?.password === 'string' ? bodyRes.data.password : '';
-  if (!(await verifyAdminPassword(password, env))) {
-    return jsonResponse({ error: '管理员密码验证失败，无法执行恢复' }, 401);
+  // H-2：二次验密独立限流（会话/设备 + IP），先预占再验密，失败退避，成功清零。
+  const reauth = await verifyAdminPasswordForReauth(request, env, session, mobileAuth, password, nowMs);
+  if (!reauth.ok) {
+    if (reauth.reason === 'rate_limited') return reauthRateLimitedResponse(reauth.retryAfterSeconds);
+    return jsonResponse({ error: '管理员密码验证失败，无法执行恢复', code: 'invalid_password' }, 401);
   }
 
   const conflictMode = bodyRes.data?.conflictMode || 'skip';
@@ -3892,6 +4566,7 @@ async function handleImportBackup(request, env) {
   }
 
   let records;
+  let usedOldKey = false;
   try {
     const ivBytes = base64UrlToBytes(backup.iv);
     if (ivBytes.byteLength !== IV_BYTE_LENGTH) {
@@ -3900,17 +4575,36 @@ async function handleImportBackup(request, env) {
     const ctBytes = base64UrlToBytes(backup.ciphertext);
     const macBytes = base64UrlToBytes(backup.integrity_hmac);
 
-    const { aesKey, hmacKey } = await deriveBackupKeys(env.ENCRYPTION_KEY, backup.salt);
     const macInput = `${BACKUP_FORMAT}|${BACKUP_VERSION}|${backup.exported_at}|${backup.record_count}|${backup.salt}|${backup.iv}|${backup.ciphertext}`;
-    const macValid = await crypto.subtle.verify('HMAC', hmacKey, macBytes, textEncoder.encode(macInput));
-    if (!macValid) {
+    // M-4：Encrypt-then-MAC 语义保持不变 —— 对每个候选密钥都必须先验证 HMAC，只有验签通过的密钥才进入 AES-GCM 解密。
+    // 主密钥（当前 ENCRYPTION_KEY）验签失败且配置了不同的 ENCRYPTION_KEY_OLD 时，才回退用旧密钥验签+解密；
+    // 旧密钥只用于读取这份旧备份，后续写入一律使用当前主密钥重新加密为 v2。
+    const keyCandidates = [{ secret: env.ENCRYPTION_KEY, old: false }];
+    if (
+      typeof env.ENCRYPTION_KEY_OLD === 'string' &&
+      env.ENCRYPTION_KEY_OLD.length > 0 &&
+      env.ENCRYPTION_KEY_OLD !== env.ENCRYPTION_KEY
+    ) {
+      keyCandidates.push({ secret: env.ENCRYPTION_KEY_OLD, old: true });
+    }
+    let backupAesKey = null;
+    for (const candidate of keyCandidates) {
+      const keys = await deriveBackupKeys(candidate.secret, backup.salt);
+      const candidateValid = await crypto.subtle.verify('HMAC', keys.hmacKey, macBytes, textEncoder.encode(macInput));
+      if (candidateValid) {
+        backupAesKey = keys.aesKey;
+        usedOldKey = candidate.old;
+        break;
+      }
+    }
+    if (!backupAesKey) {
       throw new Error('备份完整性校验失败（HMAC 不匹配或密钥错误）');
     }
 
     const aad = buildBackupAad(backup.version, backup.exported_at, backup.record_count);
     const plainBuf = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: ivBytes, additionalData: aad },
-      aesKey,
+      backupAesKey,
       ctBytes
     );
     const parsed = JSON.parse(textDecoder.decode(plainBuf));
@@ -3919,43 +4613,56 @@ async function handleImportBackup(request, env) {
     }
 
     records = parsed.records.map((rec, idx) => {
-      let totpCheck = {
-        secret: '',
-        algorithm: DEFAULT_TOTP_CONFIG.algorithm,
-        digits: DEFAULT_TOTP_CONFIG.digits,
-        period: DEFAULT_TOTP_CONFIG.period,
-      };
-      const rawSecret = typeof rec.totp_secret === 'string' ? rec.totp_secret.trim() : '';
-      if (rawSecret) {
-        totpCheck = parseTotpInput(rawSecret, {
-          algorithm: rec.totp_algorithm,
-          digits: rec.totp_digits,
-          period: rec.totp_period,
-        });
-        if (totpCheck.error) {
-          throw new Error(`第 ${idx + 1} 条记录的 2FA 配置无效：${totpCheck.error}`);
+      const label = `第 ${idx + 1} 条记录`;
+      if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+        throw new Error(`${label}格式无效`);
+      }
+      // L-4：拒绝非字符串字段（不再 String(object) 成 "[object Object]"），也不做静默截断。
+      for (const field of ['account', 'email', 'password', 'totp_secret']) {
+        const value = rec[field];
+        if (value !== undefined && value !== null && typeof value !== 'string') {
+          throw new Error(`${label}的 ${field} 字段必须为字符串`);
         }
       }
-      if (!rec.account && !rec.email) {
-        throw new Error(`第 ${idx + 1} 条记录缺少账号与邮箱`);
+      // L-4：tags / TOTP 配置的非法类型同样明确拒绝，不静默丢弃或 String() 强转。
+      if (rec.tags !== undefined && rec.tags !== null) {
+        if (!Array.isArray(rec.tags)) throw new Error(`${label}的 tags 字段必须为字符串数组`);
+        if (rec.tags.some((t) => typeof t !== 'string')) throw new Error(`${label}的 tags 字段含非字符串项`);
       }
-      if (!rec.password) {
-        throw new Error(`第 ${idx + 1} 条记录缺少密码`);
+      if (rec.totp_algorithm !== undefined && rec.totp_algorithm !== null && typeof rec.totp_algorithm !== 'string') {
+        throw new Error(`${label}的 totp_algorithm 字段必须为字符串`);
       }
+      for (const field of ['totp_digits', 'totp_period']) {
+        const value = rec[field];
+        if (value !== undefined && value !== null && typeof value !== 'number') {
+          throw new Error(`${label}的 ${field} 字段必须为数字`);
+        }
+      }
+      const parsedAccount = validateAndNormalizeAccount(
+        {
+          account: rec.account ?? '',
+          email: rec.email ?? '',
+          password: rec.password ?? '',
+          totp_secret: rec.totp_secret ?? '',
+          totp_algorithm: rec.totp_algorithm,
+          totp_digits: rec.totp_digits,
+          totp_period: rec.totp_period,
+          tags: rec.tags,
+        },
+        null,
+        // 加密 JSON 备份无分隔符/换行歧义，完整保留历史上含 ---- 或换行符的字段。
+        { allowTextUnsafe: true }
+      );
+      if (parsedAccount.error) {
+        throw new Error(`${label}校验失败：${parsedAccount.error}`);
+      }
+      const createdRaw = Number(rec.created_at);
+      const updatedRaw = Number(rec.updated_at);
+      const createdAt = Number.isFinite(createdRaw) && createdRaw > 0 ? Math.floor(createdRaw) : nowMs;
+      const updatedAt = Number.isFinite(updatedRaw) && updatedRaw > 0 ? Math.floor(updatedRaw) : createdAt;
       return {
         id: typeof rec.id === 'string' && /^[a-zA-Z0-9-]{8,64}$/.test(rec.id) ? rec.id : crypto.randomUUID(),
-        data: {
-          account: String(rec.account || '').trim().slice(0, 128),
-          email: String(rec.email || '').trim().slice(0, 254),
-          password: String(rec.password).slice(0, 512),
-          totp_secret: totpCheck.secret,
-          totp_algorithm: totpCheck.algorithm,
-          totp_digits: totpCheck.digits,
-          totp_period: totpCheck.period,
-          tags: normalizeTags(rec.tags || []),
-          created_at: Number(rec.created_at) || Date.now(),
-          updated_at: Number(rec.updated_at) || Date.now(),
-        },
+        data: { ...parsedAccount.data, created_at: createdAt, updated_at: updatedAt },
       };
     });
   } catch (err) {
@@ -3967,11 +4674,9 @@ async function handleImportBackup(request, env) {
     );
   }
 
-  let imported = 0;
   let skipped = 0;
-  let overwritten = 0;
-  const now = Date.now();
-  const stmts = [];
+  const now = nowMs;
+  const ops = [];
   const existingRows = await listRawAccounts(env.DB);
   const existingMap = new Map();
   for (const r of existingRows) existingMap.set(r.id, r);
@@ -3980,52 +4685,102 @@ async function handleImportBackup(request, env) {
     const existing = existingMap.get(rec.id);
     if (!existing) {
       const payload = await encryptRecordV2(rec.id, rec.data, env.ENCRYPTION_KEY);
-      stmts.push(insertRawAccountStmt(env.DB, { id: rec.id, payload }));
-      imported++;
+      ops.push({
+        stmt: insertRawAccountStmt(env.DB, { id: rec.id, payload }),
+        meta: { kind: 'imported', id: rec.id, countAs: 'imported' },
+        expectChanges: 1,
+        verify: () => accountPayloadMatches(env.DB, rec.id, payload),
+      });
     } else if (conflictMode === 'skip') {
       skipped++;
     } else if (conflictMode === 'merge-new') {
       const newId = crypto.randomUUID();
       const payload = await encryptRecordV2(newId, { ...rec.data, updated_at: now }, env.ENCRYPTION_KEY);
-      stmts.push(insertRawAccountStmt(env.DB, { id: newId, payload }));
-      imported++;
+      ops.push({
+        stmt: insertRawAccountStmt(env.DB, { id: newId, payload }),
+        meta: { kind: 'imported', id: newId, countAs: 'imported' },
+        expectChanges: 1,
+        verify: () => accountPayloadMatches(env.DB, newId, payload),
+      });
     } else if (conflictMode === 'overwrite') {
       const payload = await encryptRecordV2(rec.id, { ...rec.data, updated_at: now }, env.ENCRYPTION_KEY);
-      stmts.push(updateRawAccountStmt(env.DB, {
-        id: rec.id,
-        payload,
-        expectedVersion: existing.version ?? 1,
-      }));
-      overwritten++;
+      ops.push({
+        stmt: updateRawAccountStmt(env.DB, {
+          id: rec.id,
+          payload,
+          expectedVersion: existing.version ?? 1,
+        }),
+        meta: { kind: 'overwritten', id: rec.id, countAs: 'overwritten' },
+        expectChanges: 1,
+        verify: () => accountPayloadMatches(env.DB, rec.id, payload),
+      });
     }
   }
 
-  // 批量写入（一次 batch 只算 1 次查询额度，恢复几百条也不会超 D1 的每次请求查询数限制）
-  for (let i = 0; i < stmts.length; i += 100) {
-    await env.DB.batch(stmts.slice(i, i + 100));
+  // M-5：分片 ≤100 条并逐条校验 meta.changes；版本冲突/写入失败不计入成功数，如实返回 partial 与冲突明细。
+  const writeResult = await runCheckedWriteBatch(env.DB, ops);
+  let imported = 0;
+  let overwritten = 0;
+  for (const item of writeResult.applied) {
+    if (item.countAs === 'imported') imported++;
+    else if (item.countAs === 'overwritten') overwritten++;
+  }
+  const appliedCount = imported + overwritten;
+  const conflictCount = writeResult.conflicts.length;
+  const resultBase = {
+    totalInBackup: records.length,
+    imported,
+    skipped,
+    overwritten,
+    conflictCount,
+    usedOldKey,
+  };
+
+  if (writeResult.failed) {
+    return jsonResponse(
+      {
+        ok: false,
+        partial: appliedCount > 0,
+        error: `恢复写入中断：已确认成功 ${appliedCount} 条，其余未写入（当前批次已回滚）；请检查现有数据后用相同策略重试`,
+        ...resultBase,
+      },
+      500
+    );
+  }
+  if (conflictCount > 0) {
+    return jsonResponse(
+      {
+        ok: false,
+        partial: appliedCount > 0,
+        error: `有 ${conflictCount} 条覆盖写入因并发修改未生效；已成功 ${appliedCount} 条（新增 ${imported}，覆盖 ${overwritten}，跳过 ${skipped}），冲突记录未被改动，请刷新后重试`,
+        ...resultBase,
+        conflicts: writeResult.conflicts.map((c) => ({ id: c.id, reason: c.reason })).slice(0, 50),
+      },
+      409
+    );
   }
 
   return jsonResponse(
     {
       ok: true,
-      totalInBackup: records.length,
-      imported,
-      skipped,
-      overwritten,
+      ...resultBase,
     },
     200
   );
 }
 
-async function handleUpgradeV1Records(request, env) {
+async function handleUpgradeV1Records(request, env, session, mobileAuth, nowMs = Date.now()) {
   const bodyRes = await readJsonBodySafe(request);
   if (bodyRes.error) {
     return jsonResponse({ error: bodyRes.error }, bodyRes.status);
   }
 
   const password = typeof bodyRes.data?.password === 'string' ? bodyRes.data.password : '';
-  if (!(await verifyAdminPassword(password, env))) {
-    return jsonResponse({ error: '管理员密码验证失败' }, 401);
+  // H-2：二次验密独立限流（会话/设备 + IP），先预占再验密，失败退避，成功清零。
+  const reauth = await verifyAdminPasswordForReauth(request, env, session, mobileAuth, password, nowMs);
+  if (!reauth.ok) {
+    if (reauth.reason === 'rate_limited') return reauthRateLimitedResponse(reauth.retryAfterSeconds);
+    return jsonResponse({ error: '管理员密码验证失败', code: 'invalid_password' }, 401);
   }
 
   const dryRun = Boolean(bodyRes.data?.dryRun);
@@ -4058,18 +4813,49 @@ async function handleUpgradeV1Records(request, env) {
     return jsonResponse({ ok: true, dryRun: true, pendingCount: toUpgrade.length }, 200);
   }
 
-  let upgraded = 0;
-  const now = Date.now();
-  const stmts = [];
+  const now = nowMs;
+  const ops = [];
   for (const item of toUpgrade) {
     const nextData = withAccountTimestamps(item.data, item.row, now);
     const newPayload = await encryptRecordV2(item.row.id, nextData, env.ENCRYPTION_KEY);
     await decryptRecord(item.row.id, newPayload, env.ENCRYPTION_KEY);
-    stmts.push(updateRawAccountStmt(env.DB, { id: item.row.id, payload: newPayload, expectedVersion: item.row.version ?? 1 }));
-    upgraded++;
+    ops.push({
+      stmt: updateRawAccountStmt(env.DB, { id: item.row.id, payload: newPayload, expectedVersion: item.row.version ?? 1 }),
+      meta: { id: item.row.id },
+      expectChanges: 1,
+      verify: () => accountPayloadMatches(env.DB, item.row.id, newPayload),
+    });
   }
-  for (let i = 0; i < stmts.length; i += 100) {
-    await env.DB.batch(stmts.slice(i, i + 100));
+  // M-5：逐条校验 meta.changes；版本冲突的账号未被覆盖，不计入 upgraded，如实返回 partial/conflicts。
+  const writeResult = await runCheckedWriteBatch(env.DB, ops);
+  const upgraded = writeResult.applied.length;
+  const conflictCount = writeResult.conflicts.length;
+  if (writeResult.failed) {
+    return jsonResponse(
+      {
+        ok: false,
+        dryRun: false,
+        partial: upgraded > 0,
+        upgraded,
+        conflictCount,
+        error: `升级写入中断：已确认升级 ${upgraded} 条，其余未写入（当前批次已回滚）；可重试`,
+      },
+      500
+    );
+  }
+  if (conflictCount > 0) {
+    return jsonResponse(
+      {
+        ok: false,
+        dryRun: false,
+        partial: upgraded > 0,
+        upgraded,
+        conflictCount,
+        conflicts: writeResult.conflicts.map((c) => c.id).filter(Boolean).slice(0, 50),
+        error: `有 ${conflictCount} 条记录因并发修改未升级；已升级 ${upgraded} 条，其余保持原样，请刷新后重试`,
+      },
+      409
+    );
   }
 
   return jsonResponse({ ok: true, dryRun: false, upgraded }, 200);
@@ -4187,7 +4973,7 @@ function renderAppPage(isAuthenticated, cspNonce) {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
-  <title>账号保险箱</title>
+  <title>账号保险箱（AccountVault）</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="shortcut icon" href="/favicon.ico" />
   <style nonce="${nonceAttr}">
@@ -4759,7 +5545,7 @@ details.advanced .grid-3{padding-bottom:10px}
 .toast.error{background:var(--danger);color:#fff}
 @keyframes toast-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 
-/* ---------- 服务不可用（配置校验 503）：停在原地给出原因，不再自动刷新 ---------- */
+/* ---------- 服务不可用（配置校验 503）：停在原地给出原因，不自动刷新 ---------- */
 .fatal{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:20px;background:var(--bg);overflow-y:auto}
 .fatal-card{width:100%;max-width:520px;padding:28px 26px 26px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-2)}
 .fatal-mark{width:38px;height:38px;margin-bottom:14px;display:grid;place-items:center;border:1px solid var(--danger-border);border-radius:10px;background:var(--danger-soft);color:var(--danger);font-size:18px;font-weight:700}
@@ -4981,7 +5767,7 @@ details.advanced .grid-3{padding-bottom:10px}
           <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
         </svg>
       </div>
-      <h1 class="login-title">账号保险箱</h1>
+      <h1 class="login-title">账号保险箱（AccountVault）</h1>
 
       <div class="login-tabs" role="tablist" aria-label="登录方式">
         <button id="loginTabPassword" class="login-tab" type="button" role="tab" aria-selected="true" aria-controls="loginPasswordPane">主密码登录</button>
@@ -4995,7 +5781,7 @@ details.advanced .grid-3{padding-bottom:10px}
         <div class="block">
           <label class="label" for="adminPassword">管理员密码</label>
           <div class="input-wrap">
-            <input id="adminPassword" name="password" class="input" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required />
+            <input id="adminPassword" name="password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="请输入管理员密码" required />
             <button type="button" class="icon-btn in-input" id="toggleLoginPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
           </div>
         </div>
@@ -5023,7 +5809,7 @@ details.advanced .grid-3{padding-bottom:10px}
         </div>
         <p id="loginQrStatus" class="login-qr-status" aria-live="polite">登录已退出，请重新扫码</p>
         <p id="loginQrCountdown" class="login-qr-countdown" aria-live="polite"></p>
-        <p class="hint">打开已登录的「账号保险箱」App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
+        <p class="hint">打开已登录的「账号保险箱（AccountVault）」App → 扫一扫登录网页。二维码 90 秒内有效且只能使用一次，确认前请核对手机上显示的浏览器信息。</p>
         <button id="loginQrRefreshBtn" class="btn block mt-10" type="button">刷新二维码</button>
       </div>
     </form>
@@ -5039,7 +5825,7 @@ details.advanced .grid-3{padding-bottom:10px}
             <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
           </svg>
         </div>
-        <div class="brand-name">账号保险箱</div>
+        <div class="brand-name">账号保险箱（AccountVault）</div>
       </div>
 
       <nav class="nav" id="sideNav" aria-label="分组导航"></nav>
@@ -5153,18 +5939,18 @@ details.advanced .grid-3{padding-bottom:10px}
 
           <div class="block">
             <label class="label" for="fieldAccount">账号<span class="label-opt">和邮箱至少填一项</span></label>
-            <input id="fieldAccount" name="vault-account" class="input" type="text" maxlength="128" autocomplete="off" placeholder="用户名 / 手机号 / 平台账号" />
+            <input id="fieldAccount" name="vault-account" class="input" type="text" maxlength="128" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="用户名 / 手机号 / 平台账号" />
           </div>
 
           <div class="block">
             <label class="label" for="fieldEmail">邮箱</label>
-            <input id="fieldEmail" name="vault-email" class="input" type="email" maxlength="254" autocomplete="off" placeholder="name@example.com" />
+            <input id="fieldEmail" name="vault-email" class="input" type="email" maxlength="254" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="name@example.com" />
           </div>
 
           <div class="block">
             <label class="label" for="fieldPassword">密码<span class="label-opt" id="pwdOptionalHint">必填</span></label>
             <div class="input-wrap">
-              <input id="fieldPassword" name="vault-password" class="input mono" type="password" maxlength="512" autocomplete="new-password" placeholder="账号密码" />
+              <input id="fieldPassword" name="vault-password" class="input mono" type="password" maxlength="512" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="账号密码" />
               <button type="button" class="icon-btn in-input" id="toggleModalPwd" aria-label="显示或隐藏密码" title="显示或隐藏密码"></button>
             </div>
             <p id="editPwdHint" class="hint hidden">留空表示不修改原密码。</p>
@@ -5172,7 +5958,7 @@ details.advanced .grid-3{padding-bottom:10px}
 
           <div class="block">
             <label class="label" for="fieldTotpSecret">2FA 种子<span class="label-opt">可选</span></label>
-            <input id="fieldTotpSecret" name="vault-totp" class="input mono" type="text" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="Base32 种子，或直接粘贴 otpauth:// 链接" />
+            <input id="fieldTotpSecret" name="vault-totp" class="input mono" type="text" maxlength="1024" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Base32 种子，或直接粘贴 otpauth:// 链接" />
             <p id="editSeedHint" class="hint hidden">留空表示保持原有种子不变。</p>
             <div id="seedManageRow" class="seed-manage hidden">
               <span id="seedStateText" class="hint inline-hint"></span>
@@ -5269,7 +6055,7 @@ details.advanced .grid-3{padding-bottom:10px}
         <div id="textIoPanels">
           <div id="textIoImportPanel" class="block io-panel" role="tabpanel" aria-labelledby="textIoTabImport">
             <label class="label" for="batchImportText">导入</label>
-            <textarea id="batchImportText" class="textarea mono" spellcheck="false" placeholder="user1@example.com----MyPass123!----JBSWY3DPEHPK3PXP&#10;user2@example.com----NoTotpPass#2----&#10;user3@example.com----PlainPass#3"></textarea>
+            <textarea id="batchImportText" class="textarea mono" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="user1@example.com----MyPass123!----JBSWY3DPEHPK3PXP&#10;user2@example.com----NoTotpPass#2----&#10;user3@example.com----PlainPass#3"></textarea>
             <div class="file-row">
               <input id="batchImportFile" type="file" accept=".txt,text/plain" aria-label="选择 TXT 文件导入" />
             </div>
@@ -5281,7 +6067,7 @@ details.advanced .grid-3{padding-bottom:10px}
             <form id="textExportForm" autocomplete="off">
               <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
               <label class="label" for="textExportPwd">导出</label>
-              <input id="textExportPwd" name="admin-password" class="input" type="password" autocomplete="current-password" placeholder="输入管理员密码确认身份" />
+              <input id="textExportPwd" name="admin-password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入管理员密码确认身份" />
               <p class="hint">导出的是明文文本，请自己保管好。要连标签一起备份全部数据，用「备份与恢复」。</p>
               <div class="grid-2 mt-10">
                 <button id="doTextCopyExportBtn" type="button" class="btn">复制到剪贴板</button>
@@ -5326,7 +6112,7 @@ details.advanced .grid-3{padding-bottom:10px}
           <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <p id="pwdModalText" class="modal-text mb-12"></p>
           <div id="pwdModalError" class="notice danger hidden" role="alert"></div>
-          <input id="pwdModalInput" name="admin-password" class="input" type="password" autocomplete="current-password" aria-label="管理员密码" placeholder="管理员密码" />
+          <input id="pwdModalInput" name="admin-password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="管理员密码" placeholder="管理员密码" />
         </form>
       </div>
       <div class="modal-foot">
@@ -5437,8 +6223,8 @@ details.advanced .grid-3{padding-bottom:10px}
         <form id="backupExportForm" class="block" autocomplete="off">
           <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <span class="label">导出</span>
-          <p class="hint mt-0">备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时必须用同一个 ENCRYPTION_KEY。</p>
-          <input id="backupAdminPassword" name="admin-password" class="input mt-10" type="password" autocomplete="current-password" aria-label="管理员密码" placeholder="输入管理员密码确认身份" />
+          <p class="hint mt-0">备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时优先使用当前 ENCRYPTION_KEY；若备份由旧密钥加密，且服务端在密钥轮换期间仍配置对应的 ENCRYPTION_KEY_OLD，可恢复并自动改用当前主密钥重新保存。导入完成前须保留匹配的旧密钥。</p>
+          <input id="backupAdminPassword" name="admin-password" class="input mt-10" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="管理员密码" placeholder="输入管理员密码确认身份" />
           <button id="doExportBackupBtn" type="submit" class="btn primary block mt-10">下载加密备份</button>
         </form>
         <div class="divider"></div>
@@ -5463,7 +6249,7 @@ details.advanced .grid-3{padding-bottom:10px}
     </div>
   </div>
 
-  <!-- 服务不可用（运行时配置校验 503）：留在原地说明原因，不再自动刷新 -->
+  <!-- 服务不可用（运行时配置校验 503）：留在原地说明原因，不自动刷新 -->
   <div id="serviceDown" class="fatal hidden" role="alertdialog" aria-modal="true" aria-labelledby="serviceDownTitle" aria-describedby="serviceDownMsg">
     <div class="fatal-card">
       <div class="fatal-mark" aria-hidden="true">!</div>
@@ -7775,7 +8561,7 @@ var qrcode = function() {
     return qrcode;
 }));
 
-/* 账号保险箱前端逻辑：全部走 DOM API，不拼 innerHTML */
+/* 账号保险箱（AccountVault）前端逻辑：全部走 DOM API，不拼 innerHTML */
 const PAGE_SIZES = [15, 50, 100];
 const DEFAULT_PAGE_SIZE = 15;
 const SNAPSHOT_KEY = 'vault_snapshot_v1';
@@ -7788,6 +8574,11 @@ const MASK = '••••••••••';
 const RING_R = 10;
 const RING_C = 2 * Math.PI * RING_R;
 const MODAL_IDS = ['accountModal', 'deleteModal', 'pwdModal', 'settingsModal', 'pairPhoneModal', 'backupModal', 'tagManageModal', 'textIoModal'];
+const TOTP_MIN_PERIOD = 15;
+const TOTP_MAX_PERIOD = 300;
+const MAX_TEXT_IMPORT_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_BACKUP_FILE_BYTES = 2 * 1024 * 1024;
+const OBJECT_URL_REVOKE_DELAY_MS = 1000;
 
 const state = {
   authenticated: ${authLiteral},
@@ -7817,6 +8608,11 @@ const state = {
   hiddenTimer: null,
   clipboardTimer: null,
   lastCopiedValue: null,
+  lastCopiedSensitive: false,
+  clipboardClearSeq: 0,       // 新复制或显式遗忘时递增，使旧定时器和已移交清理失效；锁定不清
+  clipboardLockEpoch: 0,      // 每次清空页面状态时递增，用于识别跨越锁屏的在途复制
+  clipboardAttemptSeq: 0,     // 每次复制尝试的唯一编号
+  clipboardLastWriteSeq: 0,   // 最近一次成功写入剪贴板的复制尝试编号
   pairPhoneTimer: null,
   pairPhoneExpiresAt: 0,
   loginMethod: '',
@@ -8205,7 +9001,10 @@ function flashCopied(btn) {
   }, 1300);
 }
 
+// 成功复制按偏好定时尝试清除；sensitive 标记密码、种子、验证码和导出明文。锁定/退出会立即尝试清除所有 pending 复制；跨越锁屏才完成的写入不登记，改为尝试直接清掉。
 async function copyText(text, label, sensitive = false, btn = null) {
+  const copyEpoch = state.clipboardLockEpoch;
+  const copyAttempt = ++state.clipboardAttemptSeq;
   let ok = false;
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -8215,7 +9014,7 @@ async function copyText(text, label, sensitive = false, btn = null) {
   } catch {
     ok = false;
   }
-  if (!ok) {
+  if (!ok && copyEpoch === state.clipboardLockEpoch) {
     try {
       const ta = el('textarea', 'offscreen');
       ta.value = text;
@@ -8229,57 +9028,101 @@ async function copyText(text, label, sensitive = false, btn = null) {
     }
   }
   if (!ok) {
-    toast('复制失败，浏览器可能没给剪贴板权限', 'error');
+    if (copyEpoch === state.clipboardLockEpoch) toast('复制失败，浏览器可能没给剪贴板权限', 'error');
+    return;
+  }
+  state.clipboardLastWriteSeq = copyAttempt;
+  if (copyEpoch !== state.clipboardLockEpoch) {
+    // 这次写入在锁屏之后才落进剪贴板：不再登记定时器，只尝试清除它自己的值。
+    // 晚到的写入已经覆盖了剪贴板，其他 pending 登记（例如重新登录后的新复制）也不再成立。
+    forgetClipboardClear();
+    await clearCopiedClipboard(text, null, copyAttempt).catch(() => {});
     return;
   }
   flashCopied(btn);
   const sec = state.prefs.clipboardSeconds;
   if (sec > 0) {
     toast((label || '内容') + '已复制，将在 ' + sec + ' 秒后尝试清除剪贴板（尽力而为）');
-    scheduleClipboardClear(text, sec);
+    scheduleClipboardClear(text, sec, sensitive, copyAttempt);
   } else {
+    forgetClipboardClear();
     toast((label || '内容') + '已复制');
   }
 }
 
-function scheduleClipboardClear(expected, seconds) {
+// 显式遗忘当前 pending，并使旧定时器和已经移交的清理失效；清空页面状态时不能调用它。
+function forgetClipboardClear() {
   if (state.clipboardTimer) clearTimeout(state.clipboardTimer);
+  state.clipboardTimer = null;
+  state.lastCopiedValue = null;
+  state.lastCopiedSensitive = false;
+  state.clipboardClearSeq += 1;
+}
+
+function isClipboardOwner(seq, writeSeq) {
+  return (seq === null || state.clipboardClearSeq === seq)
+    && (writeSeq === null || state.clipboardLastWriteSeq === writeSeq);
+}
+
+// 尽力清空剪贴板：能读取时仅在仍是本次写入值时写空；读取被拒时沿用定时清除的降级策略，继续尝试写空。
+// 每次异步返回后先核对归属，已被新复制或显式遗忘取代就放弃。
+async function clearCopiedClipboard(expected, seq = state.clipboardClearSeq, writeSeq = state.clipboardLastWriteSeq) {
+  if (navigator.clipboard && navigator.clipboard.readText) {
+    try {
+      const current = await navigator.clipboard.readText();
+      if (!isClipboardOwner(seq, writeSeq)) return 'stale';
+      if (current !== expected) return current ? 'changed' : 'cleared';
+    } catch {
+      // 页面不可见、无焦点或未授权读取时无法核对；仍继续尽力尝试写入空内容。
+    }
+  }
+  if (!isClipboardOwner(seq, writeSeq)) return 'stale';
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText('');
+    } else {
+      const ta = el('textarea', 'offscreen');
+      ta.value = '';
+      ta.setAttribute('readonly', 'true');
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    return 'cleared';
+  } catch {
+    return 'failed';
+  }
+}
+
+function scheduleClipboardClear(expected, seconds, sensitive = false, writeSeq = state.clipboardLastWriteSeq) {
+  forgetClipboardClear();
+  const seq = state.clipboardClearSeq;
   state.lastCopiedValue = expected;
-  state.clipboardTimer = setTimeout(async () => {
+  state.lastCopiedSensitive = Boolean(sensitive);
+  let timerId = null;
+  timerId = setTimeout(async () => {
+    if (state.clipboardTimer !== timerId) return;
+    if (!isClipboardOwner(seq, writeSeq)) {
+      state.clipboardTimer = null;
+      state.lastCopiedValue = null;
+      state.lastCopiedSensitive = false;
+      return;
+    }
     state.clipboardTimer = null;
     const target = state.lastCopiedValue;
     state.lastCopiedValue = null;
+    state.lastCopiedSensitive = false;
     if (!target || state.prefs.clipboardSeconds <= 0) return;
-    try {
-      let stillOwned = true;
-      if (navigator.clipboard && navigator.clipboard.readText) {
-        try {
-          const current = await navigator.clipboard.readText();
-          if (current && current !== target) stillOwned = false;
-        } catch {
-          // 浏览器可能禁止读取；仍继续尽力尝试写入空内容
-        }
-      }
-      if (!stillOwned) {
-        toast('剪切板内容已变化，未覆盖新内容');
-        return;
-      }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText('');
-      } else {
-        const ta = el('textarea', 'offscreen');
-        ta.value = '';
-        ta.setAttribute('readonly', 'true');
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-      }
-    } catch {
-      // 已尽力发起清除尝试，但浏览器可能静默拒绝
+    const result = await clearCopiedClipboard(target, seq, writeSeq);
+    if (result === 'stale') return;
+    if (result === 'changed') {
+      toast('剪切板内容已变化，未覆盖新内容');
+      return;
     }
-    toast('已对剪切板内复制的账号数据执行清除');
+    if (result === 'cleared' || result === 'failed') toast('已对剪切板内复制的账号数据执行清除');
   }, seconds * 1000);
+  state.clipboardTimer = timerId;
 }
 
 /* ---------- 锁定与清理 ---------- */
@@ -8290,6 +9133,15 @@ function closeAllModals() {
 }
 
 function wipeSensitiveState() {
+  const pendingClipboard = state.lastCopiedValue;
+  const pendingClearSeq = state.clipboardClearSeq;
+  const pendingWriteSeq = state.clipboardLastWriteSeq;
+  // 取消当前 pending 的定时器但不递增 clipboardClearSeq：已经移交的清理仍应完成。
+  if (state.clipboardTimer) clearTimeout(state.clipboardTimer);
+  state.clipboardTimer = null;
+  state.lastCopiedValue = null;
+  state.lastCopiedSensitive = false;
+  state.clipboardLockEpoch += 1;
   stopQrLoginFlow(true);
   state.accounts = [];
   state.tags = [];
@@ -8318,10 +9170,42 @@ function wipeSensitiveState() {
   stopTotpLoop();
   resetTotpRequests();
   clearSnapshot();
+  if (pendingClipboard) {
+    clearCopiedClipboard(pendingClipboard, pendingClearSeq, pendingWriteSeq).catch(() => {});
+  }
 }
 
-async function lockVault(message) {
+/**
+ * 锁定并清除页面明文。options.logoutMode：
+ * - 'best-effort'（默认）：先完成本地锁定，再尽力通知服务端撤销；
+ * - 'await'：主动退出时等待服务端确认撤销，失败则保留当前登录状态供重试；
+ * - 'skip'：会话已失效或服务端已撤销，不再重复请求。
+ * 返回是否已完成本地锁定。
+ */
+async function lockVault(message, options = {}) {
+  const mode = options.logoutMode || 'best-effort';
   const hadCsrf = state.csrfToken;
+  const requestLogout = () => fetch('/api/logout', {
+    method: 'POST',
+    headers: { 'X-CSRF-Token': hadCsrf },
+  });
+  if (mode === 'await') {
+    if (!hadCsrf) {
+      toast('退出失败：本页登录校验信息已丢失，请刷新页面后重试', 'error');
+      return false;
+    }
+    try {
+      const res = await requestLogout();
+      if (!res.ok && res.status !== 401) {
+        const hint = res.status === 403 ? '安全校验未通过，请刷新页面后重试' : '请稍后重试';
+        toast('退出失败：服务端未确认撤销登录状态（HTTP ' + res.status + '），' + hint, 'error');
+        return false;
+      }
+    } catch {
+      toast('退出失败：无法连接服务器，登录状态尚未确认撤销，请重试', 'error');
+      return false;
+    }
+  }
   const wasQrLogin = state.loginMethod === 'qr';
   const sessionExpired = typeof message === 'string' && message.includes('登录状态已失效');
   state.authenticated = false;
@@ -8330,12 +9214,11 @@ async function lockVault(message) {
   $('vaultView').classList.add('hidden');
   $('loginView').classList.remove('hidden');
   stopAutoLockWatchers();
-  if (hadCsrf) {
-    fetch('/api/logout', { method: 'POST', headers: { 'X-CSRF-Token': hadCsrf } }).catch(() => {});
-  }
+  if (hadCsrf && mode === 'best-effort') requestLogout().catch(() => {});
   if (message) toast(message);
   showLogin(sessionExpired && wasQrLogin);
   if (!(sessionExpired && wasQrLogin)) $('adminPassword').focus();
+  return true;
 }
 
 function touchActivity() {
@@ -8390,8 +9273,8 @@ function parseTotpInputClient(raw) {
   if (!input) return { empty: true };
   let secret = input;
   let algorithm = $('fieldTotpAlgorithm').value || 'SHA1';
-  let digits = Number($('fieldTotpDigits').value) || 6;
-  let period = Number($('fieldTotpPeriod').value) || 30;
+  let digits = Number($('fieldTotpDigits').value);
+  let period = Number($('fieldTotpPeriod').value);
   let fromUri = false;
 
   if (/^otpauth:\\/\\//i.test(input)) {
@@ -8400,19 +9283,33 @@ function parseTotpInputClient(raw) {
       if (u.hostname.toLowerCase() !== 'totp') return { error: '只认 otpauth://totp/ 链接' };
       secret = (u.searchParams.get('secret') || '').trim();
       if (!secret) return { error: '链接里没有 secret 参数' };
-      const a = (u.searchParams.get('algorithm') || 'SHA1').toUpperCase().replace('-', '');
-      if (['SHA1', 'SHA256', 'SHA512'].includes(a)) algorithm = a;
-      const d = Number(u.searchParams.get('digits'));
-      if (d === 6 || d === 8) digits = d;
-      const p = Number(u.searchParams.get('period'));
-      if (Number.isInteger(p) && p >= 15 && p <= 300) period = p;
+      const a = u.searchParams.get('algorithm');
+      if (a) algorithm = a;
+      const d = u.searchParams.get('digits');
+      if (d) digits = Number(d);
+      const p = u.searchParams.get('period');
+      if (p) period = Number(p);
       fromUri = true;
     } catch {
       return { error: 'otpauth:// 链接格式不对' };
     }
   }
 
+  algorithm = String(algorithm || '').trim().toUpperCase().replace('-', '');
+  if (!['SHA1', 'SHA256', 'SHA512'].includes(algorithm)) {
+    return { error: 'TOTP 算法仅支持 SHA1、SHA256 或 SHA512' };
+  }
+  if (!Number.isInteger(digits) || (digits !== 6 && digits !== 8)) {
+    return { error: 'TOTP 验证码位数仅支持 6 位或 8 位' };
+  }
+  if (!Number.isInteger(period) || period < TOTP_MIN_PERIOD || period > TOTP_MAX_PERIOD) {
+    return { error: 'TOTP 刷新周期须为 ' + TOTP_MIN_PERIOD + ' 至 ' + TOTP_MAX_PERIOD + ' 秒之间的整数' };
+  }
+
   const clean = secret.replace(/[\\s-]/g, '').replace(/=+$/g, '').toUpperCase();
+  if (clean.length > 256) {
+    return { error: '种子不能超过 256 位' };
+  }
   if (clean.length < 8 || !/^[A-Z2-7]+$/.test(clean)) {
     return { error: '种子至少 8 位，只能包含 A-Z 和 2-7' };
   }
@@ -8435,15 +9332,26 @@ function base32ToBytes(clean) {
 }
 
 async function computeClientTotp(parsed) {
-  const keyBytes = base32ToBytes(parsed.secret);
-  if (!keyBytes || keyBytes.length < 5) return null;
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.secret !== 'string') return null;
   const hashMap = { SHA1: 'SHA-1', SHA256: 'SHA-256', SHA512: 'SHA-512' };
+  const algorithm = String(parsed.algorithm || '').trim().toUpperCase().replace('-', '');
+  const digits = Number(parsed.digits);
+  const period = Number(parsed.period);
+  if (!Object.prototype.hasOwnProperty.call(hashMap, algorithm)) return null;
+  if (!Number.isInteger(digits) || (digits !== 6 && digits !== 8)) return null;
+  if (!Number.isInteger(period) || period < TOTP_MIN_PERIOD || period > TOTP_MAX_PERIOD) return null;
+  const clean = parsed.secret.replace(/[\\s-]/g, '').replace(/=+$/g, '').toUpperCase();
+  if (clean.length < 8 || clean.length > 256) return null;
+  const keyBytes = base32ToBytes(clean);
+  if (!keyBytes || keyBytes.length < 5) return null;
   const nowMs = Date.now() + state.serverOffsetMs;
-  const counter = Math.floor(nowMs / 1000 / parsed.period);
+  if (!Number.isFinite(nowMs) || nowMs < 0) return null;
+  const counter = Math.floor(nowMs / 1000 / period);
+  if (!Number.isSafeInteger(counter) || counter < 0) return null;
   const buf = new Uint8Array(8);
   let temp = counter;
   for (let i = 7; i >= 0; i--) { buf[i] = temp & 0xff; temp = Math.floor(temp / 256); }
-  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: hashMap[parsed.algorithm] || 'SHA-1' }, false, ['sign']);
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: hashMap[algorithm] }, false, ['sign']);
   const hmac = new Uint8Array(await crypto.subtle.sign('HMAC', key, buf));
   const offset = hmac[hmac.length - 1] & 0x0f;
   const bin =
@@ -8451,7 +9359,7 @@ async function computeClientTotp(parsed) {
     ((hmac[offset + 1] & 0xff) << 16) |
     ((hmac[offset + 2] & 0xff) << 8) |
     (hmac[offset + 3] & 0xff);
-  return String(bin % Math.pow(10, parsed.digits)).padStart(parsed.digits, '0');
+  return String(bin % Math.pow(10, digits)).padStart(digits, '0');
 }
 
 function formatCode(code) {
@@ -8495,8 +9403,37 @@ async function apiFetch(url, options = {}) {
     throw new Error(message);
   }
   if (res.status === 401 && url !== '/api/login' && !options.skipAuthRedirect) {
-    await lockVault('登录状态已失效，请重新解锁');
+    await lockVault('登录状态已失效，请重新解锁', { logoutMode: 'skip' });
     throw new Error(data.error || '未登录');
+  }
+  if (res.status === 403 && state.authenticated && url !== '/api/login' && url !== '/api/session') {
+    // 403 可能是 CSRF/Origin 等请求校验失败，也可能会话已失效：绕过 apiFetch 直接核验，避免递归。
+    let session = null;
+    try {
+      const probe = await fetch('/api/session', { cache: 'no-store', headers: { Accept: 'application/json' } });
+      if (probe.ok) session = await probe.json().catch(() => null);
+    } catch {
+      session = null;
+    }
+    if (session && session.authenticated === false) {
+      const msg = '登录状态已失效，请重新解锁';
+      await lockVault(msg, { logoutMode: 'skip' });
+      throw new Error(msg);
+    }
+    const detail = data && data.error ? '（' + data.error + '）' : '';
+    if (session && session.authenticated === true) {
+      const refreshed = typeof session.csrfToken === 'string' && session.csrfToken && session.csrfToken !== state.csrfToken;
+      if (typeof session.csrfToken === 'string' && session.csrfToken) state.csrfToken = session.csrfToken;
+      syncClock(session.serverNow);
+      const msg = refreshed
+        ? '操作被拒绝（HTTP 403）' + detail + '：登录状态仍有效，已刷新校验令牌，请重试。'
+        : '操作被拒绝（HTTP 403）' + detail + '：登录状态仍有效，请刷新页面或稍后重试。';
+      toast(msg, 'error');
+      throw new Error(msg);
+    }
+    const msg = '操作被拒绝（HTTP 403）' + detail + '：暂时无法核验登录状态，请稍后重试或刷新页面。';
+    toast(msg, 'error');
+    throw new Error(msg);
   }
   if (!res.ok) throw new Error(data.error || '请求失败（' + res.status + '）');
   return data;
@@ -9337,7 +10274,6 @@ function buildSecretCell(item, field, label) {
   const value = cachedSecret(item.id, field);
   const shown = isRevealed(item.id, field) && value !== null;
   const val = el('span', 'cell-val mono tx' + (shown ? '' : ' masked'), shown ? value : MASK);
-  val.title = shown ? value : '已隐藏';
   cell.appendChild(val);
   const btns = el('div', 'cell-btns');
   btns.append(
@@ -9394,7 +10330,7 @@ function buildField(item, label, field, value, opts = {}) {
   const content = el('div', 'field-text');
   content.appendChild(el('div', 'field-name', label));
   const val = el('div', 'field-val tx' + (opts.mono ? ' mono' : '') + (opts.masked ? ' masked' : '') + (opts.muted ? ' muted' : ''), value);
-  if (!opts.masked && !opts.muted && value) val.title = value;
+  if (!opts.sensitive && !opts.masked && !opts.muted && value) val.title = value;
   content.appendChild(val);
   row.appendChild(content);
 
@@ -9416,12 +10352,12 @@ function buildFields(item) {
 
   const pwd = cachedSecret(item.id, 'password');
   const pwdShown = isRevealed(item.id, 'password') && pwd !== null;
-  grid.appendChild(buildField(item, '密码', 'password', pwdShown ? pwd : MASK, { mono: true, masked: !pwdShown, toggle: true }));
+  grid.appendChild(buildField(item, '密码', 'password', pwdShown ? pwd : MASK, { mono: true, masked: !pwdShown, toggle: true, sensitive: true }));
 
   if (item.has_totp) {
     const seed = cachedSecret(item.id, 'totp_secret');
     const seedShown = isRevealed(item.id, 'totp_secret') && seed !== null;
-    grid.appendChild(buildField(item, '2FA 种子', 'totp_secret', seedShown ? seed : MASK, { mono: true, masked: !seedShown, toggle: true }));
+    grid.appendChild(buildField(item, '2FA 种子', 'totp_secret', seedShown ? seed : MASK, { mono: true, masked: !seedShown, toggle: true, sensitive: true }));
   } else {
     grid.appendChild(buildField(item, '2FA 种子', 'totp_secret', '未设置', { muted: true }));
   }
@@ -9540,7 +10476,7 @@ async function handleListClick(e) {
   }
 }
 
-/* ---------- 本地增量更新：增删改后用接口返回的元数据就地改，不再整表重拉 ---------- */
+/* ---------- 本地增量更新：增删改后用接口返回的元数据就地更新，不整表重拉 ---------- */
 function upsertAccountLocally(account) {
   if (!account || !account.id) return;
   const idx = state.accounts.findIndex((a) => a.id === account.id);
@@ -9946,7 +10882,7 @@ async function runExport(mode) {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_REVOKE_DELAY_MS);
       toast('已导出 ' + res.count + ' 条');
     }
     $('textExportPwd').value = '';
@@ -10066,7 +11002,19 @@ $('loginForm').addEventListener('submit', async (e) => {
 });
 
 $('lockNowBtn').addEventListener('click', () => lockVault('已锁定，页面上的明文已清除'));
-$('logoutBtn').addEventListener('click', () => lockVault('已退出登录'));
+$('logoutBtn').addEventListener('click', async () => {
+  const btn = $('logoutBtn');
+  if (btn.disabled) return;
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '退出中…';
+  try {
+    await lockVault('已退出登录', { logoutMode: 'await' });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+});
 
 $('addAccountBtn').addEventListener('click', () => openAccountModal(null));
 $('emptyAddBtn').addEventListener('click', () => openAccountModal(null));
@@ -10145,8 +11093,21 @@ $('textIoTabs').addEventListener('keydown', (e) => {
 $('batchImportFile').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  $('batchImportText').value = await file.text();
-  toast('已读入 ' + file.name);
+  if (file.size > MAX_TEXT_IMPORT_FILE_BYTES) {
+    e.target.value = '';
+    const msg = 'TXT 文件超过 2 MB，未读取。请拆分文件后分批导入。';
+    $('textIoError').textContent = msg;
+    $('textIoError').classList.remove('hidden');
+    toast(msg, 'error');
+    return;
+  }
+  try {
+    $('textIoError').classList.add('hidden');
+    $('batchImportText').value = await file.text();
+    toast('已读入 ' + file.name);
+  } catch {
+    toast('读取 TXT 文件失败，请重试', 'error');
+  }
 });
 $('doBatchImportBtn').addEventListener('click', runImport);
 $('doTextCopyExportBtn').addEventListener('click', () => runExport('copy'));
@@ -10338,11 +11299,7 @@ $('saveSettingsBtn').addEventListener('click', () => {
   state.prefs.hiddenLock = $('settingHiddenLock').value;
   const nextClipboardSeconds = Number($('settingClipboardSeconds').value);
   state.prefs.clipboardSeconds = nextClipboardSeconds;
-  if (nextClipboardSeconds <= 0) {
-    if (state.clipboardTimer) clearTimeout(state.clipboardTimer);
-    state.clipboardTimer = null;
-    state.lastCopiedValue = null;
-  }
+  if (nextClipboardSeconds <= 0) forgetClipboardClear();
   savePrefs();
   touchActivity();
   hideModal('settingsModal');
@@ -10351,7 +11308,7 @@ $('saveSettingsBtn').addEventListener('click', () => {
 $('revokeAllSessionsBtn').addEventListener('click', async () => {
   try {
     await apiFetch('/api/sessions/revoke-all', { method: 'POST', body: JSON.stringify({}) });
-    await lockVault('所有会话已撤销，请重新解锁');
+    await lockVault('所有会话已撤销，请重新解锁', { logoutMode: 'skip' });
   } catch (err) {
     toast(err.message || '撤销失败', 'error');
   }
@@ -10560,7 +11517,7 @@ async function pollQrLoginOnce() {
     } else if (res.status === 'approved') {
       $('loginQrStatus').textContent = '手机已确认，正在完成登录…';
     } else {
-      $('loginQrStatus').textContent = '请用已登录的账号保险箱 App 扫描二维码';
+      $('loginQrStatus').textContent = '请用已登录的账号保险箱（AccountVault） App 扫描二维码';
     }
   } catch (err) {
     if (!q.active) return;
@@ -10600,7 +11557,7 @@ async function startQrLogin() {
     q.expiresAt = Number(res.expires_at) || (Date.now() + 90 * 1000);
     q.active = true;
     renderQrToImage($('loginQrImg'), res.qr_token);
-    $('loginQrStatus').textContent = '请用已登录的账号保险箱 App 扫描二维码';
+    $('loginQrStatus').textContent = '请用已登录的账号保险箱（AccountVault） App 扫描二维码';
     updateLoginQrCountdown();
     const interval = Math.max(1500, Number(res.poll_interval_ms) || 2000);
     q.pollTimer = setInterval(pollQrLoginOnce, interval);
@@ -10632,7 +11589,7 @@ async function revokeSession(sessionId, isCurrent) {
   try {
     const res = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' });
     if (res.current || isCurrent) {
-      await lockVault('当前设备已退出登录');
+      await lockVault('当前设备已退出登录', { logoutMode: 'skip' });
       return;
     }
     toast('已退出该设备');
@@ -10669,7 +11626,7 @@ async function loadSessionsList() {
       }
       const metaText = (s.type === 'web'
         ? (s.browser || '未知浏览器') + ' · ' + (s.os || '未知系统') + ' · IP ' + (s.ipMasked || '未知')
-        : '账号保险箱 App · Android') + ' · 最近活跃 ' + formatSessionTime(s.lastActiveAt);
+        : '账号保险箱（AccountVault） App · Android') + ' · 最近活跃 ' + formatSessionTime(s.lastActiveAt);
       main.append(name, el('div', 'session-meta', metaText));
       const btn = el('button', 'btn sm session-revoke', '退出');
       btn.type = 'button';
@@ -10716,7 +11673,7 @@ $('backupExportForm').addEventListener('submit', async (e) => {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_REVOKE_DELAY_MS);
     $('backupAdminPassword').value = '';
     toast('备份已下载，共 ' + res.backup.record_count + ' 条');
   } catch (err) {
@@ -10741,6 +11698,11 @@ $('backupRestoreForm').addEventListener('submit', async (e) => {
   }
   if (!file) {
     errBox.textContent = '先选择备份文件';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (file.size > MAX_BACKUP_FILE_BYTES) {
+    errBox.textContent = '备份文件超过 2 MB，未读取。请选择不超过 2 MB 的加密备份。';
     errBox.classList.remove('hidden');
     return;
   }
@@ -10802,7 +11764,8 @@ bootstrapSession();
 /* ==================== MODULE: src/worker.js ==================== */
 
 /**
- * 通用账号密码与 2FA 管理系统（安全加固版 v2） - Cloudflare Worker 入口与路由分发
+ * Cloudflare Worker 入口与路由分发：先处理站点图标、HTTPS 强制、运行时配置校验与建表，
+ * 再按路径分派登录、扫码、受保护 API 与页面路由。
  */
 
 
@@ -10824,8 +11787,7 @@ const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"
   <path d="M32 34V41.5" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round"/>
 </svg>`;
 
-export default {
-  async fetch(request, env) {
+async function handleWorkerRequest(request, env, ctx) {
     try {
       const url = new URL(request.url);
       const pathname = url.pathname;
@@ -10834,13 +11796,15 @@ export default {
 
       // 0. 站点图标（支持 /favicon.svg 与 /favicon.ico）
       if ((pathname === '/favicon.svg' || pathname === '/favicon.ico') && method === 'GET') {
+        const faviconHeaders = {
+          ...buildSecurityHeaders({ isHtml: false }),
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=86400',
+        };
+        delete faviconHeaders.Pragma;
         return new Response(FAVICON_SVG, {
           status: 200,
-          headers: {
-            'Content-Type': 'image/svg+xml; charset=utf-8',
-            'Cache-Control': 'public, max-age=86400',
-            'X-Content-Type-Options': 'nosniff',
-          },
+          headers: faviconHeaders,
         });
       }
 
@@ -10862,6 +11826,8 @@ export default {
 
       // 3. 自动非破坏性初始化数据库表结构
       await ensureDatabaseSchema(env.DB, env);
+      // M-3：借 ctx.waitUntil 做粗粒度（每 isolate 最多 5 分钟一次）的过期状态清理，不阻塞当前响应。
+      scheduleCoarseMaintenance(env, ctx);
 
       // 4. 网页端登录与原生移动端免 Cookie 凭证入口
       if (pathname === '/api/login' && method === 'POST') {
@@ -10922,6 +11888,14 @@ export default {
       }
 
       if (pathname === '/api/logout' && method === 'POST') {
+        // L-6：同时带 Bearer（显式 Authorization 优先生效）时不能用 /api/logout 清 Cookie 了事；
+        // 该请求没有经过 Cookie 会话校验，也无从撤销网页会话，明确引导改用 /api/mobile/logout。
+        if (mobileAuth && !session) {
+          return jsonResponse(
+            { error: '该请求使用 Bearer 凭证，请调用 POST /api/mobile/logout 退出当前移动设备；/api/logout 仅处理网页 Cookie 会话', code: 'use_mobile_logout' },
+            403
+          );
+        }
         if (session) {
           const csrfCheck = await validateCsrf(request, session);
           if (!csrfCheck.ok) {
@@ -10929,6 +11903,17 @@ export default {
           }
         }
         return handleLogout(request, env, session);
+      }
+
+      // H-2：移动端无生物识别时的管理员密码回退验证。仅接受 Bearer；成功不返回/不轮换任何令牌。
+      if (pathname === '/api/mobile/reauth' && method === 'POST') {
+        if (!mobileAuth) {
+          return jsonResponse(
+            { error: '移动端二次验证接口需要 Bearer 访问令牌', code: 'bearer_required' },
+            401
+          );
+        }
+        return handleMobileReauth(request, env, mobileAuth);
       }
 
       // 6. 受保护 API 路由
@@ -11003,11 +11988,11 @@ export default {
         // 按会话 ID 清退单个网页或移动设备
         const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
         if (sessionMatch && method === 'DELETE') {
-          return handleDeleteSessionById(sessionMatch[1], env, session, mobileAuth);
+          return handleDeleteSessionById(sessionMatch[1], env, session, mobileAuth, request);
         }
 
         if (pathname === '/api/sessions/revoke-all' && method === 'POST') {
-          return handleRevokeAllSessions(env);
+          return handleRevokeAllSessions(env, request);
         }
 
         // 标签管理接口
@@ -11043,7 +12028,7 @@ export default {
         }
 
         if (pathname === '/api/accounts/text-export' && method === 'POST') {
-          return handleBatchTextExport(request, env);
+          return handleBatchTextExport(request, env, session, mobileAuth);
         }
 
         if (pathname === '/api/totp' && method === 'GET') {
@@ -11074,15 +12059,15 @@ export default {
         }
 
         if (pathname === '/api/backup/export' && method === 'POST') {
-          return handleExportBackup(request, env);
+          return handleExportBackup(request, env, session, mobileAuth);
         }
 
         if (pathname === '/api/backup/import' && method === 'POST') {
-          return handleImportBackup(request, env);
+          return handleImportBackup(request, env, session, mobileAuth);
         }
 
         if (pathname === '/api/maintenance/upgrade-v1' && method === 'POST') {
-          return handleUpgradeV1Records(request, env);
+          return handleUpgradeV1Records(request, env, session, mobileAuth);
         }
 
         return jsonResponse({ error: '接口不存在' }, 404);
@@ -11094,10 +12079,49 @@ export default {
         return htmlResponse(renderAppPage(Boolean(session), nonce), 200, nonce);
       }
 
-      return new Response('Not Found', { status: 404 });
+      // I-1：未知非 API 路径同样返回统一安全头（HTTPS 时由入口再附 HSTS）。
+      return new Response('Not Found', {
+        status: 404,
+        headers: {
+          ...buildSecurityHeaders({ isHtml: false }),
+          'Content-Type': 'text/plain; charset=utf-8',
+        },
+      });
     } catch (err) {
       console.error('[VaultError]', err instanceof Error ? err.name : 'UnknownError');
       return jsonResponse({ error: '服务器内部错误，请稍后重试' }, 500);
     }
+}
+
+/**
+ * I-1：统一按本次请求的真实协议处理 HSTS —— 只有 HTTPS 响应才带 Strict-Transport-Security，
+ * 本地 HTTP（ALLOW_INSECURE_LOCAL_DEV）响应绝不输出 HSTS。其余安全头已由各响应构造函数 / favicon / 404 统一附带。
+ */
+function applyTransportSecurityHeaders(response, request) {
+  if (!response || !response.headers) return response;
+  let isHttps = false;
+  try {
+    isHttps = new URL(request.url).protocol === 'https:';
+  } catch {
+    isHttps = false;
+  }
+  if (isHttps) {
+    response.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  } else {
+    response.headers.delete('Strict-Transport-Security');
+  }
+  return response;
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    let response;
+    try {
+      response = await handleWorkerRequest(request, env, ctx);
+    } catch (err) {
+      console.error('[VaultError]', err instanceof Error ? err.name : 'UnknownError');
+      response = jsonResponse({ error: '服务器内部错误，请稍后重试' }, 500);
+    }
+    return applyTransportSecurityHeaders(response, request);
   },
 };
