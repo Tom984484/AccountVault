@@ -51,14 +51,14 @@ import com.muse.vault.core.ViewMode
 import com.muse.vault.core.WebLoginApproval
 import com.muse.vault.core.ZkModeUi
 import com.muse.vault.core.ZkStatusResponse
-import com.muse.vault.core.ZkUnlockOutcome
 import com.muse.vault.core.formatDateTime
 import com.muse.vault.core.readBoundedUtf8Text
 import com.muse.vault.core.offline.OfflineKeyResult
 import com.muse.vault.core.offline.HardwareUnlockPolicy
 import com.muse.vault.core.offline.OfflineKeyWrap
-import com.muse.vault.core.offline.OfflineWrapFailureKind
+import com.muse.vault.core.offline.OfflineModePolicy
 import com.muse.vault.core.offline.OfflineWrapPolicy
+import com.muse.vault.core.offline.StartupModeDecision
 import com.muse.vault.core.zk.UnlockEpochGuard
 import com.muse.vault.core.zk.ZkCryptoException
 import com.muse.vault.core.resolve
@@ -89,6 +89,17 @@ sealed interface AutoHardwareWrapStart {
     data class Failed(val message: String) : AutoHardwareWrapStart
     /** 令牌已过期/代际不符/条件不满足/已有有效 wrap：静默跳过，不弹任何系统认证。 */
     data object Skipped : AutoHardwareWrapStart
+}
+
+/** 安全设置中手动开启/重建快捷生物识别硬件封装的启动结果。 */
+sealed interface ManualHardwareWrapStart {
+    data class Ready(
+        val cipher: javax.crypto.Cipher,
+        val baseUrl: String,
+        val hadExistingWrap: Boolean,
+    ) : ManualHardwareWrapStart
+
+    data class Failed(val message: String) : ManualHardwareWrapStart
 }
 
 /**
@@ -207,6 +218,33 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 pairConfirmation = null,
             )
         }
+        // 严格二选一冷启动：离线模式开关开启时零网络请求直接进入离线只读；在线模式先清任何历史残留快照再联网启动。
+        val startupSnapshot = withContext(Dispatchers.IO) {
+            val savedOffline = store.offlineModeEnabled
+            val meta = runCatching { container.repository.offlineMeta() }.getOrNull() ?: OfflineMeta()
+            val wrap = runCatching { container.repository.hasOfflineKeyWrap() }.getOrDefault(false)
+            Triple(savedOffline, meta, wrap)
+        }
+        when (OfflineModePolicy.resolveStartupMode(startupSnapshot.first, startupSnapshot.second.enabled)) {
+            StartupModeDecision.OFFLINE -> {
+                enterOfflineFromBootstrap(
+                    lastSyncAt = startupSnapshot.second.lastSyncAt,
+                    hasHardwareWrap = startupSnapshot.third,
+                )
+                return
+            }
+            StartupModeDecision.ONLINE_RECOVER_MISSING_SNAPSHOT -> {
+                withContext(Dispatchers.IO) {
+                    runCatching { container.repository.deleteOfflineSnapshotOnly() }
+                }
+                emitToast("本机离线快照缺失或已损坏，已自动恢复为在线模式")
+            }
+            StartupModeDecision.ONLINE -> {
+                withContext(Dispatchers.IO) {
+                    runCatching { container.repository.purgeStaleSnapshotForOnlineMode() }
+                }
+            }
+        }
         try {
             withContext(Dispatchers.IO) { container.repository.refreshForStartup() }
             enterVault()
@@ -216,17 +254,15 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 // 仅 401 且非 invalid_password 的明确吊销才擦除离线包；403/429/5xx/断网绝不擦除（AV-A06）。
                 forceRevokedLogout("登录状态已失效，请重新登录或使用扫码绑定。")
             } else {
-                // 网络不可用且本机有离线包：进入离线只读数据源（不清凭证、不登出、不暗走旧业务接口）。
-                if (!tryEnterOfflineFromBootstrap(e.message)) {
-                    stopTicker()
-                    _auth.value = AuthState.LoggedOut
-                    _login.update {
-                        it.copy(
-                            checking = false,
-                            hasStoredSession = store.hasSession(),
-                            error = "自动登录暂时失败：${e.message ?: "网络不可用"}",
-                        )
-                    }
+                // 严格二选一：在线模式断网绝不暗中切入离线模式，明确提示在线连接失败。
+                stopTicker()
+                _auth.value = AuthState.LoggedOut
+                _login.update {
+                    it.copy(
+                        checking = false,
+                        hasStoredSession = store.hasSession(),
+                        error = "在线模式自动登录失败：${e.message ?: "网络不可用"}（请检查网络后重试）",
+                    )
                 }
             }
         } catch (e: CancellationException) {
@@ -244,14 +280,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    /** 启动刷新因网络失败时尝试进入离线只读（仅当离线快照存在且可读）；成功返回 true。 */
-    private suspend fun tryEnterOfflineFromBootstrap(cause: String?): Boolean {
-        val meta = withContext(Dispatchers.IO) {
-            runCatching {
-                val m = container.repository.offlineMeta()
-                if (m.enabled) m to container.repository.hasOfflineKeyWrap() else null
-            }.getOrNull()
-        } ?: return false
+    /** 已开启离线模式开关时的零网络冷启动：直接进入离线只读门禁，不发起任何网络请求。 */
+    private fun enterOfflineFromBootstrap(lastSyncAt: Long, hasHardwareWrap: Boolean) {
         val store = container.store
         stopTicker()
         _login.update { it.copy(checking = false, busy = false, error = null, hasStoredSession = false, pairConfirmation = null) }
@@ -262,12 +292,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             zkUnlocked = false,
             offlineMode = true,
             offlineEnabled = true,
-            offlineLastSyncAt = meta.first.lastSyncAt,
-            offlineHardwareWrap = meta.second,
-            offlineNotice = "无法连接服务器（${cause ?: "网络不可用"}），已进入离线只读模式。上次同步：${formatDateTime(meta.first.lastSyncAt)}",
+            offlineLastSyncAt = lastSyncAt,
+            offlineHardwareWrap = hasHardwareWrap,
+            offlineNotice = "当前为离线只读模式（上次同步：${formatDateTime(lastSyncAt)}）；如需切回在线模式，请在「离线模式」中关闭开关。",
         )
         _auth.value = AuthState.LoggedIn
-        return true
     }
 
     /* ==================== v3 零知识状态机：查询 → 用户密钥解锁 → 在线/离线 ==================== */
@@ -283,7 +312,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     private fun writeBlocked(): ApiException? {
         val current = _state.value
         return when {
-            current.offlineMode -> ApiException("离线只读模式下不可新增、编辑、删除账号或修改标签，也不可导入导出；请连接网络并同步后再试", 0, "offline_read_only")
+            current.offlineMode -> ApiException("离线只读模式下不可新增、编辑、删除账号或修改标签，也不可导入导出；请先在「离线模式」中关闭开关切回在线模式后再试", 0, "offline_read_only")
             current.zkMode == ZkModeUi.Active && !current.zkUnlocked -> ApiException("保险箱已锁定，请先输入用户密钥或完成生物识别解锁", 423, "vault_locked")
             current.zkMode == ZkModeUi.Unknown || current.zkMode == ZkModeUi.Migrating ->
                 ApiException("当前保险箱状态不可修改数据，请刷新或完成迁移后重试", 0, "vault_not_ready")
@@ -291,10 +320,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    private suspend fun readOfflineMeta(): Pair<OfflineMeta, Boolean> = withContext(Dispatchers.IO) {
-        val meta = runCatching { container.repository.offlineMeta() }.getOrNull() ?: OfflineMeta()
-        val wrap = runCatching { container.repository.hasOfflineKeyWrap() }.getOrDefault(false)
-        meta to wrap
+    private suspend fun readHardwareWrapExists(): Boolean = withContext(Dispatchers.IO) {
+        runCatching { container.repository.hasOfflineKeyWrap() }.getOrDefault(false)
     }
 
     /** 远端吊销后的统一擦除：离线包、硬件封装 VaultKey、Keystore 别名、内存 VaultKey/明文、凭证。调用方随后回到登录页。 */
@@ -368,29 +395,16 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 forceRevokedLogout("登录状态已失效，请重新登录或使用扫码绑定。")
                 return
             }
-            // 403/429/5xx/断网/其它非吊销错误：若本机有离线包则进入离线只读，绝不擦除离线副本。
-            val (meta, wrap) = readOfflineMeta()
-            if (meta.enabled) {
-                stopTicker()
-                _state.update {
-                    it.copy(
-                        zkMode = ZkModeUi.Active, zkUnlocked = false, zkBusy = false, zkError = null, zkStatusError = null,
-                        loading = false, loadingMore = false, refreshing = false,
-                        accounts = emptyList(), tags = emptyList(), totp = emptyMap(), revealed = emptyMap(),
-                        offlineMode = true, offlineEnabled = true, offlineLastSyncAt = meta.lastSyncAt, offlineHardwareWrap = wrap,
-                        offlineNotice = "无法连接服务器（${e.message ?: "网络不可用"}），已进入离线只读模式。上次同步：${formatDateTime(meta.lastSyncAt)}",
-                    )
-                }
-                return
-            }
             if (e.status == 404 || e.status == 405) {
                 // 真正未升级的旧 v2 Worker 没有 /api/zk/status 路由：回退 legacy 旧接口路径（仅此两种状态）。
                 applyZkStatus(ZkStatusResponse(ok = false, zkEnabled = false, zkState = "legacy"))
                 return
             }
+            // 严格二选一：在线模式查询失败绝不暗中切入离线模式，保持 Unknown 并提供在线重试。
             _state.update {
                 it.copy(
                     loading = false, zkBusy = false, zkMode = ZkModeUi.Unknown,
+                    offlineMode = false, offlineEnabled = false, offlineLastSyncAt = 0L,
                     zkStatusError = "查询零知识加密状态失败：${e.message ?: "请检查网络后重试"}",
                 )
             }
@@ -399,7 +413,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             throw e
         } catch (e: Exception) {
             _state.update {
-                it.copy(loading = false, zkBusy = false, zkMode = ZkModeUi.Unknown, zkStatusError = "查询零知识加密状态失败，请重试")
+                it.copy(
+                    loading = false, zkBusy = false, zkMode = ZkModeUi.Unknown,
+                    offlineMode = false, offlineEnabled = false, offlineLastSyncAt = 0L,
+                    zkStatusError = "查询零知识加密状态失败，请重试",
+                )
             }
             return
         }
@@ -414,13 +432,16 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         when {
             active -> {
                 stopTicker()
-                val (meta, wrap) = readOfflineMeta()
+                val wrap = withContext(Dispatchers.IO) {
+                    runCatching { container.repository.purgeStaleSnapshotForOnlineMode() }
+                    runCatching { container.repository.hasOfflineKeyWrap() }.getOrDefault(false)
+                }
                 _state.update {
                     it.copy(
                         zkMode = ZkModeUi.Active, zkUnlocked = false, zkBusy = false, zkError = null, zkStatusError = null,
                         loading = false, loadingMore = false, refreshing = false,
                         accounts = emptyList(), tags = emptyList(), totp = emptyMap(), revealed = emptyMap(),
-                        offlineMode = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
+                        offlineMode = false, offlineEnabled = false, offlineLastSyncAt = 0L,
                         offlineHardwareWrap = wrap, autoHardwareWrapToken = null,
                         appLockHardwareUnlockInFlight = false, offlineNotice = null,
                     )
@@ -491,15 +512,14 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         zkUnlockJob = viewModelScope.launch {
             var savedAt = 0L
             try {
-                val outcome = withContext(Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
                     if (offline) {
                         savedAt = container.repository.unlockOfflineWithUserKey(userKey)
-                        ZkUnlockOutcome.OFFLINE_FALLBACK
                     } else {
                         container.repository.unlockZkWithUserKey(userKey)
                     }
                 }
-                onZkUnlocked(outcome, savedAt, generation, unlockedWithUserKey = true)
+                onZkUnlocked(offline = offline, savedAt = savedAt, generation = generation, unlockedWithUserKey = true)
             } catch (e: CancellationException) {
                 // 被 onStop / 新尝试 / 退出取消：IO 可能已装入 VaultKey，立即清零，绝不留在内存。
                 if (unlockGate.ownsCleanup(generation)) runCatching { container.repository.lockZk() }
@@ -561,15 +581,14 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         zkUnlockJob = viewModelScope.launch {
             var savedAt = 0L
             try {
-                val outcome = withContext(Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
                     if (offline) {
                         savedAt = container.repository.unlockOfflineWithVaultKey(raw)
-                        ZkUnlockOutcome.OFFLINE_FALLBACK
                     } else {
                         container.repository.unlockZkWithVaultKey(raw)
                     }
                 }
-                onZkUnlocked(outcome, savedAt, generation, unlockedWithUserKey = false)
+                onZkUnlocked(offline = offline, savedAt = savedAt, generation = generation, unlockedWithUserKey = false)
             } catch (e: CancellationException) {
                 if (unlockGate.ownsCleanup(generation)) runCatching { container.repository.lockZk() }
                 throw e
@@ -621,7 +640,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
      * 回前台后必须重新验证。readOfflineMeta 挂起恢复后再次校验同一条件。
      */
     private suspend fun onZkUnlocked(
-        outcome: ZkUnlockOutcome,
+        offline: Boolean,
         savedAt: Long,
         generation: Long,
         unlockedWithUserKey: Boolean,
@@ -649,18 +668,23 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             rejectStaleUnlock()
             return
         }
-        val (meta, wrap) = readOfflineMeta()
+        val wrap = readHardwareWrapExists()
         if (!stillValid()) {
             rejectStaleUnlock()
             return
         }
-        val offlineFallback = outcome == ZkUnlockOutcome.OFFLINE_FALLBACK
+        val isOffline = offline && _state.value.offlineMode
+        val effectiveLastSyncAt = if (isOffline) {
+            if (savedAt > 0L) savedAt else _state.value.offlineLastSyncAt
+        } else {
+            0L
+        }
         // 首次用用户密钥在线解锁成功 + 已开启生物识别锁 + 尚无有效硬件封装 → 安排一次自动封装引导。
-        // 硬件解封路径（unlockedWithUserKey=false）、离线/离线回退、已有 wrap 或未开启生物识别锁一律不提议。
+        // 硬件解封路径（unlockedWithUserKey=false）、离线模式、已有 wrap 或未开启生物识别锁一律不提议。
         val offerAutoHardwareWrap = HardwareUnlockPolicy.shouldOfferAutoWrap(
             zkMode = ZkModeUi.Active,
             unlockedWithUserKey = unlockedWithUserKey,
-            offlineMode = offlineFallback || _state.value.offlineMode,
+            offlineMode = isOffline,
             biometricLockEnabled = container.store.settings.value.biometricLock,
             hasStoredWrap = wrap,
             loggedIn = _auth.value is AuthState.LoggedIn,
@@ -668,13 +692,13 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         _state.update { old ->
             old.copy(
                 zkMode = ZkModeUi.Active, zkUnlocked = true, zkBusy = false, zkError = null, zkStatusError = null,
-                offlineMode = offlineFallback || old.offlineMode,
-                offlineEnabled = meta.enabled || offlineFallback,
-                offlineLastSyncAt = if (offlineFallback) savedAt else meta.lastSyncAt,
+                offlineMode = isOffline,
+                offlineEnabled = isOffline,
+                offlineLastSyncAt = effectiveLastSyncAt,
                 offlineHardwareWrap = wrap,
                 autoHardwareWrapToken = if (offerAutoHardwareWrap) generation else null,
                 appLockHardwareUnlockInFlight = false,
-                offlineNotice = if (offlineFallback) "无法连接服务器，已切换为离线只读模式。上次同步：${formatDateTime(savedAt)}" else null,
+                offlineNotice = if (isOffline) "当前为离线只读模式。上次同步：${formatDateTime(effectiveLastSyncAt)}" else null,
                 tickElapsedMs = SystemClock.elapsedRealtime(),
                 revealed = emptyMap(), totp = emptyMap(),
             )
@@ -781,10 +805,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         if (!allowed) return AutoHardwareWrapStart.Skipped
         val baseUrl = container.store.baseUrl
         val cipher = try {
-            OfflineKeyWrap.beginWrap(baseUrl)
+            // 当前尚无有效封装（!storedWrap）：强制清理可能残留的旧别名并新建干净的认证绑定密钥。
+            OfflineKeyWrap.beginWrap(baseUrl, recreateKey = true)
         } catch (_: Exception) {
             return AutoHardwareWrapStart.Failed(
-                "无法初始化硬件封装密钥，未开启生物识别快捷解锁；可稍后在「下载与离线模式」中重试",
+                "无法初始化安全硬件密钥，未开启生物识别快捷解锁；可稍后在「安全设置」中重试",
             )
         }
         autoWrapInFlightToken = token
@@ -794,7 +819,8 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     /**
      * 自动封装 BiometricPrompt(CryptoObject) 成功回调：先按纯策略复核令牌归属/当前代际/前台/未锁库/
      * 已登录/Active 已解锁非离线/开启生物识别锁/尚无有效 wrap/服务器 origin 一致，全部通过才用同一个
-     * Cipher 实例完成 [OfflineKeyWrap.finishWrap]，再复用 [enableOfflinePackage] 持久化封装与离线快照。
+     * Cipher 实例完成 [OfflineKeyWrap.finishWrap]，并**仅**把硬件封装保存到 SecureStore（不下载离线快照，
+     * 严格遵守在线/离线二选一边界）。
      *
      * 任一条件不再成立（切后台、锁库、新解锁/新会话、退出、状态切换、已有 wrap）→ 直接丢弃本次结果，
      * 只清理属于该 token 的 in-flight 标记，绝不改新状态、不把旧 key 标成功；返回 false。
@@ -831,20 +857,135 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         val result = container.repository.finishOfflineKeyWrap(resultCipher, expectedCipher)
         return when (result) {
             is OfflineKeyResult.Wrapped -> {
-                enableOfflinePackage(result.ivB64, result.ciphertextB64)
+                viewModelScope.launch {
+                    val saved = withContext(Dispatchers.IO) {
+                        runCatching {
+                            container.repository.saveHardwareKeyWrap(result.ivB64, result.ciphertextB64)
+                        }.getOrDefault(false)
+                    }
+                    val stillSameSession = unlockGate.isCurrent(token) &&
+                        _auth.value is AuthState.LoggedIn &&
+                        container.store.baseUrl == baseUrl
+                    if (!saved) {
+                        withContext(Dispatchers.IO) { runCatching { OfflineKeyWrap.deleteAlias() } }
+                        if (stillSameSession) {
+                            emitToast("本机安全存储写入失败，快捷生物识别未开启，可在「安全设置」中重试")
+                        }
+                    } else if (!stillSameSession) {
+                        withContext(Dispatchers.IO) { runCatching { container.repository.discardOfflineHardwareWrap() } }
+                    } else {
+                        _state.update { it.copy(offlineHardwareWrap = true) }
+                        emitToast("已开启生物识别快捷解锁")
+                    }
+                }
                 true
             }
             is OfflineKeyResult.Failure -> {
-                if (OfflineWrapPolicy.shouldClearStoredWrap(result.kind)) {
-                    discardOfflineHardwareWrap("硬件封装失败：${result.message}")
-                    emitToast("硬件封装失败：${result.message}")
-                } else {
-                    _state.update { it.copy(offlineNotice = "硬件封装失败：${result.message}，离线包未更新") }
-                    emitToast("硬件封装失败：${result.message}，可稍后重试")
+                // 首次建立封装失败：当前无既有封装，清理刚创建的空别名以免残留死钥，并给出准确提示。
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { OfflineKeyWrap.deleteAlias() }
                 }
+                val friendly = OfflineWrapPolicy.wrapMessageFor(result.kind, hasExistingWrap = false)
+                emitToast("开启快捷生物识别失败：$friendly")
                 false
             }
             else -> false
+        }
+    }
+
+    /**
+     * 安全设置中手动开启或重新封装「快捷生物识别解锁」（独立于在线/离线模式，两种模式已解锁时均可用）。
+     */
+    fun beginManualHardwareWrap(): ManualHardwareWrapStart {
+        val current = _state.value
+        if (_auth.value !is AuthState.LoggedIn || current.zkMode != ZkModeUi.Active || !current.zkUnlocked) {
+            return ManualHardwareWrapStart.Failed("请先解锁零知识保险箱，再开启快捷生物识别")
+        }
+        val baseUrl = container.store.baseUrl
+        if (baseUrl.isBlank()) {
+            return ManualHardwareWrapStart.Failed("当前服务器会话无效，请重新登录后重试")
+        }
+        val hadExisting = runCatching { container.repository.hasOfflineKeyWrap() }.getOrDefault(false)
+        val cipher = try {
+            OfflineKeyWrap.beginWrap(baseUrl, recreateKey = !hadExisting)
+        } catch (_: Exception) {
+            return ManualHardwareWrapStart.Failed("无法初始化安全硬件密钥，请检查系统锁屏或生物识别设置后重试")
+        }
+        return ManualHardwareWrapStart.Ready(cipher = cipher, baseUrl = baseUrl, hadExistingWrap = hadExisting)
+    }
+
+    /** 安全设置中 BiometricPrompt(CryptoObject) 成功回调：仅保存独立硬件封装，不下载离线快照。 */
+    fun completeManualHardwareWrap(
+        resultCipher: javax.crypto.Cipher?,
+        expectedCipher: javax.crypto.Cipher,
+        baseUrl: String,
+        hadExistingWrap: Boolean,
+        onDone: (Result<Unit>) -> Unit = {},
+    ) {
+        val current = _state.value
+        if (_auth.value !is AuthState.LoggedIn ||
+            current.zkMode != ZkModeUi.Active ||
+            !current.zkUnlocked ||
+            baseUrl != container.store.baseUrl
+        ) {
+            onDone(Result.failure(ApiException("保险箱已锁定或会话已变更，请重新解锁后再试", 423)))
+            return
+        }
+        val generation = unlockGate.current()
+        val result = container.repository.finishOfflineKeyWrap(resultCipher, expectedCipher)
+        when (result) {
+            is OfflineKeyResult.Wrapped -> {
+                viewModelScope.launch {
+                    val saved = withContext(Dispatchers.IO) {
+                        runCatching {
+                            container.repository.saveHardwareKeyWrap(result.ivB64, result.ciphertextB64)
+                        }.getOrDefault(false)
+                    }
+                    if (!saved) {
+                        if (!hadExistingWrap) {
+                            withContext(Dispatchers.IO) { runCatching { OfflineKeyWrap.deleteAlias() } }
+                        }
+                        onDone(Result.failure(ApiException("本机安全存储写入失败，快捷生物识别未保存，请重试", 0)))
+                        return@launch
+                    }
+                    if (!unlockGate.isCurrent(generation) || _auth.value !is AuthState.LoggedIn || container.store.baseUrl != baseUrl) {
+                        withContext(Dispatchers.IO) { runCatching { container.repository.discardOfflineHardwareWrap() } }
+                        onDone(Result.failure(ApiException("保险箱状态已变更，请重新解锁后再试", 423)))
+                        return@launch
+                    }
+                    _state.update { it.copy(offlineHardwareWrap = true) }
+                    emitToast(if (hadExistingWrap) "已重新封装生物识别快捷解锁密钥" else "已开启生物识别快捷解锁")
+                    onDone(Result.success(Unit))
+                }
+            }
+            is OfflineKeyResult.Failure -> {
+                val friendly = OfflineWrapPolicy.wrapMessageFor(result.kind, hasExistingWrap = hadExistingWrap)
+                if (!hadExistingWrap) {
+                    viewModelScope.launch(Dispatchers.IO) { runCatching { OfflineKeyWrap.deleteAlias() } }
+                } else if (OfflineWrapPolicy.shouldClearStoredWrap(result.kind)) {
+                    discardOfflineHardwareWrap(friendly)
+                }
+                onDone(Result.failure(ApiException(friendly, 0)))
+            }
+            else -> onDone(Result.failure(ApiException("硬件封装未完成，请重试", 0)))
+        }
+    }
+
+    /** 主动清除快捷生物识别硬件封装（不影响当前在线/离线模式与离线快照，仍可用用户密钥解锁）。 */
+    fun clearHardwareKeyWrap(onDone: (Result<Unit>) -> Unit = {}) {
+        viewModelScope.launch {
+            val cleared = withContext(Dispatchers.IO) {
+                runCatching {
+                    container.repository.discardOfflineHardwareWrap() && !container.repository.hasOfflineKeyWrap()
+                }.getOrDefault(false)
+            }
+            if (cleared) {
+                _state.update { it.copy(offlineHardwareWrap = false) }
+                emitToast("已关闭快捷生物识别硬件封装")
+                onDone(Result.success(Unit))
+            } else {
+                onDone(Result.failure(ApiException("硬件封装清除未完成，请重试或检查系统设置", 0)))
+            }
         }
     }
 
@@ -876,72 +1017,155 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     /**
-     * BiometricPrompt(CryptoObject) 成功回调里调用：校验 Cipher 实例并封装 VaultKey，成功后自动进入
-     * enableOfflinePackage（拉全量密文→包密钥加密→原子写快照→保存硬件封装密文）。
+     * 离线模式单一开关（严格二选一）：
+     * - [enabled]=true（在线 → 离线）：先从云端全量拉取并原子写入本机加密快照、持久化 offlineMode=true，
+     *   然后立即切入离线只读模式并通知全部 UI 控件（取消待办导入导出、清空设备列表、暂停云端拉取）。
+     * - [enabled]=false（离线 → 在线）：先联网校验状态与密钥包并拉取云端实时数据，确认成功后删除本地离线快照
+     *   并持久化 offlineMode=false（保留独立硬件封装 VaultKey），立即恢复在线可编辑并通知全部 UI 控件。
      */
-    fun completeOfflineHardwareWrap(resultCipher: javax.crypto.Cipher?, expectedCipher: javax.crypto.Cipher): Boolean {
-        val result = container.repository.finishOfflineKeyWrap(resultCipher, expectedCipher)
-        return when (result) {
-            is OfflineKeyResult.Wrapped -> {
-                enableOfflinePackage(result.ivB64, result.ciphertextB64)
-                true
-            }
-            is OfflineKeyResult.Failure -> {
-                if (OfflineWrapPolicy.shouldClearStoredWrap(result.kind)) {
-                    discardOfflineHardwareWrap("硬件封装失败：${result.message}")
-                } else {
-                    _state.update { it.copy(offlineBusy = false, offlineNotice = "硬件封装失败：${result.message}，离线包未更新") }
-                }
-                false
-            }
-            else -> false
-        }
-    }
-
-    /** 界面完成硬件封装（BiometricPrompt CryptoObject）后调用：下载全量密文→设备包密钥加密→原子写离线包→保存封装。 */
-    fun enableOfflinePackage(wrapIvB64: String, wrapCiphertextB64: String) {
+    fun setOfflineModeEnabled(enabled: Boolean) {
         val current = _state.value
-        if (current.offlineBusy) return
-        if (current.zkMode != ZkModeUi.Active || !current.zkUnlocked || current.offlineMode) {
-            emitToast("请先联网并解锁保险箱，再启用离线包")
-            return
-        }
-        _state.update { it.copy(offlineBusy = true, offlineNotice = null) }
-        viewModelScope.launch {
-            try {
-                val savedAt = withContext(Dispatchers.IO) { container.repository.enableOfflinePackage(wrapIvB64, wrapCiphertextB64) }
-                _state.update {
-                    it.copy(
-                        offlineBusy = false, offlineEnabled = true, offlineLastSyncAt = savedAt, offlineHardwareWrap = true,
-                        offlineNotice = "离线包已启用。上次同步：${formatDateTime(savedAt)}",
-                    )
+        if (enabled == current.offlineMode) return
+        if (current.offlineBusy || current.refreshing) return
+        if (enabled) {
+            if (!OfflineModePolicy.canSwitchToOffline(current.zkMode, current.zkUnlocked, current.offlineMode, false)) {
+                emitToast("请先解锁零知识保险箱，再开启离线模式")
+                return
+            }
+            val generation = unlockGate.current()
+            _state.update { it.copy(offlineBusy = true, offlineNotice = null) }
+            viewModelScope.launch {
+                try {
+                    val savedAt = withContext(Dispatchers.IO) { container.repository.enableOfflineModeSnapshot() }
+                    if (!unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn) ||
+                        !_state.value.zkUnlocked || _state.value.zkMode != ZkModeUi.Active
+                    ) {
+                        _state.update { it.copy(offlineBusy = false) }
+                        return@launch
+                    }
+                    container.exportAuthorizer.cancel()
+                    cancelPendingSafImport()
+                    _state.update {
+                        it.copy(
+                            offlineBusy = false,
+                            refreshing = false,
+                            offlineMode = true,
+                            offlineEnabled = true,
+                            offlineLastSyncAt = savedAt,
+                            devices = emptyList(),
+                            devicesLoading = false,
+                            autoHardwareWrapToken = null,
+                            offlineNotice = "已开启离线模式（只读）。快照同步时间：${formatDateTime(savedAt)}",
+                        )
+                    }
+                    loadFirstPage(showLoading = false)
+                    emitToast("已开启离线模式（只读），所有在线写入与云端拉取已停用")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ApiException) {
+                    if (_auth.value !is AuthState.LoggedIn) return@launch
+                    if (SessionRevocationPolicy.isRevocation(e)) {
+                        emitToast("登录状态已失效，请重新登录")
+                        return@launch
+                    }
+                    val reason = e.message ?: "请检查网络后重试"
+                    _state.update {
+                        it.copy(
+                            offlineBusy = false,
+                            offlineMode = false,
+                            offlineEnabled = false,
+                            offlineLastSyncAt = 0L,
+                            offlineNotice = "开启离线模式失败：$reason",
+                        )
+                    }
+                    emitToast("开启离线模式失败：$reason")
+                } catch (e: Exception) {
+                    if (_auth.value !is AuthState.LoggedIn) return@launch
+                    _state.update {
+                        it.copy(
+                            offlineBusy = false,
+                            offlineMode = false,
+                            offlineEnabled = false,
+                            offlineLastSyncAt = 0L,
+                            offlineNotice = "开启离线模式失败，请稍后重试",
+                        )
+                    }
+                    emitToast("开启离线模式失败，请稍后重试")
                 }
-                emitToast("离线包已启用")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ApiException) {
-                val (meta, wrap) = readOfflineMeta()
-                _state.update {
-                    it.copy(
-                        offlineBusy = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
-                        offlineHardwareWrap = wrap, offlineNotice = "启用离线包失败：${e.message ?: "请稍后重试"}",
-                    )
-                }
-            } catch (e: Exception) {
-                val (meta, wrap) = readOfflineMeta()
-                _state.update {
-                    it.copy(
-                        offlineBusy = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
-                        offlineHardwareWrap = wrap, offlineNotice = "启用离线包失败，请稍后重试",
-                    )
+            }
+        } else {
+            if (!OfflineModePolicy.canSwitchToOnline(current.zkMode, current.zkUnlocked, current.offlineMode, false)) {
+                emitToast("请先解锁零知识保险箱，再切回在线模式")
+                return
+            }
+            val generation = unlockGate.current()
+            _state.update { it.copy(offlineBusy = true, offlineNotice = null) }
+            viewModelScope.launch {
+                try {
+                    val cleanup = withContext(Dispatchers.IO) { container.repository.switchToOnlineMode() }
+                    if (!unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn) ||
+                        !_state.value.zkUnlocked || _state.value.zkMode != ZkModeUi.Active
+                    ) {
+                        _state.update { it.copy(offlineBusy = false) }
+                        return@launch
+                    }
+                    val wrap = readHardwareWrapExists()
+                    if (!unlockGate.isCurrent(generation) || !_state.value.zkUnlocked) return@launch
+                    val cleanupWarn = if (cleanup.complete) {
+                        null
+                    } else {
+                        "已切回在线模式，但本机离线快照清理未完全确认（${cleanup.failureSummary()}），下次启动将继续清理。"
+                    }
+                    _state.update {
+                        it.copy(
+                            offlineBusy = false,
+                            offlineMode = false,
+                            offlineEnabled = false,
+                            offlineLastSyncAt = 0L,
+                            offlineHardwareWrap = wrap,
+                            offlineNotice = cleanupWarn,
+                            zkError = null,
+                            zkStatusError = null,
+                        )
+                    }
+                    loadFirstPage(showLoading = false)
+                    emitToast("已关闭离线模式，切回在线模式并清除本地离线包")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ApiException) {
+                    if (_auth.value !is AuthState.LoggedIn) return@launch
+                    if (SessionRevocationPolicy.isRevocation(e)) {
+                        emitToast("登录状态已失效，请重新登录")
+                        return@launch
+                    }
+                    val notice = if (e.status == 0) {
+                        "无法连接服务器，已保持离线只读模式；联网后再关闭开关切回在线模式。"
+                    } else {
+                        "切回在线模式失败：${e.message ?: "请稍后重试"}"
+                    }
+                    _state.update {
+                        it.copy(
+                            offlineBusy = false,
+                            offlineMode = true,
+                            offlineEnabled = true,
+                            offlineNotice = notice,
+                        )
+                    }
+                    emitToast(if (e.status == 0) "无法连接服务器，已保持离线模式" else notice)
+                } catch (e: Exception) {
+                    if (_auth.value !is AuthState.LoggedIn) return@launch
+                    _state.update {
+                        it.copy(
+                            offlineBusy = false,
+                            offlineMode = true,
+                            offlineEnabled = true,
+                            offlineNotice = "切回在线模式失败，已保持离线只读模式，请稍后重试。",
+                        )
+                    }
+                    emitToast("切回在线模式失败，已保持离线模式")
                 }
             }
         }
-    }
-
-    /** 更新/启用离线包流程中，硬件封装步骤失败或取消（不改变已有离线包与封装）。 */
-    fun notifyOfflineEnableFailure(message: String) {
-        _state.update { it.copy(offlineBusy = false, offlineNotice = message) }
     }
 
     /** 主动「删除离线包」：清除快照、硬件封装 VaultKey、Keystore 别名与 SecureStore 记录。 */
@@ -978,50 +1202,46 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 )
                 emitToast(if (combined.complete) "离线包与硬件封装密钥已删除，已退出离线模式" else "离线副本清除未完成，请重试")
             } else {
-                val (meta, wrap) = readOfflineMeta()
+                val wrap = readHardwareWrapExists()
                 if (cleanup.complete) {
                     _state.update {
                         it.copy(
-                            offlineBusy = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
-                            offlineHardwareWrap = wrap, offlineNotice = "离线包与硬件封装密钥已删除",
+                            offlineBusy = false, offlineMode = false, offlineEnabled = false, offlineLastSyncAt = 0L,
+                            offlineHardwareWrap = wrap, offlineNotice = "已清除本地离线副本与硬件封装密钥",
                         )
                     }
-                    emitToast("离线包与硬件封装密钥已删除")
+                    emitToast("已清除本地离线副本与硬件封装密钥")
                 } else {
                     _state.update {
                         it.copy(
-                            offlineBusy = false, offlineEnabled = meta.enabled, offlineLastSyncAt = meta.lastSyncAt,
-                            offlineHardwareWrap = wrap,
-                            offlineNotice = "离线包清除未完成（${cleanup.failureSummary()}）。已自动重试仍失败，请再次点击删除或检查系统设置。",
+                            offlineBusy = false, offlineHardwareWrap = wrap,
+                            offlineNotice = "离线副本清除未完成（${cleanup.failureSummary()}）。已自动重试仍失败，请再次重试或检查系统设置。",
                         )
                     }
-                    emitToast("离线包清除未完成，请重试")
+                    emitToast("离线副本清除未完成，请重试")
                 }
             }
         }
     }
 
-    /** v3 联网同步：增量拉取（hasMore/删除 ID/tags/失效全量回退），成功后原子刷新离线密文快照并恢复可编辑。 */
+    /** v3 纯在线云端同步：增量拉取最新云端密文，绝不写入离线快照，网络失败也绝不暗中切入离线模式。 */
     private suspend fun refreshV3() {
-        val wasOffline = _state.value.offlineMode
+        if (_state.value.offlineMode) return
         val generation = unlockGate.current()
         try {
-            val savedAt = withContext(Dispatchers.IO) { container.repository.syncCloudAndPersistOffline() }
-            // 同步在途期间切后台/锁定/新解锁尝试：丢弃迟到结果，不修改状态、不重新加载。
+            withContext(Dispatchers.IO) { container.repository.syncCloudOnlineOnly() }
+            // 同步在途期间切后台/锁定/新解锁尝试/切入离线：丢弃迟到结果，不修改状态、不重新加载。
             if (!unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn) ||
-                !_state.value.zkUnlocked || _state.value.zkMode != ZkModeUi.Active
+                !_state.value.zkUnlocked || _state.value.zkMode != ZkModeUi.Active || _state.value.offlineMode
             ) return
-            val (meta, wrap) = readOfflineMeta()
-            if (!unlockGate.isCurrent(generation) || !_state.value.zkUnlocked) return
             _state.update {
                 it.copy(
-                    offlineMode = false, offlineEnabled = meta.enabled || it.offlineEnabled,
-                    offlineLastSyncAt = if (savedAt > 0L) savedAt else meta.lastSyncAt,
-                    offlineHardwareWrap = wrap, offlineNotice = null, zkError = null, zkStatusError = null,
+                    offlineMode = false, offlineEnabled = false, offlineLastSyncAt = 0L,
+                    offlineNotice = null, zkError = null, zkStatusError = null,
                 )
             }
             loadFirstPage(showLoading = false)
-            emitToast(if (wasOffline) "同步成功，已恢复在线可编辑" else "已与云端同步")
+            emitToast("已与云端同步")
         } catch (e: CancellationException) {
             throw e
         } catch (e: ApiException) {
@@ -1035,19 +1255,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 return
             }
             if (e.status == 0) {
-                if (_state.value.offlineMode) {
-                    _state.update {
-                        it.copy(offlineNotice = "仍无法连接服务器，继续使用离线只读数据。上次同步：${formatDateTime(it.offlineLastSyncAt)}")
-                    }
-                    emitToast("无法连接服务器，继续离线只读")
-                } else if (_state.value.offlineEnabled && _state.value.zkUnlocked) {
-                    _state.update {
-                        it.copy(offlineMode = true, offlineNotice = "网络不可用，已切换为离线只读模式。上次同步：${formatDateTime(it.offlineLastSyncAt)}；恢复联网后点击「同步」")
-                    }
-                    emitToast("网络不可用，已切换为离线只读模式")
-                } else {
-                    emitToast("无法连接服务器，请检查网络后重试")
-                }
+                emitToast("无法连接服务器，请检查网络后重试")
             } else {
                 emitToast("同步失败：${e.message ?: "请稍后重试"}")
             }
@@ -1400,6 +1608,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
 
     fun refresh() {
         if (_state.value.refreshing) return
+        if (_state.value.offlineMode) {
+            emitToast("当前为离线模式（只读），不拉取云端数据；如需联网同步，请在「离线模式」中关闭开关")
+            return
+        }
         viewModelScope.launch {
             _state.update { it.copy(refreshing = true) }
             if (isV3()) refreshV3() else loadFirstPage(showLoading = false)
@@ -2069,6 +2281,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
      * 来自任意其他网页/图片的二维码都会在这里被格式校验拦下。
      */
     fun inspectWebLogin(rawToken: String, onDone: (Result<WebLoginApproval>) -> Unit) {
+        if (_state.value.offlineMode) {
+            onDone(Result.failure(ApiException("离线只读模式下不可扫码登录网页，请先在「离线模式」中关闭开关切回在线模式", 0, "offline_read_only")))
+            return
+        }
         val token = rawToken.trim()
         if (!Regex("^[A-Za-z0-9_-]{32,128}$").matches(token)) {
             onDone(Result.failure(ApiException("这不是有效的网页登录二维码", 0)))
@@ -2149,6 +2365,11 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         approval: WebLoginApproval,
         onDone: (Result<Unit>) -> Unit,
     ) {
+        if (_state.value.offlineMode) {
+            proof.consume()
+            onDone(Result.failure(ApiException("离线只读模式下不可确认网页登录，请先切回在线模式", 0, "offline_read_only")))
+            return
+        }
         if (!proof.consume()) {
             onDone(Result.failure(ApiException("身份验证已失效，请重新验证", 401)))
             return
@@ -2177,6 +2398,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         password: String,
         onDone: (Result<Unit>) -> Unit,
     ) {
+        if (_state.value.offlineMode) {
+            onDone(Result.failure(ApiException("离线只读模式下不可确认网页登录，请先切回在线模式", 0, "offline_read_only")))
+            return
+        }
         if (_auth.value !is AuthState.LoggedIn) {
             onDone(Result.failure(ApiException("登录状态已失效，请重新登录", 401)))
             return
@@ -2252,25 +2477,36 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     /* ==================== 已登录设备管理 ==================== */
 
     fun loadDevices() {
+        if (_state.value.offlineMode) {
+            if (_state.value.devicesLoading) _state.update { it.copy(devicesLoading = false) }
+            return
+        }
         if (_state.value.devicesLoading) return
         viewModelScope.launch {
             _state.update { it.copy(devicesLoading = true) }
             try {
                 val response = withContext(Dispatchers.IO) { container.repository.getSessions() }
+                if (_state.value.offlineMode) {
+                    _state.update { it.copy(devices = emptyList(), devicesLoading = false) }
+                    return@launch
+                }
                 _state.update { it.copy(devices = response.sessions, devicesLoading = false) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ApiException) {
                 _state.update { it.copy(devicesLoading = false) }
-                emitToast("读取设备列表失败：${e.message ?: "请稍后重试"}")
+                if (!_state.value.offlineMode) emitToast("读取设备列表失败：${e.message ?: "请稍后重试"}")
             } catch (e: Exception) {
                 _state.update { it.copy(devicesLoading = false) }
-                emitToast("读取设备列表失败")
+                if (!_state.value.offlineMode) emitToast("读取设备列表失败")
             }
         }
     }
 
     suspend fun revokeDevice(deviceId: String): Result<SimpleResponse> {
+        if (_state.value.offlineMode) {
+            return Result.failure(ApiException("离线只读模式下不可管理或退出云端设备，请先切回在线模式", 0, "offline_read_only"))
+        }
         return try {
             val response = withContext(Dispatchers.IO) { container.repository.deleteSession(deviceId) }
             if (response.current == true || response.currentDevice == true) {

@@ -12,7 +12,9 @@ import com.muse.vault.core.AuthFailureKind
 import com.muse.vault.core.KeystoreAuthPolicy
 import com.muse.vault.core.zk.ZkBase64Url
 import java.security.GeneralSecurityException
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -85,6 +87,64 @@ object OfflineWrapPolicy {
     fun failure(kind: OfflineWrapFailureKind): OfflineKeyResult.Failure =
         OfflineKeyResult.Failure(kind, isRetryable(kind), messageFor(kind))
 
+    /** 首次建立或更新硬件封装（wrap）失败时的友好文案，区分“无既有封装”与“已有旧封装”。 */
+    fun wrapMessageFor(kind: OfflineWrapFailureKind, hasExistingWrap: Boolean): String {
+        if (hasExistingWrap) return messageFor(kind)
+        return when (kind) {
+            OfflineWrapFailureKind.KEY_MISSING -> "本机硬件封装密钥尚未就绪，请重试开启快捷生物识别"
+            OfflineWrapFailureKind.KEY_INVALIDATED -> "本机安全密钥已失效（可能因锁屏或生物识别信息变更），已重置密钥，请重试开启快捷生物识别"
+            OfflineWrapFailureKind.KEY_UNRECOVERABLE -> "本机安全密钥不可用，已重置密钥，请重试开启快捷生物识别"
+            OfflineWrapFailureKind.USER_NOT_AUTHENTICATED -> "本次系统生物识别授权未完成，请重试开启快捷生物识别"
+            OfflineWrapFailureKind.AUTH_TAG_MISMATCH -> "硬件封装校验失败，请重试开启快捷生物识别"
+            OfflineWrapFailureKind.WRAP_MALFORMED -> "硬件封装数据格式异常，请重试开启快捷生物识别"
+            OfflineWrapFailureKind.CIPHER_MISMATCH -> "身份验证结果校验失败，请重试开启快捷生物识别"
+            OfflineWrapFailureKind.CRYPTO_ERROR -> "本机安全硬件封装暂时失败，请重试或在「安全设置」中再次开启"
+        }
+    }
+
+    /**
+     * 沿完整异常 cause 链归类硬件封装失败（纯 JVM 可测）：
+     * AndroidKeyStore 的 Cipher.doFinal/updateAAD 常把底层 KeyStoreException（如 -26 Key user not authenticated、
+     * -30 Verification failed、永久失效）包在 IllegalBlockSizeException / ProviderException 里。
+     */
+    fun classifyThrowable(
+        throwable: Throwable,
+        extraInspect: (Throwable) -> OfflineWrapFailureKind? = { null },
+    ): OfflineWrapFailureKind {
+        var current: Throwable? = throwable
+        var depth = 0
+        while (current != null && depth < 8) {
+            extraInspect(current)?.let { return it }
+            when (current) {
+                is AEADBadTagException -> return OfflineWrapFailureKind.AUTH_TAG_MISMATCH
+                is UnrecoverableKeyException -> return OfflineWrapFailureKind.KEY_UNRECOVERABLE
+            }
+            when (current.javaClass.name) {
+                "android.security.keystore.KeyPermanentlyInvalidatedException" ->
+                    return OfflineWrapFailureKind.KEY_INVALIDATED
+                "android.security.keystore.UserNotAuthenticatedException" ->
+                    return OfflineWrapFailureKind.USER_NOT_AUTHENTICATED
+            }
+            val msg = current.message?.lowercase().orEmpty()
+            if (msg.isNotEmpty()) {
+                when {
+                    msg.contains("permanently invalidated") -> return OfflineWrapFailureKind.KEY_INVALIDATED
+                    msg.contains("key user not authenticated") ||
+                        msg.contains("user not authenticated") -> return OfflineWrapFailureKind.USER_NOT_AUTHENTICATED
+                    msg.contains("signature/mac verification failed") ||
+                        msg.contains("verification failed") -> return OfflineWrapFailureKind.AUTH_TAG_MISMATCH
+                    msg.contains("key does not exist") ||
+                        msg.contains("key not found") -> return OfflineWrapFailureKind.KEY_MISSING
+                }
+            }
+            val next = current.cause
+            if (next === current) break
+            current = next
+            depth++
+        }
+        return OfflineWrapFailureKind.CRYPTO_ERROR
+    }
+
     fun fromAuthFailure(kind: AuthFailureKind): OfflineWrapFailureKind = when (kind) {
         AuthFailureKind.KEY_INVALIDATED -> OfflineWrapFailureKind.KEY_INVALIDATED
         AuthFailureKind.KEY_UNRECOVERABLE -> OfflineWrapFailureKind.KEY_UNRECOVERABLE
@@ -95,28 +155,89 @@ object OfflineWrapPolicy {
 }
 
 /**
- * 离线只读模式第二把钥匙：独立 AndroidKeyStore 密钥包装 VaultKey。
+ * 硬件封装 v2 载荷编解码（纯 JVM 可测，零 Android 依赖）：
+ * 把 `version(1) || SHA-256("AccountVault|offline-vault-key-wrap|v2|" + baseUrl)(32) || rawVaultKey(32)`
+ * 作为 AES-256-GCM 认证明文做单次 `doFinal()` 加密，避免 auth-per-use Keystore 密钥在 `updateAAD` + `doFinal`
+ * 两次跨进程 IPC 或 `beginUnwrap` 预喂 AAD 时触发 `KEY_USER_NOT_AUTHENTICATED` / `ProviderException`。
+ * 仍保持 128-bit GCM 完整性认证与 `baseUrl` 常量时间域绑定；解封同时兼容既有 48 字节 v1 封装。
+ */
+object OfflineWrapPayloadCodec {
+    const val FORMAT_V2: Byte = 0x02
+    const val DOMAIN_HASH_BYTES = 32
+    const val VAULT_KEY_BYTES = 32
+    const val V2_PLAIN_BYTES = 1 + DOMAIN_HASH_BYTES + VAULT_KEY_BYTES
+    const val GCM_TAG_BYTES = 16
+    const val IV_BYTES = 12
+    const val V1_CIPHERTEXT_BYTES = VAULT_KEY_BYTES + GCM_TAG_BYTES
+    const val V2_CIPHERTEXT_BYTES = V2_PLAIN_BYTES + GCM_TAG_BYTES
+
+    fun isValidWrapSizes(ivSize: Int, ciphertextSize: Int): Boolean =
+        ivSize == IV_BYTES && (ciphertextSize == V2_CIPHERTEXT_BYTES || ciphertextSize == V1_CIPHERTEXT_BYTES)
+
+    fun domainHashV2(baseUrl: String): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update("AccountVault|offline-vault-key-wrap|v2|$baseUrl".toByteArray(Charsets.UTF_8))
+        return digest.digest()
+    }
+
+    fun encodeV2(baseUrl: String, vaultKey: ByteArray): ByteArray {
+        require(vaultKey.size == VAULT_KEY_BYTES) { "VaultKey 长度必须为 32 字节" }
+        val hash = domainHashV2(baseUrl)
+        val out = ByteArray(V2_PLAIN_BYTES)
+        try {
+            out[0] = FORMAT_V2
+            System.arraycopy(hash, 0, out, 1, DOMAIN_HASH_BYTES)
+            System.arraycopy(vaultKey, 0, out, 1 + DOMAIN_HASH_BYTES, VAULT_KEY_BYTES)
+            return out
+        } finally {
+            hash.fill(0)
+        }
+    }
+
+    /** 校验版本号与 `baseUrl` 域哈希（常量时间比较）；不匹配返回 null。调用方须在 finally 中清零 [plain]。 */
+    fun decodeV2(baseUrl: String, plain: ByteArray): ByteArray? {
+        if (plain.size != V2_PLAIN_BYTES || plain[0] != FORMAT_V2) return null
+        val actualHash = plain.copyOfRange(1, 1 + DOMAIN_HASH_BYTES)
+        val expectedHash = domainHashV2(baseUrl)
+        return try {
+            if (!MessageDigest.isEqual(actualHash, expectedHash)) {
+                null
+            } else {
+                plain.copyOfRange(1 + DOMAIN_HASH_BYTES, V2_PLAIN_BYTES)
+            }
+        } finally {
+            actualHash.fill(0)
+            expectedHash.fill(0)
+        }
+    }
+}
+
+/**
+ * 硬件封装第二把钥匙：独立 AndroidKeyStore 密钥包装 VaultKey（供在线快捷生物解锁与离线生物解锁共用）。
  *
  * - base alias = [BASE_ALIAS]，实际别名经 [KeystoreAuthPolicy.aliasFor] 派生（API 30+ `_v2`，API 26-29 base）；
  * - AES-256-GCM、不可导出、setUserAuthenticationRequired(true)、auth-per-use（timeout=0）；
- * - 包装（启用离线包时）可显式创建密钥；解封（离线/重锁解锁）只加载**已存在**的密钥，缺失时返回 KEY_MISSING，
- *   绝不隐式重建一个必然 AEADBadTag 的新密钥；缺失/失效/GCM 失败统一由调用方清封装、SecureStore 与别名；
+ * - 包装（开启快捷生物解锁/重新封装时）可显式创建密钥，无既有封装时先清残留旧别名再建新钥，
+ *   并在加密前先读取 `cipher.iv`（防止部分提供方 `doFinal` 重置状态后 `iv` 为空），
+ *   使用 v2 单次 `doFinal()` 载荷绑定 `baseUrl`（不调用 `updateAAD`，避开 auth-per-use 密钥跨 IPC 异常）；
+ * - 解封（应用锁/门禁/离线生物解锁）只加载**已存在**的密钥，缺失时返回 KEY_MISSING，
+ *   绝不隐式重建一个必然 AEADBadTag 的新密钥；绝不在认证前调用 `updateAAD`；
+ *   同时兼容新 v2（81 字节密文）与旧 v1（48 字节密文，认证后补 `updateAAD`）；
  * - 封装结果（iv + ciphertext）只存 SecureStore；明文 VaultKey 不落盘；临时副本在 finally 中清零。
- * - 真机 AndroidKeyStore/BiometricPrompt 路径 JVM 单测无法覆盖，纯策略由 OfflineWrapPolicyTest 覆盖。
  */
 object OfflineKeyWrap {
     const val BASE_ALIAS = "av_offline_vaultkey_wrap_v1"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val GCM_TAG_BITS = 128
-    private const val GCM_TAG_BYTES = 16
-    private const val IV_BYTES = 12
-    private const val VAULT_KEY_BYTES = 32
+    private const val GCM_TAG_BYTES = OfflineWrapPayloadCodec.GCM_TAG_BYTES
+    private const val IV_BYTES = OfflineWrapPayloadCodec.IV_BYTES
+    private const val VAULT_KEY_BYTES = OfflineWrapPayloadCodec.VAULT_KEY_BYTES
 
     /** 是否具备可展示绑定 CryptoObject 的系统认证（与 AuthCrypto 的允许认证器集合一致）。 */
     fun isAvailable(context: Context): Boolean = AuthCrypto.isCryptoPromptAvailable(context)
 
-    private fun aad(baseUrl: String): ByteArray =
+    private fun legacyV1Aad(baseUrl: String): ByteArray =
         "AccountVault|offline-vault-key-wrap|v1|$baseUrl".toByteArray(Charsets.UTF_8)
 
     private fun effectiveAlias(): String = KeystoreAuthPolicy.aliasFor(BASE_ALIAS, Build.VERSION.SDK_INT)
@@ -130,24 +251,63 @@ object OfflineKeyWrap {
             (!KeystoreAuthPolicy.shouldRemoveLegacyAlias(sdk) || aliasAbsent(BASE_ALIAS))
     }
 
-    /** 启用/更新离线包时使用：可创建认证绑定密钥（auth-per-use）。 */
-    fun beginWrap(baseUrl: String): Cipher {
-        val key = loadOrCreateKey()
+    /**
+     * 开启快捷生物解锁/重新封装时使用：可创建认证绑定密钥（auth-per-use）。
+     * [recreateKey]=true 时先清理可能残留的失效旧别名再生成全新密钥（用于当前本机尚无有效封装时，
+     * 避免残留的已失效/不兼容密钥在 `doFinal` 阶段报 `KEY_USER_NOT_AUTHENTICATED` / `CRYPTO_ERROR`）。
+     * 已有密钥初始化遇失效/不可恢复/未认证异常时也会自动删除重建一次。
+     */
+    fun beginWrap(baseUrl: String, recreateKey: Boolean = false): Cipher {
+        // baseUrl 在 finishWrap 阶段进入 v2 认证载荷；此处保留参数做非空校验。
+        require(baseUrl.isNotBlank()) { "服务器地址不能为空" }
+        if (recreateKey) {
+            runCatching { deleteAlias() }
+            return initEncryptCipher(loadOrCreateKey(forceCreate = true))
+        }
+        return try {
+            initEncryptCipher(loadOrCreateKey(forceCreate = false))
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            runCatching { deleteAlias() }
+            initEncryptCipher(loadOrCreateKey(forceCreate = true))
+        } catch (e: UnrecoverableKeyException) {
+            runCatching { deleteAlias() }
+            initEncryptCipher(loadOrCreateKey(forceCreate = true))
+        } catch (e: UserNotAuthenticatedException) {
+            runCatching { deleteAlias() }
+            initEncryptCipher(loadOrCreateKey(forceCreate = true))
+        } catch (e: InvalidKeyException) {
+            runCatching { deleteAlias() }
+            initEncryptCipher(loadOrCreateKey(forceCreate = true))
+        }
+    }
+
+    private fun initEncryptCipher(key: SecretKey): Cipher {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
         return cipher
     }
 
-    /** 系统认证成功回调中调用：校验同一个 Cipher 实例并加密 VaultKey；输入数组在 finally 中清零。 */
+    /**
+     * 系统认证成功回调中调用：校验同一个 Cipher 实例并以 v2 单次 `doFinal()` 加密 VaultKey；
+     * 先在 `doFinal()` 前读取 IV（必要时再读后置 IV 兜底），避免部分厂商 Keystore 在 `doFinal()` 重置状态后返回空 IV；
+     * 输入数组与临时载荷缓冲均在 finally 中清零。
+     */
     fun finishWrap(resultCipher: Cipher?, expectedCipher: Cipher, baseUrl: String, vaultKey: ByteArray): OfflineKeyResult {
+        var payload: ByteArray? = null
         return try {
             if (resultCipher !== expectedCipher) {
                 OfflineWrapPolicy.failure(OfflineWrapFailureKind.CIPHER_MISMATCH)
+            } else if (vaultKey.size != VAULT_KEY_BYTES || baseUrl.isBlank()) {
+                OfflineWrapPolicy.failure(OfflineWrapFailureKind.CRYPTO_ERROR)
             } else {
-                expectedCipher.updateAAD(aad(baseUrl))
-                val ciphertext = expectedCipher.doFinal(vaultKey)
-                val iv = expectedCipher.iv
-                if (ciphertext.size == VAULT_KEY_BYTES + GCM_TAG_BYTES && iv != null && iv.size == IV_BYTES) {
+                // 关键修复：AndroidKeyStore 在 Cipher.init(ENCRYPT_MODE, key) 时即已生成随机 12 字节 IV，
+                // 必须在 doFinal() 之前先读取，防止部分实现在 doFinal() 重置内部状态后返回 null。
+                val ivBefore = runCatching { expectedCipher.iv?.copyOf() }.getOrNull()
+                payload = OfflineWrapPayloadCodec.encodeV2(baseUrl, vaultKey)
+                val ciphertext = expectedCipher.doFinal(payload)
+                val iv = ivBefore?.takeIf { it.size == IV_BYTES }
+                    ?: runCatching { expectedCipher.iv?.copyOf() }.getOrNull()
+                if (ciphertext.size == OfflineWrapPayloadCodec.V2_CIPHERTEXT_BYTES && iv != null && iv.size == IV_BYTES) {
                     OfflineKeyResult.Wrapped(ZkBase64Url.encode(iv), ZkBase64Url.encode(ciphertext))
                 } else {
                     OfflineWrapPolicy.failure(OfflineWrapFailureKind.CRYPTO_ERROR)
@@ -158,15 +318,24 @@ object OfflineKeyWrap {
             if (OfflineWrapPolicy.shouldDeleteAlias(kind)) runCatching { deleteAlias() }
             OfflineWrapPolicy.failure(kind)
         } finally {
+            payload?.fill(0)
             vaultKey.fill(0)
         }
     }
 
     /**
-     * 离线/重锁解锁时使用：只加载**已存在**的认证绑定密钥并初始化为 DECRYPT_MODE + AAD。
-     * 别名缺失返回 KEY_MISSING（不新建）；密钥不可恢复/已失效返回对应失败并删除别名；格式错误返回 CRYPTO_ERROR。
+     * 重锁/离线解锁时使用：只加载**已存在**的认证绑定密钥并初始化为 DECRYPT_MODE。
+     * 注意：绝不在系统生物识别完成之前调用 `cipher.updateAAD()`（auth-per-use 密钥尚未拿到硬件授权令牌，
+     * 预调用 `updateAAD` 会在 AndroidKeyStore2 中缓存 `KEY_USER_NOT_AUTHENTICATED` 并导致认证后 `doFinal()` 必败）。
+     * 别名缺失返回 KEY_MISSING（不新建）；密钥不可恢复/已失效返回对应失败并删除别名；格式错误返回 WRAP_MALFORMED。
      */
     fun beginUnwrap(baseUrl: String, ivB64: String, ciphertextB64: String): OfflineUnwrapStart {
+        if (baseUrl.isBlank()) {
+            return OfflineUnwrapStart.Failure(
+                OfflineWrapFailureKind.WRAP_MALFORMED,
+                OfflineWrapPolicy.messageFor(OfflineWrapFailureKind.WRAP_MALFORMED),
+            )
+        }
         val iv: ByteArray
         val ciphertext: ByteArray
         try {
@@ -175,7 +344,7 @@ object OfflineKeyWrap {
         } catch (_: Exception) {
             return OfflineUnwrapStart.Failure(OfflineWrapFailureKind.WRAP_MALFORMED, OfflineWrapPolicy.messageFor(OfflineWrapFailureKind.WRAP_MALFORMED))
         }
-        if (iv.size != IV_BYTES || ciphertext.size != VAULT_KEY_BYTES + GCM_TAG_BYTES) {
+        if (!OfflineWrapPayloadCodec.isValidWrapSizes(iv.size, ciphertext.size)) {
             return OfflineUnwrapStart.Failure(OfflineWrapFailureKind.WRAP_MALFORMED, OfflineWrapPolicy.messageFor(OfflineWrapFailureKind.WRAP_MALFORMED))
         }
         val key: SecretKey? = try {
@@ -186,8 +355,10 @@ object OfflineKeyWrap {
         } catch (e: UnrecoverableKeyException) {
             runCatching { deleteAlias() }
             return OfflineUnwrapStart.Failure(OfflineWrapFailureKind.KEY_UNRECOVERABLE, OfflineWrapPolicy.messageFor(OfflineWrapFailureKind.KEY_UNRECOVERABLE))
-        } catch (_: Exception) {
-            return OfflineUnwrapStart.Failure(OfflineWrapFailureKind.CRYPTO_ERROR, OfflineWrapPolicy.messageFor(OfflineWrapFailureKind.CRYPTO_ERROR))
+        } catch (e: Exception) {
+            val kind = classify(e)
+            if (OfflineWrapPolicy.shouldDeleteAlias(kind)) runCatching { deleteAlias() }
+            return OfflineUnwrapStart.Failure(kind, OfflineWrapPolicy.messageFor(kind))
         }
         if (key == null) {
             // 关键：不新建密钥。缺失别名时直接报告 KEY_MISSING，由调用方清 SecureStore 封装并回退用户密钥。
@@ -196,7 +367,6 @@ object OfflineKeyWrap {
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.updateAAD(aad(baseUrl))
             OfflineUnwrapStart.Ready(cipher)
         } catch (e: Exception) {
             val kind = classify(e)
@@ -205,20 +375,54 @@ object OfflineKeyWrap {
         }
     }
 
-    /** 系统认证成功回调中调用：校验同一个 Cipher 实例并解出 VaultKey（32 字节）。失败分类决定是否清封装。 */
-    fun finishUnwrap(resultCipher: Cipher?, expectedCipher: Cipher, ciphertextB64: String): OfflineKeyResult {
+    /**
+     * 系统认证成功回调中调用：校验同一个 Cipher 实例并解出 VaultKey（32 字节）。
+     * - v2 密文（81 字节）：单次 `doFinal()` 解密，再常量时间校验版本与 `baseUrl` 域哈希；
+     * - v1 兼容密文（48 字节）：在认证成功后调用 `updateAAD(legacyV1Aad(baseUrl))` 再 `doFinal()`。
+     * 失败分类决定是否清封装。
+     */
+    fun finishUnwrap(
+        resultCipher: Cipher?,
+        expectedCipher: Cipher,
+        baseUrl: String,
+        ciphertextB64: String,
+    ): OfflineKeyResult {
         return try {
             if (resultCipher !== expectedCipher) {
                 OfflineWrapPolicy.failure(OfflineWrapFailureKind.CIPHER_MISMATCH)
             } else {
-                val ciphertext = ZkBase64Url.decode(ciphertextB64)
-                val plain = expectedCipher.doFinal(ciphertext)
-                if (plain.size == VAULT_KEY_BYTES) {
-                    OfflineKeyResult.Unwrapped(plain)
-                } else {
-                    plain.fill(0)
-                    // 保留原封装/别名（可能是临时异常）；不把本次结果标为成功，由调用方保留旧封装并回退。
-                    OfflineWrapPolicy.failure(OfflineWrapFailureKind.CRYPTO_ERROR)
+                val ciphertext = try {
+                    ZkBase64Url.decode(ciphertextB64)
+                } catch (_: Exception) {
+                    return OfflineWrapPolicy.failure(OfflineWrapFailureKind.WRAP_MALFORMED)
+                }
+                when (ciphertext.size) {
+                    OfflineWrapPayloadCodec.V2_CIPHERTEXT_BYTES -> {
+                        val plain = expectedCipher.doFinal(ciphertext)
+                        val unwrapped = try {
+                            OfflineWrapPayloadCodec.decodeV2(baseUrl, plain)
+                        } finally {
+                            plain.fill(0)
+                        }
+                        if (unwrapped != null && unwrapped.size == VAULT_KEY_BYTES) {
+                            OfflineKeyResult.Unwrapped(unwrapped)
+                        } else {
+                            unwrapped?.fill(0)
+                            runCatching { deleteAlias() }
+                            OfflineWrapPolicy.failure(OfflineWrapFailureKind.AUTH_TAG_MISMATCH)
+                        }
+                    }
+                    OfflineWrapPayloadCodec.V1_CIPHERTEXT_BYTES -> {
+                        expectedCipher.updateAAD(legacyV1Aad(baseUrl))
+                        val plain = expectedCipher.doFinal(ciphertext)
+                        if (plain.size == VAULT_KEY_BYTES) {
+                            OfflineKeyResult.Unwrapped(plain)
+                        } else {
+                            plain.fill(0)
+                            OfflineWrapPolicy.failure(OfflineWrapFailureKind.CRYPTO_ERROR)
+                        }
+                    }
+                    else -> OfflineWrapPolicy.failure(OfflineWrapFailureKind.WRAP_MALFORMED)
                 }
             }
         } catch (e: Exception) {
@@ -228,13 +432,29 @@ object OfflineKeyWrap {
         }
     }
 
-    private fun classify(e: Exception): OfflineWrapFailureKind = when (e) {
-        is KeyPermanentlyInvalidatedException -> OfflineWrapFailureKind.KEY_INVALIDATED
-        is UnrecoverableKeyException -> OfflineWrapFailureKind.KEY_UNRECOVERABLE
-        is UserNotAuthenticatedException -> OfflineWrapFailureKind.USER_NOT_AUTHENTICATED
-        is AEADBadTagException -> OfflineWrapFailureKind.AUTH_TAG_MISMATCH
-        is GeneralSecurityException, is IllegalStateException, is IllegalArgumentException -> OfflineWrapFailureKind.CRYPTO_ERROR
-        else -> OfflineWrapFailureKind.CRYPTO_ERROR
+    private fun classify(e: Exception): OfflineWrapFailureKind =
+        OfflineWrapPolicy.classifyThrowable(e) { current ->
+            when {
+                current is KeyPermanentlyInvalidatedException -> OfflineWrapFailureKind.KEY_INVALIDATED
+                current is UserNotAuthenticatedException -> OfflineWrapFailureKind.USER_NOT_AUTHENTICATED
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> inspectAndroidKeyStoreException(current)
+                else -> null
+            }
+        }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun inspectAndroidKeyStoreException(t: Throwable): OfflineWrapFailureKind? {
+        if (t !is android.security.KeyStoreException) return null
+        if (t.requiresUserAuthentication()) return OfflineWrapFailureKind.USER_NOT_AUTHENTICATED
+        return when (t.numericErrorCode) {
+            android.security.KeyStoreException.ERROR_USER_AUTHENTICATION_REQUIRED ->
+                OfflineWrapFailureKind.USER_NOT_AUTHENTICATED
+            android.security.KeyStoreException.ERROR_KEY_DOES_NOT_EXIST ->
+                OfflineWrapFailureKind.KEY_MISSING
+            android.security.KeyStoreException.ERROR_KEY_CORRUPTED ->
+                OfflineWrapFailureKind.KEY_UNRECOVERABLE
+            else -> null
+        }
     }
 
     /** 只读取已存在密钥；别名缺失返回 null，不创建、不删除。 */
@@ -247,15 +467,17 @@ object OfflineKeyWrap {
     }
 
     /** 仅 beginWrap 显式使用：可创建认证绑定密钥；API30+ 清理旧 base 别名。 */
-    private fun loadOrCreateKey(): SecretKey {
+    private fun loadOrCreateKey(forceCreate: Boolean = false): SecretKey {
         val sdk = Build.VERSION.SDK_INT
         val alias = KeystoreAuthPolicy.aliasFor(BASE_ALIAS, sdk)
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         if (KeystoreAuthPolicy.shouldRemoveLegacyAlias(sdk)) {
             runCatching { if (keyStore.containsAlias(BASE_ALIAS)) keyStore.deleteEntry(BASE_ALIAS) }
         }
-        val existing = keyStore.getKey(alias, null)
-        if (existing is SecretKey) return existing
+        if (!forceCreate) {
+            val existing = runCatching { keyStore.getKey(alias, null) }.getOrNull()
+            if (existing is SecretKey) return existing
+        }
         if (keyStore.containsAlias(alias)) keyStore.deleteEntry(alias)
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)

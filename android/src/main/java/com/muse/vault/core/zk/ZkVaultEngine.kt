@@ -59,8 +59,10 @@ class ZkVaultEngine(
     var zkEnabled: Boolean = false
         private set
 
+    @Volatile
     var keyBundleRaw: JsonObject? = null
         private set
+    @Volatile
     var keyBundle: ZkKeyBundle? = null
         private set
 
@@ -96,6 +98,7 @@ class ZkVaultEngine(
     private var tagsCiphertext: String? = null
     private var tagsVersion: Int = 0
     private var cursor: Long = 0L
+    @Volatile
     private var vaultKey: ByteArray? = null
     private var serverNowBase: Long = 0L
     private var elapsedBase: Long = 0L
@@ -127,6 +130,13 @@ class ZkVaultEngine(
         val bundle = keyBundle ?: return null
         if (!ZkCrypto.verifyVaultKeyCheck(bundle, key)) return null
         return key.copyOf()
+    }
+
+    /** 校验当前内存中的 VaultKey 是否仍与最新服务端密钥包的 keyCheck 一致（离线切回在线时复核）。 */
+    fun verifyCurrentKeyMatchesBundle(): Boolean {
+        val key = vaultKey?.takeIf { isUnlocked } ?: return false
+        val bundle = keyBundle ?: return false
+        return runCatching { ZkCrypto.verifyVaultKeyCheck(bundle, key) }.getOrDefault(false)
     }
 
     /** 当前校准后的服务端时间（毫秒）。status.serverNow 为基准，叠加开机单调时钟。 */

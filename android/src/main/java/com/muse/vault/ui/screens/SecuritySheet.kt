@@ -2,6 +2,7 @@ package com.muse.vault.ui.screens
 
 import android.os.Build
 import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,8 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -31,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -38,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,16 +54,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.muse.vault.core.ZkModeUi
+import com.muse.vault.core.findFragmentActivity
 import com.muse.vault.core.formatDate
 import com.muse.vault.core.formatDateTime
+import com.muse.vault.core.offline.OfflineKeyWrap
+import com.muse.vault.ui.ManualHardwareWrapStart
 import com.muse.vault.ui.VaultViewModel
 import com.muse.vault.ui.components.MuseDivider
 import com.muse.vault.ui.components.MuseTagPill
 import com.muse.vault.ui.components.NoticeBox
+import com.muse.vault.ui.components.OnAppStopped
 import com.muse.vault.ui.components.SectionLabel
 import com.muse.vault.ui.theme.LocalMuseColors
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -67,10 +79,18 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val colors = LocalMuseColors.current
     val context = LocalContext.current
+    val activity = remember(context) { context.findFragmentActivity() }
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val disposed = remember { AtomicBoolean(false) }
+    DisposableEffect(Unit) { onDispose { disposed.set(true) } }
     var revokeError by remember { mutableStateOf<String?>(null) }
     var revokeNotice by remember { mutableStateOf<String?>(null) }
+    var wrapPromptShowing by remember { mutableStateOf(false) }
+    var wrapBusy by remember { mutableStateOf(false) }
+    var wrapError by remember { mutableStateOf<String?>(null) }
+    var wrapNotice by remember { mutableStateOf<String?>(null) }
+    OnAppStopped { wrapPromptShowing = false }
 
     val biometricAvailable = remember {
         val authenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -81,9 +101,92 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
         }
         BiometricManager.from(context).canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
     }
+    val cryptoWrapAvailable = remember(context) { OfflineKeyWrap.isAvailable(context) }
 
-    LaunchedEffect(Unit) {
-        viewModel.loadDevices()
+    val startManualHardwareWrap: () -> Unit = start@{
+        if (wrapPromptShowing || wrapBusy) return@start
+        wrapError = null
+        wrapNotice = null
+        val act = activity
+        if (act == null || !cryptoWrapAvailable) {
+            wrapError = "当前设备没有可用的强生物识别或设备锁屏凭据，无法启用快捷生物识别解锁"
+            return@start
+        }
+        when (val started = viewModel.beginManualHardwareWrap()) {
+            is ManualHardwareWrapStart.Failed -> {
+                wrapError = started.message
+            }
+            is ManualHardwareWrapStart.Ready -> {
+                wrapPromptShowing = true
+                val prompt = BiometricPrompt(
+                    act,
+                    ContextCompat.getMainExecutor(act),
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            super.onAuthenticationSucceeded(result)
+                            wrapPromptShowing = false
+                            if (disposed.get()) return
+                            wrapBusy = true
+                            viewModel.completeManualHardwareWrap(
+                                resultCipher = result.cryptoObject?.cipher,
+                                expectedCipher = started.cipher,
+                                baseUrl = started.baseUrl,
+                                hadExistingWrap = started.hadExistingWrap,
+                            ) { outcome ->
+                                if (disposed.get()) return@completeManualHardwareWrap
+                                wrapBusy = false
+                                outcome.onSuccess {
+                                    wrapNotice = if (started.hadExistingWrap) {
+                                        "已重新封装快捷生物识别解锁密钥"
+                                    } else {
+                                        "已开启快捷生物识别解锁（在线与离线模式均可使用）"
+                                    }
+                                }.onFailure { err ->
+                                    wrapError = err.message ?: "硬件封装未完成，请重试"
+                                }
+                            }
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            super.onAuthenticationError(errorCode, errString)
+                            wrapPromptShowing = false
+                            if (disposed.get()) return
+                            wrapError = when (errorCode) {
+                                BiometricPrompt.ERROR_USER_CANCELED,
+                                BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                                BiometricPrompt.ERROR_CANCELED -> "已取消系统验证，未更改快捷生物识别封装"
+                                else -> errString.toString().ifBlank { "系统验证失败，请重试" }
+                            }
+                        }
+
+                        override fun onAuthenticationFailed() {
+                            super.onAuthenticationFailed()
+                        }
+                    },
+                )
+                try {
+                    prompt.authenticate(
+                        offlinePromptInfo(
+                            title = if (started.hadExistingWrap) "重新封装生物识别快捷解锁" else "开启生物识别快捷解锁",
+                            subtitle = "验证身份后仅由本机安全硬件封装 VaultKey（不下载离线包）",
+                            negativeButtonText = "取消",
+                        ),
+                        BiometricPrompt.CryptoObject(started.cipher),
+                    )
+                } catch (_: Exception) {
+                    wrapPromptShowing = false
+                    wrapError = "无法发起系统验证，请重试"
+                }
+            }
+        }
+    }
+
+    // 随离线模式切换即时联动：离线模式零网络请求；切回在线模式立即刷新设备列表。
+    LaunchedEffect(state.offlineMode) {
+        if (!state.offlineMode) {
+            revokeError = null
+            viewModel.loadDevices()
+        }
     }
 
     ModalBottomSheet(
@@ -142,6 +245,80 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                 onCheckedChange = viewModel::setBlockScreenshots,
             )
 
+            if (state.zkMode == ZkModeUi.Active) {
+                Spacer(Modifier.height(18.dp))
+                MuseDivider()
+                Spacer(Modifier.height(16.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SectionLabel("快捷生物识别解锁（零知识）", modifier = Modifier.weight(1f))
+                    MuseTagPill(
+                        text = if (state.offlineHardwareWrap) "已开启" else "未开启",
+                        highlighted = state.offlineHardwareWrap,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "由 AndroidKeyStore 认证绑定密钥在本机封装 VaultKey（独立于在线/离线模式，不下载离线快照）。下次解锁可用一次生物识别直接解封保险箱，用户密钥始终可作回退。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                )
+                if (wrapError != null) {
+                    Spacer(Modifier.height(8.dp))
+                    NoticeBox(text = wrapError.orEmpty())
+                }
+                if (wrapNotice != null) {
+                    Spacer(Modifier.height(8.dp))
+                    NoticeBox(text = wrapNotice.orEmpty(), danger = false)
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Button(
+                        onClick = startManualHardwareWrap,
+                        enabled = !wrapPromptShowing && !wrapBusy && state.zkUnlocked && cryptoWrapAvailable,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.onAccent,
+                        ),
+                    ) {
+                        Text(
+                            when {
+                                wrapPromptShowing -> "等待系统验证…"
+                                wrapBusy -> "正在封装…"
+                                state.offlineHardwareWrap -> "重新封装密钥"
+                                else -> "开启快捷生物识别"
+                            },
+                        )
+                    }
+                    if (state.offlineHardwareWrap) {
+                        OutlinedButton(
+                            onClick = {
+                                wrapError = null
+                                wrapNotice = null
+                                wrapBusy = true
+                                viewModel.clearHardwareKeyWrap { outcome ->
+                                    if (disposed.get()) return@clearHardwareKeyWrap
+                                    wrapBusy = false
+                                    outcome.onSuccess { wrapNotice = "已清除快捷生物识别硬件封装" }
+                                        .onFailure { wrapError = it.message ?: "清除失败，请重试" }
+                                }
+                            },
+                            enabled = !wrapPromptShowing && !wrapBusy,
+                            modifier = Modifier.height(44.dp),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("清除", color = colors.danger)
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.height(18.dp))
             MuseDivider()
             Spacer(Modifier.height(16.dp))
@@ -179,7 +356,7 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                 SectionLabel("已登录设备", modifier = Modifier.weight(1f))
                 TextButton(
                     onClick = viewModel::loadDevices,
-                    enabled = !state.devicesLoading,
+                    enabled = !state.devicesLoading && !state.offlineMode,
                 ) {
                     Icon(
                         Icons.Outlined.Refresh,
@@ -187,7 +364,7 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(Modifier.width(5.dp))
-                    Text("刷新")
+                    Text(if (state.offlineMode) "离线不可用" else "刷新")
                 }
             }
             Text(
@@ -205,7 +382,12 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             }
             Spacer(Modifier.height(10.dp))
 
-            if (state.devicesLoading && state.devices.isEmpty()) {
+            if (state.offlineMode) {
+                NoticeBox(
+                    text = "离线只读模式下不连接服务器，已登录设备列表与远程退出已停用；请先在「离线模式」中关闭开关切回在线模式。",
+                    danger = false,
+                )
+            } else if (state.devicesLoading && state.devices.isEmpty()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -308,9 +490,12 @@ fun SecuritySheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                             }
                                         }
                                     },
-                                    enabled = device.id.isNotBlank(),
+                                    enabled = device.id.isNotBlank() && !state.offlineMode,
                                 ) {
-                                    Text("退出", color = colors.danger)
+                                    Text(
+                                        "退出",
+                                        color = if (state.offlineMode) colors.danger.copy(alpha = 0.35f) else colors.danger,
+                                    )
                                 }
                             }
                         }

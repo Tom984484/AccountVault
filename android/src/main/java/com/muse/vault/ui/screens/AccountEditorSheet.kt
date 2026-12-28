@@ -238,12 +238,17 @@ fun AccountEditorSheet(
             MuseDivider()
             Spacer(Modifier.height(16.dp))
 
+            if (readOnly) {
+                NoticeBox(text = "当前为离线只读模式，不可编辑或保存账号；请先在「离线模式」关闭开关切回在线模式。", danger = false)
+                Spacer(Modifier.height(12.dp))
+            }
+
             MuseTextField(
                 value = account,
                 onValueChange = { account = it },
                 label = "账号",
                 placeholder = "平台账号或用户名",
-                enabled = !saving,
+                enabled = !saving && !readOnly,
             )
             Spacer(Modifier.height(12.dp))
             MuseTextField(
@@ -251,7 +256,7 @@ fun AccountEditorSheet(
                 onValueChange = { email = it },
                 label = "邮箱（可选）",
                 placeholder = "name@example.com",
-                enabled = !saving,
+                enabled = !saving && !readOnly,
                 keyboardType = KeyboardType.Email,
             )
             Spacer(Modifier.height(12.dp))
@@ -260,7 +265,7 @@ fun AccountEditorSheet(
                 onValueChange = { password = it },
                 label = "密码",
                 placeholder = if (editing == null) "必填" else "留空则保留原密码",
-                enabled = !saving,
+                enabled = !saving && !readOnly,
             )
 
             Spacer(Modifier.height(18.dp))
@@ -280,7 +285,7 @@ fun AccountEditorSheet(
                                 error = null
                             }
                         },
-                        enabled = !saving,
+                        enabled = !saving && !readOnly,
                         colors = CheckboxDefaults.colors(
                             checkedColor = colors.danger,
                             uncheckedColor = colors.textSecondary,
@@ -304,7 +309,7 @@ fun AccountEditorSheet(
                 },
                 label = "2FA 种子（可选）",
                 placeholder = "Base32 种子或 otpauth://totp/... 链接",
-                enabled = !saving && !clearTotp,
+                enabled = !saving && !readOnly && !clearTotp,
                 singleLine = false,
                 minLines = 2,
                 maxLines = 4,
@@ -334,7 +339,7 @@ fun AccountEditorSheet(
                             selected = algorithm.equals(algo, ignoreCase = true),
                             onClick = { algorithm = algo },
                             label = { Text(algo) },
-                            enabled = !saving,
+                            enabled = !saving && !readOnly,
                             colors = FilterChipDefaults.filterChipColors(
                                 containerColor = colors.card,
                                 labelColor = colors.textSecondary,
@@ -354,7 +359,7 @@ fun AccountEditorSheet(
                             selected = digits == option,
                             onClick = { digits = option },
                             label = { Text("$option 位") },
-                            enabled = !saving,
+                            enabled = !saving && !readOnly,
                             colors = FilterChipDefaults.filterChipColors(
                                 containerColor = colors.card,
                                 labelColor = colors.textSecondary,
@@ -368,7 +373,7 @@ fun AccountEditorSheet(
                             value = periodText,
                             onValueChange = { periodText = it.filter { ch -> ch.isDigit() }.take(3) },
                             label = "周期（秒）",
-                            enabled = !saving,
+                            enabled = !saving && !readOnly,
                             keyboardType = KeyboardType.Number,
                         )
                     }
@@ -402,7 +407,7 @@ fun AccountEditorSheet(
                             }
                         },
                         label = { Text(tag) },
-                        enabled = !saving,
+                        enabled = !saving && !readOnly,
                         colors = FilterChipDefaults.filterChipColors(
                             containerColor = colors.card,
                             labelColor = colors.textSecondary,
@@ -420,14 +425,14 @@ fun AccountEditorSheet(
                         onValueChange = { newTagText = it },
                         label = "新标签",
                         placeholder = "输入后点右侧添加",
-                        enabled = !saving,
+                        enabled = !saving && !readOnly,
                     )
                 }
                 Spacer(Modifier.width(8.dp))
                 OutlinedButton(
                     onClick = {
                         val clean = newTagText.trim().take(32)
-                        if (clean.isEmpty() || tagBusy) return@OutlinedButton
+                        if (clean.isEmpty() || tagBusy || readOnly) return@OutlinedButton
                         if (selectedTags.any { it.equals(clean, ignoreCase = true) }) {
                             newTagText = ""
                             return@OutlinedButton
@@ -448,7 +453,7 @@ fun AccountEditorSheet(
                             tagBusy = false
                         }
                     },
-                    enabled = !saving && !tagBusy && newTagText.isNotBlank(),
+                    enabled = !saving && !tagBusy && !readOnly && newTagText.isNotBlank(),
                     shape = RoundedCornerShape(12.dp),
                 ) {
                     Text(if (tagBusy) "添加中…" else "添加")

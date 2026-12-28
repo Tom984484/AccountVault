@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,6 +88,11 @@ fun AccountDetailSheet(
     var revealError by remember(account.id) { mutableStateOf<String?>(null) }
     var deleteError by remember(account.id) { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember(account.id) { mutableStateOf(false) }
+
+    // 切入离线模式时立即收起删除确认对话框。
+    LaunchedEffect(readOnly) {
+        if (readOnly) showDeleteConfirm = false
+    }
 
     // 离开前台时收起明文并丢弃缓存的敏感字段；回到前台后需重新点击“显示”或复制。
     OnAppStopped {
@@ -170,7 +176,7 @@ fun AccountDetailSheet(
                     Icon(
                         Icons.Outlined.Delete,
                         contentDescription = "删除账号",
-                        tint = colors.danger,
+                        tint = if (readOnly) colors.danger.copy(alpha = 0.35f) else colors.danger,
                     )
                 }
             }
@@ -180,7 +186,7 @@ fun AccountDetailSheet(
             Spacer(Modifier.height(16.dp))
 
             if (readOnly) {
-                NoticeBox(text = "离线只读模式：可查看账号、复制密码（标记为敏感）、复制种子与本机 TOTP；编辑与删除已禁用，请联网同步并恢复在线后再操作。", danger = false)
+                NoticeBox(text = "离线只读模式：可查看账号、复制密码（标记为敏感）、复制种子与本机 TOTP；编辑与删除已禁用，请在「离线模式」关闭开关切回在线模式后再操作。", danger = false)
                 Spacer(Modifier.height(12.dp))
             }
             if (revealError != null) {

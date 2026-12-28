@@ -2,6 +2,7 @@ package com.muse.vault.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Backup
@@ -99,6 +101,24 @@ fun VaultDrawerContent(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .background(
+                                    if (state.offlineMode) colors.warning else colors.accent,
+                                    CircleShape,
+                                ),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (state.offlineMode) "离线模式 · 只读" else "在线模式",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (state.offlineMode) colors.warning else colors.accent,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
             MuseDivider()
@@ -159,6 +179,7 @@ fun VaultDrawerContent(
                     icon = Icons.Outlined.Label,
                     label = "标签管理",
                     onClick = onOpenTags,
+                    badge = if (readOnly) "只读" else null,
                 )
                 DrawerActionRow(
                     icon = Icons.Outlined.Palette,
@@ -174,6 +195,8 @@ fun VaultDrawerContent(
                     icon = Icons.Outlined.QrCodeScanner,
                     label = "扫一扫登录网页",
                     onClick = onScanWebLogin,
+                    enabled = !readOnly,
+                    badge = if (readOnly) "离线不可用" else null,
                 )
                 DrawerActionRow(
                     icon = Icons.Outlined.Backup,
@@ -184,13 +207,9 @@ fun VaultDrawerContent(
                 )
                 DrawerActionRow(
                     icon = Icons.Outlined.CloudDownload,
-                    label = "下载与离线模式",
+                    label = "离线模式",
                     onClick = onOpenOffline,
-                    badge = when {
-                        state.offlineMode -> "离线只读"
-                        state.offlineEnabled -> "已启用"
-                        else -> null
-                    },
+                    badge = if (state.offlineMode) "已开启" else "在线",
                 )
                 Spacer(Modifier.height(2.dp))
                 DrawerActionRow(
@@ -289,4 +308,4 @@ private fun DrawerActionRow(
     }
 }
 
-private fun stateBadgeAccent(badge: String): Boolean = badge == "离线只读" || badge == "已启用"
+private fun stateBadgeAccent(badge: String): Boolean = badge == "已开启" || badge == "离线只读"

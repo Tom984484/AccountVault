@@ -162,7 +162,11 @@ fun OverviewContent(
                 Spacer(Modifier.height(14.dp))
                 if (distribution.isEmpty() && untagged == 0) {
                     Text(
-                        text = "还没有标签分组。点右上角进入标签管理，或在新增账号时直接输入新标签。",
+                        text = if (readOnly) {
+                            "当前离线快照中没有标签分组；请先在「离线模式」关闭开关切回在线模式后再管理标签。"
+                        } else {
+                            "还没有标签分组。点右上角进入标签管理，或在新增账号时直接输入新标签。"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )
@@ -337,18 +341,20 @@ private fun OverviewHeroCard(
                     Box(
                         modifier = Modifier
                             .size(7.dp)
-                            .background(colors.accent, CircleShape),
+                            .background(if (readOnly) colors.warning else colors.accent, CircleShape),
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "运行状态",
+                        text = if (readOnly) "离线模式 · 只读" else "在线模式",
                         style = MaterialTheme.typography.labelSmall,
-                        color = colors.textSecondary,
+                        color = if (readOnly) colors.warning else colors.textSecondary,
                     )
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = when {
+                        readOnly && total == 0 -> "离线快照暂无账号"
+                        readOnly -> "离线快照只读浏览"
                         total == 0 -> "还没有账号，先添加第一条记录"
                         withTotp == total -> "全部账号运行正常"
                         else -> "账号库运行正常"
@@ -358,10 +364,11 @@ private fun OverviewHeroCard(
                 )
                 Spacer(Modifier.height(5.dp))
                 Text(
-                    text = if (total == 0) {
-                        "新增账号时可顺手创建标签，数据只加密保存在你的 Worker"
-                    } else {
-                        "$withTotp / $total 个账号已启用实时 2FA"
+                    text = when {
+                        readOnly && total == 0 -> "当前仅读取本地快照；如需新增账号，请在「离线模式」关闭开关切回在线"
+                        readOnly -> "仅读取本地快照 · $withTotp / $total 个账号已启用本机 2FA"
+                        total == 0 -> "新增账号时可顺手创建标签，数据只加密保存在你的 Worker"
+                        else -> "$withTotp / $total 个账号已启用实时 2FA"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
@@ -382,6 +389,8 @@ private fun OverviewHeroCard(
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.accent,
                     contentColor = colors.onAccent,
+                    disabledContainerColor = colors.accent.copy(alpha = 0.35f),
+                    disabledContentColor = colors.onAccent.copy(alpha = 0.7f),
                 ),
                 contentPadding = PaddingValues(horizontal = 10.dp),
             ) {
@@ -401,7 +410,7 @@ private fun OverviewHeroCard(
             ) {
                 Icon(Icons.Outlined.Label, contentDescription = null, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(5.dp))
-                Text("标签管理", maxLines = 1)
+                Text(if (readOnly) "查看标签" else "标签管理", maxLines = 1)
             }
         }
     }

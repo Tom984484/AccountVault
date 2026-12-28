@@ -17,6 +17,7 @@ import com.muse.vault.core.offline.OfflineKeyWrap
 import com.muse.vault.ui.AutoHardwareWrapStart
 import com.muse.vault.ui.VaultViewModel
 import com.muse.vault.ui.components.OnAppStopped
+import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -59,6 +60,9 @@ internal fun AutoHardwareWrapEffect(viewModel: VaultViewModel, offerToken: Long?
 
     LaunchedEffect(offerToken) {
         val token = offerToken ?: return@LaunchedEffect
+        if (disposed.get()) return@LaunchedEffect
+        // 等待 ZkGateDialog 关闭及软键盘收起，避免与系统生物识别窗口争抢焦点。
+        delay(150L)
         if (disposed.get()) return@LaunchedEffect
         if (promptShowing) {
             // 已有系统提示在途：不使用户看到第二道提示，只清掉重复待办。
@@ -112,8 +116,8 @@ internal fun AutoHardwareWrapEffect(viewModel: VaultViewModel, offerToken: Long?
                                 BiometricPrompt.ERROR_USER_CANCELED,
                                 BiometricPrompt.ERROR_NEGATIVE_BUTTON,
                                 BiometricPrompt.ERROR_CANCELED ->
-                                    "已跳过生物识别快捷解锁，仍可正常使用；下次用用户密钥解锁时会再次提示"
-                                else -> "生物识别快捷解锁未完成：${errString.toString().ifBlank { "系统验证失败" }}；不影响当前使用，可稍后在「下载与离线模式」中重试"
+                                    "已跳过生物识别快捷解锁，仍可正常使用；可随时在「安全设置」中开启"
+                                else -> "生物识别快捷解锁未完成：${errString.toString().ifBlank { "系统验证失败" }}；不影响当前使用，可稍后在「安全设置」中重试"
                             }
                             viewModel.abortAutoHardwareWrap(token, message)
                         }
@@ -128,7 +132,7 @@ internal fun AutoHardwareWrapEffect(viewModel: VaultViewModel, offerToken: Long?
                     prompt.authenticate(
                         offlinePromptInfo(
                             title = "开启生物识别快捷解锁",
-                            subtitle = "验证身份后由本机安全硬件封装 VaultKey，并同步加密离线副本；下次打开可用一次生物识别同时解锁应用锁与保险箱",
+                            subtitle = "验证身份后仅由本机安全硬件封装 VaultKey（不下载离线包）；下次打开可用一次生物识别同时解锁应用锁与保险箱",
                             negativeButtonText = "暂不启用",
                         ),
                         BiometricPrompt.CryptoObject(start.cipher),
@@ -138,7 +142,7 @@ internal fun AutoHardwareWrapEffect(viewModel: VaultViewModel, offerToken: Long?
                         promptShowing = false
                         viewModel.abortAutoHardwareWrap(
                             token,
-                            "无法发起系统验证，未开启生物识别快捷解锁；可稍后在「下载与离线模式」中重试",
+                            "无法发起系统验证，未开启生物识别快捷解锁；可稍后在「安全设置」中重试",
                         )
                     }
                 }

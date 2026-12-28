@@ -187,6 +187,7 @@ class MainActivity : FragmentActivity() {
                     AppUnlockPasswordDialog(
                         viewModel = viewModel,
                         notice = unlockNotice,
+                        offlineMode = vaultState.offlineMode,
                         canRetryBiometric = cryptoAvailable,
                         onRetryBiometric = {
                             if (promptShowing) {
@@ -491,7 +492,12 @@ class MainActivity : FragmentActivity() {
         pending: PendingBiometric.HardwareVaultKey,
         result: BiometricPrompt.AuthenticationResult,
     ) {
-        val outcome = OfflineKeyWrap.finishUnwrap(result.cryptoObject?.cipher, pending.cipher, pending.ciphertextB64)
+        val outcome = OfflineKeyWrap.finishUnwrap(
+            resultCipher = result.cryptoObject?.cipher,
+            expectedCipher = pending.cipher,
+            baseUrl = pending.baseUrl,
+            ciphertextB64 = pending.ciphertextB64,
+        )
         when (outcome) {
             is OfflineKeyResult.Unwrapped -> {
                 val raw = outcome.vaultKey
@@ -623,6 +629,7 @@ class MainActivity : FragmentActivity() {
 private fun AppUnlockPasswordDialog(
     viewModel: VaultViewModel,
     notice: String?,
+    offlineMode: Boolean,
     canRetryBiometric: Boolean,
     onRetryBiometric: () -> Unit,
     onDismiss: () -> Unit,
@@ -702,7 +709,11 @@ private fun AppUnlockPasswordDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "验证身份后继续查看账号与验证码。当前需要使用管理员密码完成本机解锁。",
+                    text = if (offlineMode) {
+                        "当前处于离线只读模式，管理员密码需要联网由服务器校验；建议点击下方重试本机生物识别或锁屏凭据完成解锁。"
+                    } else {
+                        "验证身份后继续查看账号与验证码。当前需要使用管理员密码完成本机解锁。"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                 )

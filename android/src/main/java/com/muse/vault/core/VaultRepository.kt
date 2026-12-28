@@ -130,29 +130,10 @@ class VaultRepository(
     }
 
     private suspend fun loadAfterUnlock(): ZkUnlockOutcome {
-        try {
+        return try {
+            // 严格二选一：在线模式解锁只从云端拉取实时密文，绝不落盘离线快照，也绝不暗中切入离线模式。
             zk.loadFull()
-            // 在线解锁成功后顺带把最新密文事实（含可能已轮换的 key_bundle 与 cursor）写回已有离线快照；
-            // 失败不影响本次在线解锁，旧快照保持可用直到下一次成功同步。
-            if (offlineStore.exists()) runCatching { persistSnapshot(requireExisting = true) }
-            return ZkUnlockOutcome.ONLINE
-        } catch (e: ApiException) {
-            if (e.status == 0) {
-                // 网络失败：若存在离线快照，尝试用当前 VaultKey 解密密文并进入离线只读。
-                val snapshot = loadSnapshotPlain()
-                if (snapshot != null) {
-                    try {
-                        zk.attachBundleFromSnapshot(snapshot.keyBundle)
-                        zk.loadFromSnapshot(snapshot)
-                        return ZkUnlockOutcome.OFFLINE_FALLBACK
-                    } catch (_: Exception) {
-                        zk.lock()
-                        throw ApiException("无法连接服务器，且离线包无法用当前密钥解密；请联网后重试", 0)
-                    }
-                }
-            }
-            zk.lock()
-            throw e
+            ZkUnlockOutcome.ONLINE
         } catch (e: Exception) {
             zk.lock()
             throw e
@@ -178,23 +159,17 @@ class VaultRepository(
 
     suspend fun createAccount(request: AccountWriteRequest): AccountMeta {
         if (!zk.isActive) return legacyCall { createAccount(request).account }
-        val meta = zk.createAccount(request)
-        autoRefreshOfflineAfterMutation()
-        return meta
+        return zk.createAccount(request)
     }
 
     suspend fun updateAccount(id: String, request: AccountWriteRequest): AccountMeta {
         if (!zk.isActive) return legacyCall { updateAccount(id, request).account }
-        val meta = zk.updateAccount(id, request)
-        autoRefreshOfflineAfterMutation()
-        return meta
+        return zk.updateAccount(id, request)
     }
 
     suspend fun deleteAccount(id: String): SimpleResponse {
         if (!zk.isActive) return legacyCall { deleteAccount(id) }
-        val response = zk.deleteAccount(id)
-        autoRefreshOfflineAfterMutation()
-        return response
+        return zk.deleteAccount(id)
     }
 
     suspend fun reveal(id: String): RevealResponse {
@@ -209,30 +184,22 @@ class VaultRepository(
 
     suspend fun createTag(name: String): TagMutationResponse {
         if (!zk.isActive) return legacyCall { createTag(TagNameRequest(name)) }
-        val response = zk.createTag(name)
-        autoRefreshOfflineAfterMutation()
-        return response
+        return zk.createTag(name)
     }
 
     suspend fun renameTag(oldName: String, newName: String): TagMutationResponse {
         if (!zk.isActive) return legacyCall { renameTag(TagRenameRequest(oldName, newName)) }
-        val response = zk.renameTag(oldName, newName)
-        autoRefreshOfflineAfterMutation()
-        return response
+        return zk.renameTag(oldName, newName)
     }
 
     suspend fun deleteTag(name: String): TagMutationResponse {
         if (!zk.isActive) return legacyCall { deleteTag(TagNameRequest(name)) }
-        val response = zk.deleteTag(name)
-        autoRefreshOfflineAfterMutation()
-        return response
+        return zk.deleteTag(name)
     }
 
     suspend fun batchImport(tag: String, text: String): BatchImportResponse {
         if (!zk.isActive) return legacyCall { batchImport(BatchImportRequest(tag, text)) }
-        val response = zk.batchImport(tag, text)
-        if (response.imported + response.updated + response.attached > 0) autoRefreshOfflineAfterMutation()
-        return response
+        return zk.batchImport(tag, text)
     }
 
     suspend fun textExport(password: String, tag: String): TextExportResponse {
@@ -250,9 +217,7 @@ class VaultRepository(
 
     suspend fun importBackup(password: String, conflictMode: String, backup: JsonObject): BackupImportResponse {
         if (!zk.isActive) return legacyCall { importBackup(BackupImportRequest(password, conflictMode, backup)) }
-        val response = zk.importBackupV3(password, conflictMode, backup)
-        if (response.imported + response.overwritten > 0) autoRefreshOfflineAfterMutation()
-        return response
+        return zk.importBackupV3(password, conflictMode, backup)
     }
 
     /* ==================== 设备 / 会话 / 扫码审批 ==================== */
@@ -310,15 +275,22 @@ class VaultRepository(
     fun readOfflineKeyWrap(): Pair<String, String>? = store.loadOfflineKeyWrap()
 
     /**
-     * 启用离线包时在 BiometricPrompt(CryptoObject) 成功回调中完成 VaultKey 硬件封装：
+     * 在 BiometricPrompt(CryptoObject) 成功回调中完成 VaultKey 硬件封装：
      * 取 VaultKey 的临时副本交给 [OfflineKeyWrap.finishWrap]（内部 finally 清零），成功返回 iv+ciphertext。
      * 保险箱已因切后台而锁定时返回可重试失败，绝不放行。
      */
     fun finishOfflineKeyWrap(resultCipher: Cipher?, expectedCipher: Cipher): OfflineKeyResult {
         val keyCopy = zk.copyVaultKeyForWrap()
-            ?: return OfflineWrapPolicy.failure(OfflineWrapFailureKind.CRYPTO_ERROR)
+            ?: return OfflineWrapPolicy.failure(OfflineWrapFailureKind.USER_NOT_AUTHENTICATED)
         return OfflineKeyWrap.finishWrap(resultCipher, expectedCipher, store.baseUrl, keyCopy)
     }
+
+    /**
+     * 仅持久化独立硬件封装的 VaultKey（不下载离线快照）：
+     * 快捷生物识别解锁与离线模式解耦，在在线模式与离线模式下均可独立使用。必须在 IO 线程调用。
+     */
+    fun saveHardwareKeyWrap(ivB64: String, ciphertextB64: String): Boolean =
+        store.saveOfflineKeyWrap(ivB64, ciphertextB64)
 
     /** 硬件封装已失效（缺失/永久失效/不可恢复/GCM 失败）时调用：删除别名并清除 SecureStore 中的封装。 */
     fun discardOfflineHardwareWrap(): Boolean {
@@ -367,53 +339,79 @@ class VaultRepository(
     }
 
     /**
-     * 启用/更新离线包。调用前界面须已完成硬件封装（独立 Keystore 认证密钥 + BiometricPrompt(CryptoObject)）。
-     * 步骤：联网全量拉取最新密文 → 设备包密钥加密 → 临时文件/fsync/原子替换 → 保存硬件封装密文到 SecureStore。
-     * 任一磁盘写入失败都不留下“已启用”的假象（抛错并清理）。
+     * 在线模式 → 离线模式（严格二选一开关开启）：
+     * 联网全量拉取最新密文 → 设备包密钥加密 → 临时文件/fsync/原子写入 → 持久化 offlineMode=true。
+     * 任一步写入失败都会回滚并保持在线模式，不留下半成品离线包。不触碰独立硬件封装 VaultKey。
      */
-    suspend fun enableOfflinePackage(wrapIvB64: String, wrapCiphertextB64: String): Long {
-        if (!zk.isActive || !zk.isUnlocked) throw ApiException("请先联网并解锁零知识保险箱，再启用离线包", 423)
+    suspend fun enableOfflineModeSnapshot(): Long {
+        if (!zk.isActive || !zk.isUnlocked) throw ApiException("请先联网并解锁零知识保险箱，再开启离线模式", 423)
         zk.loadFull()
-        // 首次启用允许显式 ensureKey（在 commit 锁内、epoch/有效性校验通过后才创建包密钥）。
+        // 允许显式 ensureKey（在 commit 锁内、epoch/有效性校验通过后才创建包密钥）。
         val savedAt = persistSnapshot(requireExisting = false, prepareCipher = { snapshotCipher.ensureKey() })
-        val stored = try {
-            store.saveOfflineKeyWrap(wrapIvB64, wrapCiphertextB64)
+        val modePersisted = try {
+            store.setOfflineMode(true)
         } catch (_: Exception) {
             false
         }
-        if (!stored) {
-            val cleanup = offlineCommitter.wipe { clearOfflineStorageOnly() }
-            val suffix = if (cleanup.complete) "" else "；清理未完成：${cleanup.failureSummary()}，请重试删除离线包"
-            throw ApiException("本机安全存储写入失败，离线包未启用，请重试$suffix", 0)
+        if (!modePersisted) {
+            val cleanup = deleteOfflineSnapshotOnly()
+            val suffix = if (cleanup.complete) "" else "；清理未完成：${cleanup.failureSummary()}"
+            throw ApiException("本机安全存储写入失败，离线模式未开启，请重试$suffix", 0)
         }
         return savedAt
     }
 
     /**
-     * 联网同步并刷新离线密文快照：GET /api/zk/records?since=cursor（处理 hasMore、删除 ID、tags，失效回退全量）。
-     * 成功后才原子替换本地快照；网络错误原样抛出且保留旧快照；401 由引擎触发 SessionManager.expire，
-     * ViewModel 收到 Expired 事件后调用 [wipeOfflineForRevocation] 擦除一切离线副本。
+     * 离线模式 → 在线模式（严格二选一开关关闭）：
+     * 1. 先联网校验 /api/zk/status 与当前 VaultKey 仍匹配服务端最新 keyBundle（断网或失败保留离线包不动，401 走吊销全清）；
+     * 2. 全量拉取最新云端密文替换内存缓存；
+     * 3. 确认云端可用后彻底删除本地离线快照与包密钥并置 offlineMode=false，但保留独立硬件封装 VaultKey。
      */
-    suspend fun syncCloudAndPersistOffline(): Long {
-        if (!zk.isActive || !zk.isUnlocked) throw ApiException("保险箱尚未解锁，无法同步", 423)
-        zk.syncFromCloud()
-        return if (offlineStore.exists()) persistSnapshot(requireExisting = true) else 0L
+    suspend fun switchToOnlineMode(): OfflineCleanupResult {
+        if (!zk.isActive || !zk.isUnlocked) throw ApiException("请先解锁保险箱，再切换回在线模式", 423)
+        val previousBundle = zk.keyBundleRaw
+        zk.refreshStatus()
+        if (!zk.isActive) {
+            throw ApiException("服务端零知识状态已变化，无法直接切回在线模式，请退出后重新登录", 409)
+        }
+        if (!zk.verifyCurrentKeyMatchesBundle()) {
+            previousBundle?.let { runCatching { zk.attachBundleFromSnapshot(it) } }
+            throw ApiException("服务端密钥包已更新，当前离线密钥不再匹配；请清除离线包或退出后重新登录", 409, "key_bundle_changed")
+        }
+        try {
+            zk.loadFull()
+        } catch (e: Exception) {
+            previousBundle?.let { runCatching { zk.attachBundleFromSnapshot(it) } }
+            throw e
+        }
+        return deleteOfflineSnapshotOnly()
     }
 
-    /** 每次云端增删改成功后自动刷新离线快照；任何失败都不撤销已成功的云端写入。 */
-    private suspend fun autoRefreshOfflineAfterMutation() {
-        if (!zk.isActive || !zk.isUnlocked || !offlineStore.exists()) return
-        try {
-            zk.syncFromCloud()
-        } catch (_: Exception) {
-            // 401 已由 zkCall → hub.expireSession → Expired 事件触发统一擦除；网络失败保留旧离线快照。
-            return
+    /** 在线模式纯云端增量同步：只更新内存缓存，绝不写入或保留任何离线快照。 */
+    suspend fun syncCloudOnlineOnly() {
+        if (!zk.isActive || !zk.isUnlocked) throw ApiException("保险箱尚未解锁，无法同步", 423)
+        zk.syncFromCloud()
+    }
+
+    /**
+     * 仅清除离线快照文件、临时文件、包密钥与 offlineMode/lastSync 元数据，
+     * 保留独立硬件封装 VaultKey（供在线模式继续使用快捷生物识别解锁）。
+     */
+    fun deleteOfflineSnapshotOnly(): OfflineCleanupResult =
+        offlineCommitter.wipe { clearOfflineSnapshotOnlyLocked() }
+
+    /** 在线模式启动兜底：清理旧版本或异常中断残留的离线快照，确保在线模式磁盘零离线包（保留硬件封装）。 */
+    fun purgeStaleSnapshotForOnlineMode(): OfflineCleanupResult {
+        if (!offlineStore.exists() && pendingTempFiles() == 0 && store.offlineLastSyncAt == 0L && !store.offlineModeEnabled) {
+            return OfflineCleanupResult(
+                snapshotDeleted = true,
+                tempFilesCleared = true,
+                hardwareAliasDeleted = true,
+                packageKeyDeleted = true,
+                secureStoreCleared = true,
+            )
         }
-        try {
-            persistSnapshot(requireExisting = true)
-        } catch (_: Exception) {
-            // 旧快照未被破坏（writeAtomic 失败保留原文件），等待下一次同步重试。
-        }
+        return deleteOfflineSnapshotOnly()
     }
 
     /**
@@ -452,19 +450,23 @@ class VaultRepository(
         return savedAt
     }
 
-    /** 用设备包密钥读取并校验快照（不联网、不需要用户在场）；损坏/跨服务器快照视为不可用并清理。 */
+    /** 用设备包密钥读取并校验快照（不联网、不需要用户在场）；损坏快照仅清理快照保留硬件封装，跨服务器快照全清。 */
     private fun loadSnapshotPlain(): OfflineSnapshot? {
         val bytes = when (val read = offlineStore.readAndDecrypt(snapshotCipher)) {
             is SnapshotReadResult.Ok -> read.plaintext
             SnapshotReadResult.Missing -> return null
             SnapshotReadResult.Corrupt -> {
                 // 损坏快照清理也在同一互斥/代际内进行，阻止并发 persist 写回。
-                offlineCommitter.wipe { clearOfflineStorageOnly() }
+                offlineCommitter.wipe { clearOfflineSnapshotOnlyLocked() }
                 return null
             }
         }
         val snapshot = OfflineSnapshotCodec.decode(bytes)
-        if (snapshot == null || snapshot.baseUrl != store.baseUrl) {
+        if (snapshot == null) {
+            offlineCommitter.wipe { clearOfflineSnapshotOnlyLocked() }
+            return null
+        }
+        if (snapshot.baseUrl != store.baseUrl) {
             offlineCommitter.wipe { clearOfflineStorageOnly() }
             return null
         }
@@ -496,6 +498,71 @@ class VaultRepository(
         offlineStore.dir.listFiles()?.count { it.name.startsWith(OfflineSnapshotStore.TEMP_PREFIX) } ?: 0
     } catch (_: Exception) {
         1
+    }
+
+    /**
+     * 仅清除离线快照文件、临时文件、包密钥别名与快照元数据（保留独立硬件封装 VaultKey）；
+     * 调用方须持有 offlineCommitter 互斥。
+     */
+    private fun clearOfflineSnapshotOnlyLocked(): OfflineCleanupResult {
+        var snapshotOk = false
+        var temps = pendingTempFiles()
+        for (round in 0 until 2) {
+            if (!snapshotOk) {
+                snapshotOk = try {
+                    offlineStore.delete()
+                } catch (_: Exception) {
+                    false
+                } && !offlineStore.exists()
+            }
+            try {
+                if (pendingTempFiles() > 0) offlineStore.cleanupTempFiles()
+            } catch (_: Exception) {
+                // 下一轮/最终 pendingTempFiles 校验会如实反映残留。
+            }
+            temps = pendingTempFiles()
+            if (snapshotOk && temps == 0) break
+        }
+        snapshotOk = snapshotOk && !offlineStore.exists()
+        temps = pendingTempFiles()
+
+        var packageKeyGone = false
+        for (round in 0 until 2) {
+            if (!packageKeyGone) {
+                packageKeyGone = try {
+                    snapshotCipher.deleteKey()
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            if (packageKeyGone) break
+        }
+
+        var secureCleared = false
+        for (round in 0 until 2) {
+            if (!secureCleared) {
+                val committed = try {
+                    store.clearOfflineSnapshotMetadata()
+                } catch (_: Exception) {
+                    false
+                }
+                val verified = try {
+                    !store.offlineModeEnabled && store.offlineLastSyncAt == 0L
+                } catch (_: Exception) {
+                    false
+                }
+                secureCleared = committed && verified
+            }
+            if (secureCleared) break
+        }
+
+        return OfflineCleanupResult(
+            snapshotDeleted = snapshotOk && !offlineStore.exists(),
+            tempFilesCleared = temps == 0,
+            hardwareAliasDeleted = true,
+            packageKeyDeleted = packageKeyGone,
+            secureStoreCleared = secureCleared,
+        )
     }
 
     /**
@@ -554,7 +621,7 @@ class VaultRepository(
                     false
                 }
                 val verified = try {
-                    store.loadOfflineKeyWrap() == null && store.offlineLastSyncAt == 0L
+                    store.loadOfflineKeyWrap() == null && store.offlineLastSyncAt == 0L && !store.offlineModeEnabled
                 } catch (_: Exception) {
                     false
                 }

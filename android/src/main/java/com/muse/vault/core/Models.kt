@@ -1,5 +1,8 @@
 package com.muse.vault.core
 
+import com.muse.vault.core.offline.OfflineModePolicy
+import com.muse.vault.core.offline.OfflineUiCapabilities
+import com.muse.vault.core.offline.VaultDataMode
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -450,6 +453,8 @@ data class AppSettings(
     val biometricLock: Boolean = false,
     val blockScreenshots: Boolean = true,
     val clipboardClearSeconds: Int = 30,
+    /** 严格二选一数据源开关：false = 仅在线模式（无本地离线包）；true = 仅离线只读模式（零云端拉取）。 */
+    val offlineMode: Boolean = false,
 )
 
 data class RevealedSecret(
@@ -524,11 +529,12 @@ data class VaultUiState(
     val zkError: String? = null,
     /** /api/zk/status 查询失败提示；此时 zkMode 仍为 Unknown，界面提供重试。 */
     val zkStatusError: String? = null,
-    /** 当前为离线只读数据源（冷启动无网或联网刷新网络失败后进入）。 */
+    /** 当前为严格二选一的离线只读数据源（仅由离线模式开关显式开启，与在线模式互斥）。 */
     val offlineMode: Boolean = false,
+    /** 与 [offlineMode] 严格一致：仅离线模式保留本地加密快照，在线模式绝不保留离线包。 */
     val offlineEnabled: Boolean = false,
     val offlineLastSyncAt: Long = 0L,
-    /** SecureStore 中存在硬件封装的 VaultKey（可用于重新解锁/离线生物解锁）。 */
+    /** SecureStore 中存在硬件封装的 VaultKey（独立于在线/离线模式，两种模式下均可快捷生物解锁）。 */
     val offlineHardwareWrap: Boolean = false,
     /**
      * 一次性自动硬件封装引导令牌（等于本次解锁代际），仅 Active 下用用户密钥在线解锁成功、
@@ -546,6 +552,17 @@ data class VaultUiState(
 ) {
     /** 离线只读：任何写操作都必须在 ViewModel 层拒绝，UI 同时禁用入口。 */
     val readOnly: Boolean get() = offlineMode
+
+    /** 当前严格二选一的数据源模式。 */
+    val dataMode: VaultDataMode get() = OfflineModePolicy.dataMode(offlineMode)
+
+    /** 面向所有 UI 控件的统一能力矩阵，随模式与解锁态即时变化。 */
+    val capabilities: OfflineUiCapabilities
+        get() = OfflineModePolicy.capabilitiesFor(
+            zkMode = zkMode,
+            zkUnlocked = zkUnlocked,
+            offlineMode = offlineMode,
+        )
 }
 
 sealed interface UiEvent {

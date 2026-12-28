@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,10 +72,19 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
     var renameValue by remember { mutableStateOf("") }
     var deletingTag by remember { mutableStateOf<String?>(null) }
 
+    // 切入离线只读时立即退出重命名与删除确认状态。
+    LaunchedEffect(readOnly) {
+        if (readOnly) {
+            renamingTag = null
+            renameValue = ""
+            deletingTag = null
+        }
+    }
+
     val addTag: (String) -> Unit = { raw ->
         val clean = raw.trim().take(32)
         when {
-            readOnly -> error = "离线只读模式下不可修改标签；请联网同步并恢复在线后再试"
+            readOnly -> error = "离线只读模式下不可修改标签；请先在「离线模式」关闭开关切回在线模式后再试"
             clean.isEmpty() -> error = "请输入标签名称"
             clean == "未分组" || clean == "全部账号" -> error = "不能使用系统保留分组名"
             state.tags.any { it.equals(clean, ignoreCase = true) } -> error = "该标签已存在"
@@ -97,7 +107,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
         val clean = renameValue.trim().take(32)
         when {
             old == null || busy -> Unit
-            readOnly -> error = "离线只读模式下不可修改标签；请联网同步并恢复在线后再试"
+            readOnly -> error = "离线只读模式下不可修改标签；请先在「离线模式」关闭开关切回在线模式后再试"
             clean.isEmpty() -> error = "新标签名称不能为空"
             clean == "未分组" || clean == "全部账号" -> error = "不能使用系统保留分组名"
             clean.equals(old, ignoreCase = true) -> {
@@ -155,7 +165,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
             Spacer(Modifier.height(16.dp))
 
             if (readOnly) {
-                NoticeBox(text = "离线只读模式：标签的新增、重命名与删除已禁用，请联网同步并恢复在线后再操作。", danger = false)
+                NoticeBox(text = "离线只读模式：标签的新增、重命名与删除已禁用，请在「离线模式」关闭开关切回在线模式后再操作。", danger = false)
                 Spacer(Modifier.height(12.dp))
             }
             if (error != null) {
@@ -286,7 +296,11 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                 },
                                 enabled = !busy && !readOnly,
                             ) {
-                                Icon(Icons.Outlined.Edit, contentDescription = "重命名 $tag", tint = colors.textSecondary)
+                                Icon(
+                                    Icons.Outlined.Edit,
+                                    contentDescription = "重命名 $tag",
+                                    tint = if (readOnly) colors.textSecondary.copy(alpha = 0.35f) else colors.textSecondary,
+                                )
                             }
                             IconButton(
                                 onClick = {
@@ -295,7 +309,11 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                                 },
                                 enabled = !busy && !readOnly,
                             ) {
-                                Icon(Icons.Outlined.Delete, contentDescription = "删除 $tag", tint = colors.danger)
+                                Icon(
+                                    Icons.Outlined.Delete,
+                                    contentDescription = "删除 $tag",
+                                    tint = if (readOnly) colors.danger.copy(alpha = 0.35f) else colors.danger,
+                                )
                             }
                         }
                     }
@@ -318,7 +336,7 @@ fun TagManagerSheet(viewModel: VaultViewModel, onDismiss: () -> Unit) {
                         val target = deletingTag ?: return@TextButton
                         if (readOnly) {
                             deletingTag = null
-                            error = "离线只读模式下不可修改标签；请联网同步并恢复在线后再试"
+                            error = "离线只读模式下不可修改标签；请先在「离线模式」关闭开关切回在线模式后再试"
                             return@TextButton
                         }
                         busy = true

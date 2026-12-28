@@ -117,8 +117,9 @@ fun ZkGateDialog(viewModel: VaultViewModel, onOpenLogout: (() -> Unit)? = null) 
             return@start
         }
         // L-4：beginUnwrap 只加载已存在密钥，缺失/失效时返回专门失败（绝不隐式新建密钥）。
+        val unwrapBaseUrl = viewModel.offlineBaseUrl
         val startResult = try {
-            OfflineKeyWrap.beginUnwrap(viewModel.offlineBaseUrl, wrap.first, wrap.second)
+            OfflineKeyWrap.beginUnwrap(unwrapBaseUrl, wrap.first, wrap.second)
         } catch (_: Exception) {
             OfflineUnwrapStart.Failure(
                 com.muse.vault.core.offline.OfflineWrapFailureKind.CRYPTO_ERROR,
@@ -147,7 +148,12 @@ fun ZkGateDialog(viewModel: VaultViewModel, onOpenLogout: (() -> Unit)? = null) 
                     super.onAuthenticationSucceeded(result)
                     promptShowing = false
                     if (disposed.get()) return
-                    val outcome = OfflineKeyWrap.finishUnwrap(result.cryptoObject?.cipher, cipher, wrap.second)
+                    val outcome = OfflineKeyWrap.finishUnwrap(
+                        resultCipher = result.cryptoObject?.cipher,
+                        expectedCipher = cipher,
+                        baseUrl = unwrapBaseUrl,
+                        ciphertextB64 = wrap.second,
+                    )
                     when (outcome) {
                         is OfflineKeyResult.Unwrapped -> {
                             if (act.isFinishing || act.isDestroyed ||
@@ -316,7 +322,7 @@ fun ZkGateDialog(viewModel: VaultViewModel, onOpenLogout: (() -> Unit)? = null) 
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (state.offlineMode) {
                             NoticeBox(
-                                text = "离线模式（只读）。上次同步：${formatDateTime(state.offlineLastSyncAt)}。仅可搜索、查看、复制密码与本机 TOTP；新增、编辑、删除和标签修改均不可用。",
+                                text = "离线模式（只读）。上次同步：${formatDateTime(state.offlineLastSyncAt)}。仅读取本地加密快照，不可编辑或拉取云端；解锁后可在「离线模式」关闭开关切回在线模式。",
                                 danger = false,
                             )
                         } else {

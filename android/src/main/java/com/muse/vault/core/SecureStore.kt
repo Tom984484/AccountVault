@@ -294,6 +294,28 @@ class SecureStore private constructor(context: Context, fallbackOnly: Boolean) {
             0L
         }
 
+    val offlineModeEnabled: Boolean
+        @Synchronized get() = try {
+            prefs?.getBoolean(KEY_OFFLINE_MODE, false) ?: false
+        } catch (_: Exception) {
+            false
+        }
+
+    @Synchronized
+    fun setOfflineMode(enabled: Boolean): Boolean {
+        requireBackgroundThread("setOfflineMode")
+        val current = prefs ?: return false
+        val saved = try {
+            current.edit().putBoolean(KEY_OFFLINE_MODE, enabled).commit()
+        } catch (_: Exception) {
+            false
+        }
+        if (saved) {
+            _settings.value = _settings.value.copy(offlineMode = enabled)
+        }
+        return saved
+    }
+
     @Synchronized
     fun setOfflineLastSyncAt(timestampMs: Long): Boolean {
         requireBackgroundThread("setOfflineLastSyncAt")
@@ -305,20 +327,44 @@ class SecureStore private constructor(context: Context, fallbackOnly: Boolean) {
         }
     }
 
-    /** 清除离线包相关全部 SecureStore 条目（硬件封装 VaultKey、同步时间）；不触碰登录令牌。 */
+    /** 仅清除离线快照元数据（关闭离线模式并清同步时间），保留独立硬件封装 VaultKey 供在线快捷生物解锁继续使用。 */
     @Synchronized
-    fun clearOfflineArtifacts(): Boolean {
-        requireBackgroundThread("clearOfflineArtifacts")
+    fun clearOfflineSnapshotMetadata(): Boolean {
+        requireBackgroundThread("clearOfflineSnapshotMetadata")
         val current = prefs ?: return false
-        return try {
+        val saved = try {
             current.edit()
-                .remove(KEY_OFFLINE_WRAP_IV)
-                .remove(KEY_OFFLINE_WRAP_CT)
+                .putBoolean(KEY_OFFLINE_MODE, false)
                 .remove(KEY_OFFLINE_LAST_SYNC)
                 .commit()
         } catch (_: Exception) {
             false
         }
+        if (saved) {
+            _settings.value = _settings.value.copy(offlineMode = false)
+        }
+        return saved
+    }
+
+    /** 清除离线包相关全部 SecureStore 条目（硬件封装 VaultKey、离线模式开关、同步时间）；不触碰登录令牌。 */
+    @Synchronized
+    fun clearOfflineArtifacts(): Boolean {
+        requireBackgroundThread("clearOfflineArtifacts")
+        val current = prefs ?: return false
+        val saved = try {
+            current.edit()
+                .remove(KEY_OFFLINE_WRAP_IV)
+                .remove(KEY_OFFLINE_WRAP_CT)
+                .remove(KEY_OFFLINE_LAST_SYNC)
+                .remove(KEY_OFFLINE_MODE)
+                .commit()
+        } catch (_: Exception) {
+            false
+        }
+        if (saved) {
+            _settings.value = _settings.value.copy(offlineMode = false)
+        }
+        return saved
     }
 
     @Synchronized
@@ -364,6 +410,7 @@ class SecureStore private constructor(context: Context, fallbackOnly: Boolean) {
             biometricLock = current.getBoolean(KEY_BIOMETRIC_LOCK, false),
             blockScreenshots = current.getBoolean(KEY_BLOCK_SCREENSHOTS, true),
             clipboardClearSeconds = if (clipboard in ALLOWED_CLIPBOARD_SECONDS) clipboard else 30,
+            offlineMode = current.getBoolean(KEY_OFFLINE_MODE, false),
         )
     }
 
@@ -385,6 +432,7 @@ class SecureStore private constructor(context: Context, fallbackOnly: Boolean) {
         private const val KEY_OFFLINE_WRAP_IV = "offline_keywrap_iv"
         private const val KEY_OFFLINE_WRAP_CT = "offline_keywrap_ciphertext"
         private const val KEY_OFFLINE_LAST_SYNC = "offline_last_sync_at"
+        private const val KEY_OFFLINE_MODE = "offline_mode_enabled"
         val ALLOWED_CLIPBOARD_SECONDS = setOf(0, 15, 30, 60)
 
         /**

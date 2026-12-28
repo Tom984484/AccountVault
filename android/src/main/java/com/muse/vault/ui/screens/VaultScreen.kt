@@ -163,8 +163,22 @@ fun VaultScreen(viewModel: VaultViewModel) {
     var showWebQrScanner by remember { mutableStateOf(false) }
     var showOffline by remember { mutableStateOf(false) }
     val vaultLocked = state.zkMode == ZkModeUi.Active && !state.zkUnlocked
-    val legacyOrUnlocked = state.zkMode == ZkModeUi.Legacy || (state.zkMode == ZkModeUi.Active && state.zkUnlocked)
-    val canEdit = legacyOrUnlocked && !state.readOnly
+    val capabilities = state.capabilities
+    val canEdit = capabilities.canEditAccounts
+
+    // 离线模式切换即时通知所有弹层与交互状态：进入离线只读后立刻关闭编辑、备份、导入导出、扫码及菜单。
+    LaunchedEffect(state.readOnly) {
+        if (state.readOnly) {
+            menuExpanded = false
+            showEditor = false
+            editingAccount = null
+            returnToDetailAfterEdit = false
+            showBackup = false
+            showTextTransfer = false
+            showWebQrScanner = false
+            pendingWebLogin = null
+        }
+    }
 
     // R-M6：文件已安全暂存在 ViewModel 的 importAuthorizer；等 v3 重新解锁后再重开对应 Sheet 并恢复。
     // 这里只消费非敏感的 kind/token/targetTag 通知，文本始终不进入 Compose remember，直到 Sheet 解锁后主动取走。
@@ -333,9 +347,13 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                         secondaryStyle = MaterialTheme.typography.labelSmall,
                                     )
                                     Text(
-                                        text = "${state.group.title()} · $headerCount",
+                                        text = if (state.offlineMode) {
+                                            "${state.group.title()} · $headerCount · 离线只读"
+                                        } else {
+                                            "${state.group.title()} · $headerCount"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = colors.accent,
+                                        color = if (state.offlineMode) colors.warning else colors.accent,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -425,12 +443,18 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                             HorizontalDivider(color = colors.border)
                                         }
                                         DropdownMenuItem(
-                                            text = { Text("刷新") },
+                                            text = {
+                                                Text(
+                                                    text = if (state.offlineMode) "刷新（离线不可用）" else "刷新",
+                                                    color = if (state.offlineMode) colors.textSecondary.copy(alpha = 0.5f) else colors.textPrimary,
+                                                )
+                                            },
+                                            enabled = capabilities.canRefreshFromCloud && !state.refreshing,
                                             leadingIcon = {
                                                 Icon(
                                                     Icons.Outlined.Refresh,
                                                     contentDescription = null,
-                                                    tint = colors.textSecondary,
+                                                    tint = if (state.offlineMode) colors.textSecondary.copy(alpha = 0.4f) else colors.textSecondary,
                                                     modifier = Modifier.size(18.dp),
                                                 )
                                             },
@@ -442,18 +466,26 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                         if (state.group is GroupFilter.Tag || state.group is GroupFilter.Untagged) {
                                             HorizontalDivider(color = colors.border)
                                             DropdownMenuItem(
-                                                text = { Text("导入与导出") },
+                                                text = {
+                                                    Text(
+                                                        text = if (state.readOnly) "导入与导出（离线不可用）" else "导入与导出",
+                                                        color = if (state.readOnly) colors.textSecondary.copy(alpha = 0.5f) else colors.textPrimary,
+                                                    )
+                                                },
+                                                enabled = capabilities.canImportOrExportText,
                                                 leadingIcon = {
                                                     Icon(
                                                         Icons.Outlined.SwapVert,
                                                         contentDescription = null,
-                                                        tint = colors.textSecondary,
+                                                        tint = if (state.readOnly) colors.textSecondary.copy(alpha = 0.4f) else colors.textSecondary,
                                                         modifier = Modifier.size(18.dp),
                                                     )
                                                 },
                                                 onClick = {
                                                     menuExpanded = false
-                                                    showTextTransfer = true
+                                                    if (capabilities.canImportOrExportText) {
+                                                        showTextTransfer = true
+                                                    }
                                                 },
                                             )
                                         }
@@ -479,7 +511,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
                         )
                     }
                     if (state.offlineMode) {
-                        // 离线只读：顶部常驻提示 + 上次同步时间 + 手动同步入口（唯一会尝试联网的显式动作）。
+                        // 离线只读：顶部常驻提示 + 上次同步时间 + 跳转「离线模式」单一开关。
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -500,15 +532,15 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                         fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = "上次同步：${formatDateTime(state.offlineLastSyncAt)} · 仅可查看与复制",
+                                        text = "上次同步：${formatDateTime(state.offlineLastSyncAt)} · 本地快照只读",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.accent,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                TextButton(onClick = { viewModel.refresh() }, enabled = !state.refreshing) {
-                                    Text(if (state.refreshing) "同步中…" else "刷新/同步", color = colors.accent)
+                                TextButton(onClick = { showOffline = true }, enabled = !state.offlineBusy) {
+                                    Text(if (state.offlineBusy) "切换中…" else "离线设置", color = colors.accent)
                                 }
                             }
                         }
@@ -679,17 +711,17 @@ fun VaultScreen(viewModel: VaultViewModel) {
     if (showSecurity) {
         SecuritySheet(viewModel = viewModel, onDismiss = { showSecurity = false })
     }
-    if (showBackup && canEdit) {
+    if (showBackup && capabilities.canBackupOrRestore) {
         BackupSheet(viewModel = viewModel, onDismiss = { showBackup = false })
     }
-    if (showTextTransfer && canEdit && (state.group is GroupFilter.Tag || state.group is GroupFilter.Untagged)) {
+    if (showTextTransfer && capabilities.canImportOrExportText && (state.group is GroupFilter.Tag || state.group is GroupFilter.Untagged)) {
         TextTransferSheet(viewModel = viewModel, group = state.group, onDismiss = { showTextTransfer = false })
     }
     if (showOffline) {
         OfflineModeSheet(viewModel = viewModel, onDismiss = { showOffline = false })
     }
 
-    pendingWebLogin?.let { approval ->
+    pendingWebLogin?.takeIf { capabilities.canScanWebLogin }?.let { approval ->
         WebLoginApprovalDialog(
             approval = approval,
             viewModel = viewModel,
@@ -701,7 +733,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
         )
     }
 
-    if (showWebQrScanner) {
+    if (showWebQrScanner && capabilities.canScanWebLogin) {
         QrScannerDialog(
             title = "扫一扫登录网页",
             onDecoded = { raw ->
