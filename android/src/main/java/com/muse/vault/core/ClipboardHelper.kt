@@ -91,12 +91,16 @@ class ClipboardHelper(context: Context) {
     fun clearIfOwned() {
         synchronized(lock) {
             cancelPendingLocked()
-            val expected = lastCopiedDigest
+            val expected = lastCopiedDigest?.copyOf()
             resetOwnershipLocked()
             if (expected == null) return
-            when (classifyClip(expected)) {
-                ClipOwnership.Owned, ClipOwnership.Unreadable -> runCatching { clearClipboard() }
-                ClipOwnership.Different -> Unit
+            try {
+                when (classifyClip(expected)) {
+                    ClipOwnership.Owned, ClipOwnership.Unreadable -> runCatching { clearClipboard() }
+                    ClipOwnership.Different -> Unit
+                }
+            } finally {
+                expected.fill(0)
             }
         }
     }

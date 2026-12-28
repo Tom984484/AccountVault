@@ -9,15 +9,26 @@ import com.muse.vault.core.RefreshRequest
 import com.muse.vault.core.SessionCredentialPolicy
 import com.muse.vault.core.SessionOrigin
 import com.muse.vault.core.SessionTag
+import com.muse.vault.core.VaultApi
+import com.muse.vault.core.ZkRecordWriteRequest
+import com.muse.vault.core.createVaultCallFactory
+import com.muse.vault.core.isBlindWriteRequest
 import com.muse.vault.core.parseHttpException
 import kotlinx.coroutines.runBlocking
+import okhttp3.Authenticator
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import java.io.BufferedInputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -214,5 +225,113 @@ class SessionSecurityTest {
         assertTrue(SessionCredentialPolicy.isCurrentTag(attached, SessionOrigin.requestOrigin(req.url), a, 7L))
         assertFalse(SessionCredentialPolicy.isCurrentTag(attached, SessionOrigin.requestOrigin(req.url), a, 8L))
         assertFalse(SessionCredentialPolicy.isCurrentTag(attached, SessionOrigin.requestOrigin(req.url), b, 7L))
+    }
+
+    @Test
+    fun blindWriteRoutesToNoRetryClientAndRetriesAfter401Refresh() {
+        val jsonBody = "{}".toRequestBody("application/json".toMediaType())
+        val getReq = Request.Builder().url("$a/api/zk/records").get().build()
+        val postReq = Request.Builder().url("$a/api/zk/records").post(jsonBody).build()
+        val putRecordReq = Request.Builder().url("$a/api/zk/records/11111111-1111-4111-8111-111111111111").put(jsonBody).build()
+        val putTagsReq = Request.Builder().url("$a/api/zk/tags").put(jsonBody).build()
+        val deleteReq = Request.Builder().url("$a/api/zk/records/11111111-1111-4111-8111-111111111111?version=1").delete().build()
+        assertFalse(isBlindWriteRequest(getReq))
+        assertTrue(isBlindWriteRequest(postReq))
+        assertTrue(isBlindWriteRequest(putRecordReq))
+        assertTrue(isBlindWriteRequest(putTagsReq))
+        assertTrue(isBlindWriteRequest(deleteReq))
+
+        val seenAuthHeaders = ArrayList<String?>()
+        val seenBodies = ArrayList<String>()
+        val server = ServerSocket(0, 10, InetAddress.getLoopbackAddress())
+        val serverThread = thread(isDaemon = true) {
+            server.use { srv ->
+                repeat(2) { step ->
+                    srv.accept().use { socket ->
+                        val input = BufferedInputStream(socket.getInputStream())
+                        val headerBuf = StringBuilder()
+                        while (true) {
+                            val b = input.read()
+                            if (b < 0) break
+                            headerBuf.append(b.toChar())
+                            val len = headerBuf.length
+                            if (len >= 4 && headerBuf.substring(len - 4) == "\r\n\r\n") break
+                        }
+                        val headerLines = headerBuf.toString().split("\r\n")
+                        var authHeader: String? = null
+                        var contentLength = 0
+                        for (line in headerLines.drop(1)) {
+                            val idx = line.indexOf(':')
+                            if (idx <= 0) continue
+                            val name = line.substring(0, idx).trim()
+                            val value = line.substring(idx + 1).trim()
+                            if (name.equals("Authorization", ignoreCase = true)) authHeader = value
+                            if (name.equals("Content-Length", ignoreCase = true)) contentLength = value.toIntOrNull() ?: 0
+                        }
+                        val bodyBytes = ByteArray(contentLength)
+                        var readTotal = 0
+                        while (readTotal < contentLength) {
+                            val n = input.read(bodyBytes, readTotal, contentLength - readTotal)
+                            if (n <= 0) break
+                            readTotal += n
+                        }
+                        synchronized(seenAuthHeaders) {
+                            seenAuthHeaders.add(authHeader)
+                            seenBodies.add(String(bodyBytes, Charsets.UTF_8))
+                        }
+                        val (statusLine, respBody) = if (step == 0) {
+                            "HTTP/1.1 401 Unauthorized" to """{"error":"token expired","code":"invalid_token"}"""
+                        } else {
+                            "HTTP/1.1 201 Created" to """{"ok":true,"record":{"id":"11111111-1111-4111-8111-111111111111","version":1,"createdAt":100,"updatedAt":100}}"""
+                        }
+                        val payload = respBody.toByteArray(Charsets.UTF_8)
+                        val rawResp = "$statusLine\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${payload.size}\r\n\r\n"
+                        socket.getOutputStream().write(rawResp.toByteArray(Charsets.US_ASCII))
+                        socket.getOutputStream().write(payload)
+                        socket.getOutputStream().flush()
+                    }
+                }
+            }
+        }
+
+        val authCount = AtomicInteger(0)
+        val readClient = OkHttpClient.Builder()
+            .retryOnConnectionFailure(true)
+            .addInterceptor { chain ->
+                val req = chain.request().newBuilder().header("Authorization", "Bearer expired-token").build()
+                chain.proceed(req)
+            }
+            .authenticator(
+                Authenticator { _, response ->
+                    authCount.incrementAndGet()
+                    response.request.newBuilder().header("Authorization", "Bearer fresh-token").build()
+                },
+            )
+            .build()
+        val blindWriteClient = readClient.newBuilder()
+            .retryOnConnectionFailure(false)
+            .build()
+        assertFalse(blindWriteClient.retryOnConnectionFailure)
+        assertTrue(readClient.retryOnConnectionFailure)
+
+        val api = Retrofit.Builder()
+            .baseUrl("http://127.0.0.1:${server.localPort}/")
+            .callFactory(createVaultCallFactory(readClient, blindWriteClient))
+            .addConverterFactory(AppJson.asConverterFactory("application/json".toMediaType()))
+            .build()
+            .create(VaultApi::class.java)
+
+        val resp = runBlocking {
+            api.createZkRecord(ZkRecordWriteRequest("11111111-1111-4111-8111-111111111111", "v3.aaaa.bbbb"))
+        }
+        serverThread.join(5_000)
+
+        assertTrue(resp.ok)
+        assertEquals(1, resp.record.version)
+        assertEquals(1, authCount.get())
+        assertEquals(listOf("Bearer expired-token", "Bearer fresh-token"), seenAuthHeaders)
+        assertEquals(2, seenBodies.size)
+        assertEquals(seenBodies[0], seenBodies[1])
+        assertTrue(seenBodies[1].contains("v3.aaaa.bbbb"))
     }
 }

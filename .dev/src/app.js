@@ -1148,7 +1148,7 @@ async function completeLogin(res) {
     status = await apiFetch('/api/zk/status');
   } catch (err) {
     if (!state.serviceDown && state.authenticated) {
-      await lockVault('无法确认保险箱加密状态：' + (err.message || '请稍后重试'), { logoutMode: 'skip' });
+      await lockVault('无法确认保险箱加密状态：' + (err.message || '请稍后重试'));
     }
     return false;
   }
@@ -3963,7 +3963,16 @@ async function pollQrLoginOnce() {
       body: JSON.stringify({ qr_token: q.qrToken, poll_secret: q.pollSecret }),
       skipAuthRedirect: true,
     });
-    if (!q.active || q.seq !== seq) return;
+    if (!q.active || q.seq !== seq) {
+      // 在途轮询期间用户已离开或刷新二维码，但服务端已签发会话 Cookie：立即尽力撤销该会话。
+      if (res && res.status === 'consumed' && res.csrfToken) {
+        fetch('/api/logout', {
+          method: 'POST',
+          headers: { 'X-CSRF-Token': res.csrfToken },
+        }).catch(() => {});
+      }
+      return;
+    }
     if (res.status === 'consumed' && res.csrfToken) {
       await completeQrLogin(q, seq, res);
       return;
@@ -3980,7 +3989,16 @@ async function pollQrLoginOnce() {
       $('loginQrStatus').textContent = '请用已登录的 AccountVault App 扫描二维码';
     }
   } catch (err) {
-    if (!q.active || q.seq !== seq) return;
+    if (!q.active || q.seq !== seq) {
+      // 在途轮询期间用户已离开或刷新二维码，但服务端已签发会话 Cookie：立即尽力撤销该会话。
+      if (res && res.status === 'consumed' && res.csrfToken) {
+        fetch('/api/logout', {
+          method: 'POST',
+          headers: { 'X-CSRF-Token': res.csrfToken },
+        }).catch(() => {});
+      }
+      return;
+    }
     const msg = err.message || '轮询失败';
     if (/无法连接|网络|加载失败|Failed to fetch|NetworkError|network/i.test(msg)) {
       $('loginQrStatus').textContent = '网络波动，正在重试…';
@@ -4129,6 +4147,7 @@ $('refreshSessionsBtn').addEventListener('click', loadSessionsList);
 /* ---------- 备份 ---------- */
 $('backupModalBtn').addEventListener('click', () => {
   $('backupError').classList.add('hidden');
+  applyZkV3UiHints();
   $('backupAdminPassword').value = '';
   $('backupFileInput').value = '';
   openModal('backupModal', $('backupAdminPassword'));
@@ -4451,6 +4470,15 @@ function applyZkV3UiHints() {
   const pwd = $('backupAdminPassword');
   pwd.placeholder = active ? '输入备份口令（独立于管理员密码与用户密钥）' : '输入管理员密码确认身份';
   pwd.setAttribute('aria-label', active ? '备份口令' : '管理员密码');
+  // v3 模式下备份口令与管理员密码完全独立：切换字段语义并禁用隐藏 admin 用户名，避免密码管理器自动填入管理员密码。
+  pwd.setAttribute('autocomplete', active ? 'new-password' : 'current-password');
+  pwd.name = active ? 'backup-passphrase' : 'admin-password';
+  for (const id of ['backupExportUsername', 'backupRestoreUsername']) {
+    const userNode = $(id);
+    if (!userNode) continue;
+    userNode.disabled = active;
+    userNode.value = active ? '' : 'admin';
+  }
   $('backupExportHint').textContent = active
     ? 'v3 备份使用你在此单独输入的「备份口令」在浏览器本地加密（PBKDF2 600000 次 + HKDF + AES-256-GCM），包含全部账号与标签。备份口令不上传，也不是管理员密码或用户密钥，请单独妥善保管。'
     : '备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时优先使用当前 ENCRYPTION_KEY；若备份由旧密钥加密，且服务端在密钥轮换期间仍配置对应的 ENCRYPTION_KEY_OLD，可恢复并自动改用当前主密钥重新保存。导入完成前须保留匹配的旧密钥。';
@@ -5263,34 +5291,35 @@ async function zkRestoreBackupRecords(normalized, mode) {
     imported: 0, skipped: 0, overwritten: 0, conflicts: 0, failed: 0, errors: [], tagsError: '',
     tagsWarning: '', capacityWarning: '', droppedTags: [], recordTagsTruncated: [], pendingCreates: 0, recoveredCreates: 0, requestedTagCount: 0,
   };
-  const findMatch = (rec) => {
-    if (rec.sourceId) {
-      const byId = state.accounts.find((a) => a.id === rec.sourceId);
-      if (byId) return byId;
-    }
-    const key = AVZK.getAccountEmailKey(rec.data.account, rec.data.email);
-    if (!key) return null;
-    const matches = state.accounts.filter((a) => a.id && AVZK.getAccountEmailKey(a.account || '', a.email || '') === key);
-    matches.sort((a, b) => (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0));
-    return matches[0] || null;
-  };
+  // 仅基于恢复前已有记录的 ID 快照判定冲突，不按邮箱跨服务回退，也不把同批新创建的记录纳入后续匹配。
+  const existingById = new Map();
+  for (const item of state.accounts) {
+    if (item && item.id) existingById.set(item.id, item);
+  }
+  const reservedCreateIds = new Set(existingById.keys());
   for (const rec of normalized.records) {
     zkRequireContext(ctx);
     const label = rec.data.account || rec.data.email || rec.sourceId || '未命名账号';
     try {
-      const existing = findMatch(rec);
+      const existing = rec.sourceId ? (existingById.get(rec.sourceId) || null) : null;
       if (existing && mode === 'skip') { out.skipped++; continue; }
       const now = zkNowMs();
       if (existing && mode === 'overwrite') {
         const data = { ...rec.data, updated_at: now };
         const saved = await zkUpdateAccountRecord(existing.id, existing.version || 1, data, ctx);
         if (!zkReplaceLocalAccount(existing.id, data, saved.version, ctx)) throw zkStaleError();
+        existingById.set(existing.id, { ...existing, version: saved.version });
         out.overwritten++;
         continue;
       }
-      // 新建：无冲突；merge-new 一律新建；overwrite 未匹配到现有行也新建。全部生成新的 v3 ID（源 id 仅作匹配参考）。
+      // 新建：无冲突时尽量保留源 ID 以保证重复恢复幂等；merge-new 或 ID 已被占用时生成新 UUID。
+      let preferredId;
+      if (mode !== 'merge-new' && rec.sourceId && !reservedCreateIds.has(rec.sourceId)) {
+        preferredId = rec.sourceId;
+        reservedCreateIds.add(preferredId);
+      }
       const data = existing ? { ...rec.data, updated_at: now } : { ...rec.data };
-      const created = await zkCreateAccountRecord(data, undefined, ctx);
+      const created = await zkCreateAccountRecord(data, preferredId, ctx);
       if (created.status === 'pending') {
         // Finding B：备份恢复创建结果不确定 → 待确认（不报写入失败、不自动重试/换 UUID、不谎称未写入）。
         out.pendingCreates++;
@@ -5379,7 +5408,7 @@ async function completeQrLogin(q, seq, res) {
     status = await apiFetch('/api/zk/status');
   } catch (err) {
     if (!state.serviceDown && state.authenticated) {
-      await lockVault('扫码登录后无法确认保险箱加密状态，请重新扫码：' + (err.message || ''), { logoutMode: 'skip' });
+      await lockVault('扫码登录后无法确认保险箱加密状态，请重新扫码：' + (err.message || ''));
     }
     return;
   }
@@ -5387,7 +5416,7 @@ async function completeQrLogin(q, seq, res) {
   applyZkStatus(status);
   if (!zkIsActive()) {
     if (serverSaidZk) {
-      await lockVault('扫码响应与服务端加密状态不一致，请刷新页面后重新扫码', { logoutMode: 'skip' });
+      await lockVault('扫码响应与服务端加密状态不一致，请刷新页面后重新扫码');
       return;
     }
     state.zk.vaultKey = null;
@@ -5411,7 +5440,7 @@ async function completeQrLogin(q, seq, res) {
   } catch (err) {
     if (rawVaultKey) AVZK.wipe(rawVaultKey);
     if (state.authenticated) {
-      await lockVault('零知识扫码登录失败：' + (err.message || '密钥解封失败') + '。请重新扫码', { logoutMode: 'skip' });
+      await lockVault('零知识扫码登录失败：' + (err.message || '密钥解封失败') + '。请重新扫码');
     }
     return;
   } finally {
@@ -5426,14 +5455,14 @@ async function completeQrLogin(q, seq, res) {
   } catch (err) {
     if (!state.serviceDown && state.authenticated && !zkIsActive()) return;
     if (!state.serviceDown && state.authenticated) {
-      await lockVault('零知识扫码登录失败：无法读取并校验保险箱数据（' + (err.message || '') + '），请重新扫码', { logoutMode: 'skip' });
+      await lockVault('零知识扫码登录失败：无法读取并校验保险箱数据（' + (err.message || '') + '），请重新扫码');
     }
     return;
   }
   if (!snap) return;
   const decryptedCount = snap.accounts.length - snap.failCount;
   if ((snap.accounts.length > 0 && decryptedCount === 0) || (snap.accounts.length === 0 && snap.tagsBroken)) {
-    await lockVault('零知识扫码登录失败：收到的密钥无法解开保险箱数据，密钥校验未通过。请重新扫码', { logoutMode: 'skip' });
+    await lockVault('零知识扫码登录失败：收到的密钥无法解开保险箱数据，密钥校验未通过。请重新扫码');
     return;
   }
   state.zk.vaultKey = vaultKey;

@@ -36,6 +36,7 @@ class OfflineSnapshotCommitter(
         valid: () -> Boolean,
         prepareCipher: (() -> Unit)? = null,
         writeMetadata: () -> Unit,
+        rollbackOnMetadataFailure: Boolean = false,
     ): Boolean {
         if (epoch.get() != expectedEpoch || !valid() || (requireExisting && !store.exists())) {
             plaintext.fill(0)
@@ -68,7 +69,11 @@ class OfflineSnapshotCommitter(
             try {
                 writeMetadata()
             } catch (_: Exception) {
-                // 快照已成功原子替换；元数据失败不回滚已写入的新密文，由下一次同步刷新时间戳。
+                if (rollbackOnMetadataFailure) {
+                    runCatching { store.delete() }
+                    return@synchronized false
+                }
+                // 快照已成功原子替换；仅时间戳更新失败不回滚已写入的新密文，由下一次同步刷新时间戳。
             }
             true
         }

@@ -1594,22 +1594,33 @@ async function reserveLoginAttempt(env, request, nowMs = Date.now()) {
       w = Number(cur.w) || nowMs;
       l = Number(cur.l) || 0;
       lv = Number(cur.lv) || 0;
-      if (nowMs - w >= RATE_WINDOW_MS) { n = 0; w = nowMs; l = 0; lv = 0; }
+      // 先判断活跃锁定期，防止跨过计数窗口边界时提前清空尚未结束的退避锁定
+      if (l > nowMs) {
+        result.blocked = true;
+        result.retryAfterSeconds = Math.max(1, Math.ceil((l - nowMs) / 1000));
+        return null; // 锁定期内：只读不写
+      }
+      if (l > 0) {
+        // 锁定刚到期：若距锁结束已静默满一整个窗口则重置退避等级，否则保留 lv 开启下一轮
+        if (nowMs - l >= RATE_WINDOW_MS) {
+          n = 0; w = nowMs; l = 0; lv = 0;
+        } else {
+          n = 0; w = nowMs; l = 0;
+        }
+      } else if (nowMs - w >= RATE_WINDOW_MS) {
+        n = 0; w = nowMs; l = 0; lv = 0;
+      }
     }
-    if (l > nowMs) {
-      result.blocked = true;
-      result.retryAfterSeconds = Math.max(1, Math.ceil((l - nowMs) / 1000));
-      return null; // 锁定期内：只读不写
-    }
-    if (l > 0) { n = 0; l = 0; } // 锁刚到期：新一轮名额
     n += 1;
     if (n > IP_FAIL_THRESHOLD) {
       lv += 1;
-      l = nowMs + lockSecondsForLevel(lv) * 1000;
+      const lockSec = lockSecondsForLevel(lv);
+      l = nowMs + lockSec * 1000;
       result.blocked = true;
-      result.retryAfterSeconds = lockSecondsForLevel(lv);
+      result.retryAfterSeconds = lockSec;
     }
-    return { n, w, l, lv, exp: Math.max(w + RATE_WINDOW_MS, l) };
+    const exp = l > 0 ? Math.max(w + RATE_WINDOW_MS, l + RATE_WINDOW_MS) : w + RATE_WINDOW_MS;
+    return { n, w, l, lv, exp };
   });
   // H-1：CAS 重试耗尽（mutation.ok === false）时绝不能放行——按 fail-closed 直接拒绝并给出保底等待时长。
   if (!mutation.ok) {
@@ -1639,8 +1650,11 @@ async function recordLoginFailure(env, request, nowMs = Date.now()) {
     if (n >= IP_FAIL_THRESHOLD) {
       const lv = (Number(st.lv) || 0) + 1;
       const lockSec = lockSecondsForLevel(lv);
+      const lockUntil = nowMs + lockSec * 1000;
+      const w = Number(st.w) || nowMs;
       retryAfterSeconds = lockSec;
-      return { ...st, lv, l: nowMs + lockSec * 1000, exp: nowMs + lockSec * 1000 };
+      // 保留退避等级至锁定结束后满一个静默窗口，避免定期清理提前删除并重置 lv
+      return { ...st, lv, l: lockUntil, exp: Math.max(w + RATE_WINDOW_MS, lockUntil + RATE_WINDOW_MS) };
     }
     return null; // 还没到阈值：名额已在进入登录时原子预占过，这里不用再写
   });
@@ -1702,8 +1716,14 @@ function getReauthPrincipalKey(mobileAuth, session) {
   return principal ? `reauth-principal:${principal}` : '';
 }
 
+function getReauthIpKey(request, env) {
+  return `reauth-ip:${getClientIp(request, env)}`;
+}
+
 // 仅按会话/设备计数的宽松兜底：同一 principal 从多个 IP 轮换时也不能无限猜密码。
 const REAUTH_PRINCIPAL_FAIL_THRESHOLD = 30;
+// 仅按客户端 IP 计数的跨会话/跨设备兜底：防止单 IP 通过新铸造设备或会话放大二次验密尝试次数。
+const REAUTH_IP_FAIL_THRESHOLD = 15;
 
 async function reserveReauthAttempt(env, scopeKey, nowMs = Date.now(), threshold = REAUTH_FAIL_THRESHOLD) {
   const id = await keyedIndexId(env, 'limit', scopeKey);
@@ -1718,14 +1738,21 @@ async function reserveReauthAttempt(env, scopeKey, nowMs = Date.now(), threshold
       w = Number(cur.w) || nowMs;
       l = Number(cur.l) || 0;
       lv = Number(cur.lv) || 0;
-      if (nowMs - w >= RATE_WINDOW_MS) { n = 0; w = nowMs; l = 0; lv = 0; }
+      if (l > nowMs) {
+        result.blocked = true;
+        result.retryAfterSeconds = Math.max(1, Math.ceil((l - nowMs) / 1000));
+        return null;
+      }
+      if (l > 0) {
+        if (nowMs - l >= RATE_WINDOW_MS) {
+          n = 0; w = nowMs; l = 0; lv = 0;
+        } else {
+          n = 0; w = nowMs; l = 0;
+        }
+      } else if (nowMs - w >= RATE_WINDOW_MS) {
+        n = 0; w = nowMs; l = 0; lv = 0;
+      }
     }
-    if (l > nowMs) {
-      result.blocked = true;
-      result.retryAfterSeconds = Math.max(1, Math.ceil((l - nowMs) / 1000));
-      return null;
-    }
-    if (l > 0) { n = 0; l = 0; }
     n += 1;
     if (n > threshold) {
       lv += 1;
@@ -1734,7 +1761,8 @@ async function reserveReauthAttempt(env, scopeKey, nowMs = Date.now(), threshold
       result.blocked = true;
       result.retryAfterSeconds = lockSec;
     }
-    return { n, w, l, lv, exp: Math.max(w + RATE_WINDOW_MS, l) };
+    const exp = l > 0 ? Math.max(w + RATE_WINDOW_MS, l + RATE_WINDOW_MS) : w + RATE_WINDOW_MS;
+    return { n, w, l, lv, exp };
   });
   if (!mutation.ok) {
     result.blocked = true;
@@ -1757,8 +1785,10 @@ async function recordReauthFailure(env, scopeKey, nowMs = Date.now(), threshold 
     if (n >= threshold) {
       const lv = (Number(st.lv) || 0) + 1;
       const lockSec = lockSecondsForLevel(lv);
+      const lockUntil = nowMs + lockSec * 1000;
+      const w = Number(st.w) || nowMs;
       retryAfterSeconds = lockSec;
-      return { ...st, lv, l: nowMs + lockSec * 1000, exp: nowMs + lockSec * 1000 };
+      return { ...st, lv, l: lockUntil, exp: Math.max(w + RATE_WINDOW_MS, lockUntil + RATE_WINDOW_MS) };
     }
     return null;
   });
@@ -1784,10 +1814,15 @@ async function verifyAdminPasswordForReauth(request, env, session, mobileAuth, i
   }
   const scopeKey = getReauthScopeKey(request, env, session, mobileAuth);
   if (!scopeKey) return { ok: false, reason: 'rate_limited', retryAfterSeconds: FAIL_CLOSED_RETRY_AFTER_SECONDS };
+  const ipKey = getReauthIpKey(request, env);
   const principalKey = getReauthPrincipalKey(mobileAuth, session);
+  // 先校验按 IP 的跨设备/跨会话桶，再校验「主体 + IP」桶，最后校验跨 IP 主体桶：
+  // 任一前置 IP 桶锁定即直接拒绝，不再污染后续跨 IP 主体计数，也不为抛弃式设备写入新记录。
+  const ipGate = await reserveReauthAttempt(env, ipKey, nowMs, REAUTH_IP_FAIL_THRESHOLD);
+  if (ipGate.blocked) {
+    return { ok: false, reason: 'rate_limited', retryAfterSeconds: ipGate.retryAfterSeconds || 0 };
+  }
   const gate = await reserveReauthAttempt(env, scopeKey, nowMs);
-  // HF-REAUTH-ORDER：单 IP 桶一旦 locked 直接按 rate_limited 返回，不再预占/消耗 principal 全局额度，
-  // 避免 IP 已被封禁时仍污染跨 IP 计数（乃至提前锁死其他 IP 的合法用户），且绝不绕过 IP 桶。
   if (gate.blocked) {
     return { ok: false, reason: 'rate_limited', retryAfterSeconds: gate.retryAfterSeconds || 0 };
   }
@@ -1799,16 +1834,24 @@ async function verifyAdminPasswordForReauth(request, env, session, mobileAuth, i
   }
   const valid = await verifyAdminPassword(inputPassword, env);
   if (!valid) {
+    const ipFail = await recordReauthFailure(env, ipKey, nowMs, REAUTH_IP_FAIL_THRESHOLD);
     const fail = await recordReauthFailure(env, scopeKey, nowMs);
     const principalFail = principalKey
       ? await recordReauthFailure(env, principalKey, nowMs, REAUTH_PRINCIPAL_FAIL_THRESHOLD)
       : { retryAfterSeconds: 0 };
-    const retryAfterSeconds = Math.max(fail.retryAfterSeconds || 0, principalFail.retryAfterSeconds || 0);
+    const delayMs = await bumpGlobalFailure(env, nowMs);
+    if (delayMs > 0) await sleepMs(delayMs);
+    const retryAfterSeconds = Math.max(
+      ipFail.retryAfterSeconds || 0,
+      fail.retryAfterSeconds || 0,
+      principalFail.retryAfterSeconds || 0
+    );
     if (retryAfterSeconds > 0) {
       return { ok: false, reason: 'rate_limited', retryAfterSeconds };
     }
     return { ok: false, reason: 'wrong_password' };
   }
+  await clearReauthFailures(env, ipKey);
   await clearReauthFailures(env, scopeKey);
   if (principalKey) await clearReauthFailures(env, principalKey);
   return { ok: true };
@@ -2911,12 +2954,23 @@ async function purgeExpiredMobilePairCodes(env, nowMs = Date.now()) {
   }
 }
 
+const MOBILE_PAIR_CREATE_IP_LIMIT = 10; // 每 IP 每 15 分钟最多生成 10 个移动端配对码
+
 /**
  * 网页端生成绑定二维码内容：仅允许已有的 Cookie 会话 + CSRF 调用（路由层已校验）。
  * 配对码只以 keyedIndexId 作为主键、payload 只存 v2 密文，60 秒过期且兑换一次即删除。
  */
 async function handleCreateMobilePairCode(request, env, nowMs = Date.now()) {
-  // M-3：不在配对码创建热路径同步全表清理；过期码由粗粒度维护清理，兑换时对单条记录精确判定过期。
+  const createGate = await enforceLooseIpRateLimit(
+    env,
+    request,
+    'mobile-pair-create',
+    MOBILE_PAIR_CREATE_IP_LIMIT,
+    RATE_WINDOW_MS,
+    nowMs
+  );
+  if (createGate.blocked) return looseRateLimitResponse(createGate);
+  // 不在配对码创建热路径同步全表清理；过期码由粗粒度维护清理，兑换时对单条记录精确判定过期。
   const url = new URL(request.url);
   // M-2：二维码里的 server_url 只取 Worker 实际收到的 URL origin，不再因客户端可伪造的
   // X-Forwarded-Proto 而把 http 改写成 https。
@@ -3044,21 +3098,20 @@ async function reserveQrLoginCreateAttempt(env, request, nowMs = Date.now()) {
       w = Number(cur.w) || nowMs;
       l = Number(cur.l) || 0;
       lv = Number(cur.lv) || 0;
-      if (nowMs - w >= RATE_WINDOW_MS) {
-        n = 0;
-        w = nowMs;
-        l = 0;
-        lv = 0;
+      if (l > nowMs) {
+        result.blocked = true;
+        result.retryAfterSeconds = Math.max(1, Math.ceil((l - nowMs) / 1000));
+        return null;
       }
-    }
-    if (l > nowMs) {
-      result.blocked = true;
-      result.retryAfterSeconds = Math.max(1, Math.ceil((l - nowMs) / 1000));
-      return null;
-    }
-    if (l > 0) {
-      n = 0;
-      l = 0;
+      if (l > 0) {
+        if (nowMs - l >= RATE_WINDOW_MS) {
+          n = 0; w = nowMs; l = 0; lv = 0;
+        } else {
+          n = 0; w = nowMs; l = 0;
+        }
+      } else if (nowMs - w >= RATE_WINDOW_MS) {
+        n = 0; w = nowMs; l = 0; lv = 0;
+      }
     }
     n += 1;
     if (n > QR_LOGIN_CREATE_LIMIT) {
@@ -3068,7 +3121,8 @@ async function reserveQrLoginCreateAttempt(env, request, nowMs = Date.now()) {
       result.blocked = true;
       result.retryAfterSeconds = lockSec;
     }
-    return { n, w, l, lv, exp: Math.max(w + RATE_WINDOW_MS, l) };
+    const exp = l > 0 ? Math.max(w + RATE_WINDOW_MS, l + RATE_WINDOW_MS) : w + RATE_WINDOW_MS;
+    return { n, w, l, lv, exp };
   });
   if (!mutation.ok) {
     result.blocked = true;
@@ -4814,8 +4868,8 @@ async function handleBatchTextExport(request, env, session, mobileAuth, nowMs = 
       400
     );
   }
-  // L-3：所有保留/内部哨兵名称（包括大小写变体）统一在解密前拒绝，避免返回 200 空文本。
-  if (isReservedCustomTagName(filterTag)) {
+  // 允许精确的 __UNTAGGED__ 用于导出未分组账号，拒绝其他保留/内部哨兵名称及大小写变体。
+  if (filterTag !== '__UNTAGGED__' && isReservedCustomTagName(filterTag)) {
     return jsonResponse({ error: 'reserved_tag_name', code: 'reserved_tag_name' }, 400);
   }
 
@@ -5266,8 +5320,30 @@ async function handleUpgradeV1Records(request, env, session, mobileAuth, nowMs =
   for (const row of rows) {
     try {
       const dec = await decryptRecord(row.id, row.payload, env.ENCRYPTION_KEY, env.ENCRYPTION_KEY_OLD);
-      if (dec.version === 'v1' || dec.usedFallbackKey) {
+      if (dec.version === 'v1' || dec.usedFallbackKey || dec.usedLegacyContext) {
         toUpgrade.push({ row, data: dec.data });
+      }
+    } catch {
+      brokenCount++;
+    }
+  }
+
+  // 密钥轮换与 AAD 上下文升级同步覆盖自定义标签元数据，避免移除旧密钥后标签读写失败。
+  const tagsMetaRow = await getVaultMeta(env.DB, TAGS_META_KEY);
+  let tagsMetaUpgrade = null;
+  if (tagsMetaRow) {
+    try {
+      const dec = await decryptRecord(
+        TAGS_META_AAD_ID,
+        tagsMetaRow.payload,
+        env.ENCRYPTION_KEY,
+        env.ENCRYPTION_KEY_OLD
+      );
+      if (dec.version === 'v1' || dec.usedFallbackKey || dec.usedLegacyContext) {
+        tagsMetaUpgrade = {
+          row: tagsMetaRow,
+          tags: normalizeTags(dec.data?.tags || []),
+        };
       }
     } catch {
       brokenCount++;
@@ -5284,8 +5360,12 @@ async function handleUpgradeV1Records(request, env, session, mobileAuth, nowMs =
     );
   }
 
+  const pendingCount = toUpgrade.length + (tagsMetaUpgrade ? 1 : 0);
   if (dryRun) {
-    return jsonResponse({ ok: true, dryRun: true, pendingCount: toUpgrade.length }, 200);
+    return jsonResponse(
+      { ok: true, dryRun: true, pendingCount, customTagsPending: Boolean(tagsMetaUpgrade) },
+      200
+    );
   }
 
   const now = nowMs;
@@ -5299,6 +5379,24 @@ async function handleUpgradeV1Records(request, env, session, mobileAuth, nowMs =
       meta: { id: item.row.id },
       expectChanges: 1,
       verify: () => accountPayloadMatches(env.DB, item.row.id, newPayload),
+    });
+  }
+  if (tagsMetaUpgrade) {
+    const newTagsPayload = await encryptRecordV2(
+      TAGS_META_AAD_ID,
+      { tags: tagsMetaUpgrade.tags },
+      env.ENCRYPTION_KEY
+    );
+    await decryptRecord(TAGS_META_AAD_ID, newTagsPayload, env.ENCRYPTION_KEY);
+    ops.push({
+      stmt: env.DB.prepare('UPDATE vault_meta SET payload = ?, updated_at = 0 WHERE key = ? AND payload = ?')
+        .bind(newTagsPayload, TAGS_META_KEY, tagsMetaUpgrade.row.payload),
+      meta: { id: `vault_meta:${TAGS_META_KEY}` },
+      expectChanges: 1,
+      verify: async () => {
+        const cur = await getVaultMeta(env.DB, TAGS_META_KEY);
+        return Boolean(cur && cur.payload === newTagsPayload);
+      },
     });
   }
   // M-5：逐条校验 meta.changes；版本冲突的账号未被覆盖，不计入 upgraded，如实返回 partial/conflicts。
@@ -7658,7 +7756,7 @@ details.advanced .grid-3{padding-bottom:10px}
       <div class="modal-body">
         <div id="backupError" class="notice danger hidden" role="alert"></div>
         <form id="backupExportForm" class="block" autocomplete="off">
-          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+          <input id="backupExportUsername" type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <span class="label">导出</span>
           <p id="backupExportHint" class="hint mt-0">备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时优先使用当前 ENCRYPTION_KEY；若备份由旧密钥加密，且服务端在密钥轮换期间仍配置对应的 ENCRYPTION_KEY_OLD，可恢复并自动改用当前主密钥重新保存。导入完成前须保留匹配的旧密钥。</p>
           <p id="backupExportV3Hint" class="hint mt-0 hidden">v3 备份使用你在此单独输入的「备份口令」在浏览器本地加密（PBKDF2 600000 次 + HKDF + AES-256-GCM），包含全部账号与标签。备份口令不上传，也不是管理员密码或用户密钥，请单独妥善保管。</p>
@@ -7667,7 +7765,7 @@ details.advanced .grid-3{padding-bottom:10px}
         </form>
         <div class="divider"></div>
         <form id="backupRestoreForm" class="block" autocomplete="off">
-          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+          <input id="backupRestoreUsername" type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <span class="label">恢复</span>
           <div class="file-row">
             <input id="backupFileInput" type="file" accept="application/json,.json" aria-label="选择备份文件" />
@@ -7703,19 +7801,18 @@ details.advanced .grid-3{padding-bottom:10px}
         </div>
         <div id="zkMigrateResumeNotice" class="notice hidden" role="status"></div>
         <form id="zkMigrateForm" autocomplete="off">
-          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <div class="block">
             <label class="label" for="zkMigrateAdminPassword">管理员密码<span class="label-opt">再次验证身份，不用于加密</span></label>
-            <input id="zkMigrateAdminPassword" name="admin-password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入当前管理员密码" />
+            <input id="zkMigrateAdminPassword" name="migrate-admin-password" class="input" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入当前管理员密码" />
           </div>
           <div class="block">
             <label class="label" id="zkMigrateUserKeyLabel" for="zkMigrateUserKey">设置用户密钥</label>
-            <input id="zkMigrateUserKey" name="vault-user-key" class="input" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入用户密钥（只在本机参与密钥派生）" />
+            <input id="zkMigrateUserKey" name="vault-user-key" class="input" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入用户密钥（只在本机参与密钥派生）" />
             <p id="zkMigrateUserKeyHint" class="hint"></p>
           </div>
           <div id="zkMigrateUserKey2Block" class="block">
             <label class="label" for="zkMigrateUserKey2">再次输入用户密钥</label>
-            <input id="zkMigrateUserKey2" name="vault-user-key-confirm" class="input" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="再输入一次，确认没有输错" />
+            <input id="zkMigrateUserKey2" name="vault-user-key-confirm" class="input" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="再输入一次，确认没有输错" />
           </div>
           <div id="zkMigrateAckBlock" class="block">
             <label class="zk-ack" for="zkMigrateAck">
@@ -12518,7 +12615,7 @@ async function completeLogin(res) {
     status = await apiFetch('/api/zk/status');
   } catch (err) {
     if (!state.serviceDown && state.authenticated) {
-      await lockVault('无法确认保险箱加密状态：' + (err.message || '请稍后重试'), { logoutMode: 'skip' });
+      await lockVault('无法确认保险箱加密状态：' + (err.message || '请稍后重试'));
     }
     return false;
   }
@@ -15333,7 +15430,16 @@ async function pollQrLoginOnce() {
       body: JSON.stringify({ qr_token: q.qrToken, poll_secret: q.pollSecret }),
       skipAuthRedirect: true,
     });
-    if (!q.active || q.seq !== seq) return;
+    if (!q.active || q.seq !== seq) {
+      // 在途轮询期间用户已离开或刷新二维码，但服务端已签发会话 Cookie：立即尽力撤销该会话。
+      if (res && res.status === 'consumed' && res.csrfToken) {
+        fetch('/api/logout', {
+          method: 'POST',
+          headers: { 'X-CSRF-Token': res.csrfToken },
+        }).catch(() => {});
+      }
+      return;
+    }
     if (res.status === 'consumed' && res.csrfToken) {
       await completeQrLogin(q, seq, res);
       return;
@@ -15350,7 +15456,16 @@ async function pollQrLoginOnce() {
       $('loginQrStatus').textContent = '请用已登录的 AccountVault App 扫描二维码';
     }
   } catch (err) {
-    if (!q.active || q.seq !== seq) return;
+    if (!q.active || q.seq !== seq) {
+      // 在途轮询期间用户已离开或刷新二维码，但服务端已签发会话 Cookie：立即尽力撤销该会话。
+      if (res && res.status === 'consumed' && res.csrfToken) {
+        fetch('/api/logout', {
+          method: 'POST',
+          headers: { 'X-CSRF-Token': res.csrfToken },
+        }).catch(() => {});
+      }
+      return;
+    }
     const msg = err.message || '轮询失败';
     if (/无法连接|网络|加载失败|Failed to fetch|NetworkError|network/i.test(msg)) {
       $('loginQrStatus').textContent = '网络波动，正在重试…';
@@ -15499,6 +15614,7 @@ $('refreshSessionsBtn').addEventListener('click', loadSessionsList);
 /* ---------- 备份 ---------- */
 $('backupModalBtn').addEventListener('click', () => {
   $('backupError').classList.add('hidden');
+  applyZkV3UiHints();
   $('backupAdminPassword').value = '';
   $('backupFileInput').value = '';
   openModal('backupModal', $('backupAdminPassword'));
@@ -15821,6 +15937,15 @@ function applyZkV3UiHints() {
   const pwd = $('backupAdminPassword');
   pwd.placeholder = active ? '输入备份口令（独立于管理员密码与用户密钥）' : '输入管理员密码确认身份';
   pwd.setAttribute('aria-label', active ? '备份口令' : '管理员密码');
+  // v3 模式下备份口令与管理员密码完全独立：切换字段语义并禁用隐藏 admin 用户名，避免密码管理器自动填入管理员密码。
+  pwd.setAttribute('autocomplete', active ? 'new-password' : 'current-password');
+  pwd.name = active ? 'backup-passphrase' : 'admin-password';
+  for (const id of ['backupExportUsername', 'backupRestoreUsername']) {
+    const userNode = $(id);
+    if (!userNode) continue;
+    userNode.disabled = active;
+    userNode.value = active ? '' : 'admin';
+  }
   $('backupExportHint').textContent = active
     ? 'v3 备份使用你在此单独输入的「备份口令」在浏览器本地加密（PBKDF2 600000 次 + HKDF + AES-256-GCM），包含全部账号与标签。备份口令不上传，也不是管理员密码或用户密钥，请单独妥善保管。'
     : '备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时优先使用当前 ENCRYPTION_KEY；若备份由旧密钥加密，且服务端在密钥轮换期间仍配置对应的 ENCRYPTION_KEY_OLD，可恢复并自动改用当前主密钥重新保存。导入完成前须保留匹配的旧密钥。';
@@ -16633,34 +16758,35 @@ async function zkRestoreBackupRecords(normalized, mode) {
     imported: 0, skipped: 0, overwritten: 0, conflicts: 0, failed: 0, errors: [], tagsError: '',
     tagsWarning: '', capacityWarning: '', droppedTags: [], recordTagsTruncated: [], pendingCreates: 0, recoveredCreates: 0, requestedTagCount: 0,
   };
-  const findMatch = (rec) => {
-    if (rec.sourceId) {
-      const byId = state.accounts.find((a) => a.id === rec.sourceId);
-      if (byId) return byId;
-    }
-    const key = AVZK.getAccountEmailKey(rec.data.account, rec.data.email);
-    if (!key) return null;
-    const matches = state.accounts.filter((a) => a.id && AVZK.getAccountEmailKey(a.account || '', a.email || '') === key);
-    matches.sort((a, b) => (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0));
-    return matches[0] || null;
-  };
+  // 仅基于恢复前已有记录的 ID 快照判定冲突，不按邮箱跨服务回退，也不把同批新创建的记录纳入后续匹配。
+  const existingById = new Map();
+  for (const item of state.accounts) {
+    if (item && item.id) existingById.set(item.id, item);
+  }
+  const reservedCreateIds = new Set(existingById.keys());
   for (const rec of normalized.records) {
     zkRequireContext(ctx);
     const label = rec.data.account || rec.data.email || rec.sourceId || '未命名账号';
     try {
-      const existing = findMatch(rec);
+      const existing = rec.sourceId ? (existingById.get(rec.sourceId) || null) : null;
       if (existing && mode === 'skip') { out.skipped++; continue; }
       const now = zkNowMs();
       if (existing && mode === 'overwrite') {
         const data = { ...rec.data, updated_at: now };
         const saved = await zkUpdateAccountRecord(existing.id, existing.version || 1, data, ctx);
         if (!zkReplaceLocalAccount(existing.id, data, saved.version, ctx)) throw zkStaleError();
+        existingById.set(existing.id, { ...existing, version: saved.version });
         out.overwritten++;
         continue;
       }
-      // 新建：无冲突；merge-new 一律新建；overwrite 未匹配到现有行也新建。全部生成新的 v3 ID（源 id 仅作匹配参考）。
+      // 新建：无冲突时尽量保留源 ID 以保证重复恢复幂等；merge-new 或 ID 已被占用时生成新 UUID。
+      let preferredId;
+      if (mode !== 'merge-new' && rec.sourceId && !reservedCreateIds.has(rec.sourceId)) {
+        preferredId = rec.sourceId;
+        reservedCreateIds.add(preferredId);
+      }
       const data = existing ? { ...rec.data, updated_at: now } : { ...rec.data };
-      const created = await zkCreateAccountRecord(data, undefined, ctx);
+      const created = await zkCreateAccountRecord(data, preferredId, ctx);
       if (created.status === 'pending') {
         // Finding B：备份恢复创建结果不确定 → 待确认（不报写入失败、不自动重试/换 UUID、不谎称未写入）。
         out.pendingCreates++;
@@ -16749,7 +16875,7 @@ async function completeQrLogin(q, seq, res) {
     status = await apiFetch('/api/zk/status');
   } catch (err) {
     if (!state.serviceDown && state.authenticated) {
-      await lockVault('扫码登录后无法确认保险箱加密状态，请重新扫码：' + (err.message || ''), { logoutMode: 'skip' });
+      await lockVault('扫码登录后无法确认保险箱加密状态，请重新扫码：' + (err.message || ''));
     }
     return;
   }
@@ -16757,7 +16883,7 @@ async function completeQrLogin(q, seq, res) {
   applyZkStatus(status);
   if (!zkIsActive()) {
     if (serverSaidZk) {
-      await lockVault('扫码响应与服务端加密状态不一致，请刷新页面后重新扫码', { logoutMode: 'skip' });
+      await lockVault('扫码响应与服务端加密状态不一致，请刷新页面后重新扫码');
       return;
     }
     state.zk.vaultKey = null;
@@ -16781,7 +16907,7 @@ async function completeQrLogin(q, seq, res) {
   } catch (err) {
     if (rawVaultKey) AVZK.wipe(rawVaultKey);
     if (state.authenticated) {
-      await lockVault('零知识扫码登录失败：' + (err.message || '密钥解封失败') + '。请重新扫码', { logoutMode: 'skip' });
+      await lockVault('零知识扫码登录失败：' + (err.message || '密钥解封失败') + '。请重新扫码');
     }
     return;
   } finally {
@@ -16796,14 +16922,14 @@ async function completeQrLogin(q, seq, res) {
   } catch (err) {
     if (!state.serviceDown && state.authenticated && !zkIsActive()) return;
     if (!state.serviceDown && state.authenticated) {
-      await lockVault('零知识扫码登录失败：无法读取并校验保险箱数据（' + (err.message || '') + '），请重新扫码', { logoutMode: 'skip' });
+      await lockVault('零知识扫码登录失败：无法读取并校验保险箱数据（' + (err.message || '') + '），请重新扫码');
     }
     return;
   }
   if (!snap) return;
   const decryptedCount = snap.accounts.length - snap.failCount;
   if ((snap.accounts.length > 0 && decryptedCount === 0) || (snap.accounts.length === 0 && snap.tagsBroken)) {
-    await lockVault('零知识扫码登录失败：收到的密钥无法解开保险箱数据，密钥校验未通过。请重新扫码', { logoutMode: 'skip' });
+    await lockVault('零知识扫码登录失败：收到的密钥无法解开保险箱数据，密钥校验未通过。请重新扫码');
     return;
   }
   state.zk.vaultKey = vaultKey;

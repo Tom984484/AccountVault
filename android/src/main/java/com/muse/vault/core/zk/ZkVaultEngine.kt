@@ -93,6 +93,12 @@ class ZkVaultEngine(
         data class Pending(val id: String, val reason: String) : CreateOutcome
     }
 
+    private class KeySnapshot(val key: ByteArray, val epoch: Long)
+
+    // 统一保护 vaultKey、keyEpoch、cache、tags、cursor 与 pending 集合的并发读写；持锁期间不发起任何网络 IO 或耗时 KDF。
+    private val stateLock = Any()
+    private var keyEpoch: Long = 0L
+
     private val cache = LinkedHashMap<String, Cached>()
     private var tags: List<String> = emptyList()
     private var tagsCiphertext: String? = null
@@ -104,53 +110,83 @@ class ZkVaultEngine(
     private var elapsedBase: Long = 0L
 
     val isActive: Boolean get() = mode == Mode.ACTIVE
-    val isUnlocked: Boolean get() = mode == Mode.ACTIVE && vaultKey != null
+    val isUnlocked: Boolean get() = synchronized(stateLock) { mode == Mode.ACTIVE && vaultKey != null }
     val isMigrating: Boolean get() = mode == Mode.MIGRATING
-    val recordCount: Int get() = cache.size
-    val currentTags: List<String> get() = tags
-    val currentTagsCiphertext: String? get() = tagsCiphertext
-    val currentTagsVersion: Int get() = tagsVersion
-    val currentCursor: Long get() = cursor
+    val recordCount: Int get() = synchronized(stateLock) { cache.size }
+    val currentTags: List<String> get() = synchronized(stateLock) { tags.toList() }
+    val currentTagsCiphertext: String? get() = synchronized(stateLock) { tagsCiphertext }
+    val currentTagsVersion: Int get() = synchronized(stateLock) { tagsVersion }
+    val currentCursor: Long get() = synchronized(stateLock) { cursor }
 
-    /** R-M1：仍待服务器核验的创建尝试数；后续刷新/回源看到同 ID 且密文一致的记录后自动转为已确认。 */
-    val pendingCreates: Int get() = pendingCreateAttempts.size
+    /** 仍待服务器核验的创建尝试数；后续刷新/回源看到同 ID 且密文一致的记录后自动转为已确认。 */
+    val pendingCreates: Int get() = synchronized(stateLock) { pendingCreateAttempts.size }
 
-    /** R-M1：已保留新副本但旧记录剥离结果未确认的操作数；刷新看到旧记录已剥离且新副本仍在后自动清除。 */
-    val pendingDetaches: Int get() = pendingDetachAttempts.size
+    /** 已保留新副本但旧记录剥离结果未确认的操作数；刷新看到旧记录已剥离且新副本仍在后自动清除。 */
+    val pendingDetaches: Int get() = synchronized(stateLock) { pendingDetachAttempts.size }
 
     /** 仅供测试/界面核对：待确认创建尝试的客户端 ID（不含明文）。 */
-    val pendingCreateIds: List<String> get() = pendingCreateAttempts.keys.toList()
+    val pendingCreateIds: List<String> get() = synchronized(stateLock) { pendingCreateAttempts.keys.toList() }
 
     /** 仅供测试/界面核对：待确认剥离操作对应的新副本 ID。 */
-    val pendingDetachIds: List<String> get() = pendingDetachAttempts.keys.toList()
+    val pendingDetachIds: List<String> get() = synchronized(stateLock) { pendingDetachAttempts.keys.toList() }
 
-    /** 仅供硬件认证封装使用：返回 VaultKey 的临时副本，调用方必须在用完后 fill(0)。 */
-    fun copyVaultKeyForWrap(): ByteArray? {
-        val key = vaultKey?.takeIf { isUnlocked } ?: return null
-        val bundle = keyBundle ?: return null
-        if (!ZkCrypto.verifyVaultKeyCheck(bundle, key)) return null
-        return key.copyOf()
+    /** 仅供硬件认证封装使用：在状态锁内原子校验并返回 VaultKey 的临时副本，调用方必须在用完后 fill(0)。 */
+    fun copyVaultKeyForWrap(): ByteArray? = synchronized(stateLock) {
+        val key = vaultKey?.takeIf { mode == Mode.ACTIVE } ?: return@synchronized null
+        val bundle = keyBundle ?: return@synchronized null
+        if (!ZkCrypto.verifyVaultKeyCheck(bundle, key)) return@synchronized null
+        key.copyOf()
     }
 
     /** 校验当前内存中的 VaultKey 是否仍与最新服务端密钥包的 keyCheck 一致（离线切回在线时复核）。 */
-    fun verifyCurrentKeyMatchesBundle(): Boolean {
-        val key = vaultKey?.takeIf { isUnlocked } ?: return false
-        val bundle = keyBundle ?: return false
-        return runCatching { ZkCrypto.verifyVaultKeyCheck(bundle, key) }.getOrDefault(false)
+    fun verifyCurrentKeyMatchesBundle(): Boolean = synchronized(stateLock) {
+        val key = vaultKey?.takeIf { mode == Mode.ACTIVE } ?: return@synchronized false
+        val bundle = keyBundle ?: return@synchronized false
+        runCatching { ZkCrypto.verifyVaultKeyCheck(bundle, key) }.getOrDefault(false)
     }
 
     /** 当前校准后的服务端时间（毫秒）。status.serverNow 为基准，叠加开机单调时钟。 */
-    fun calibratedNowMs(): Long {
-        val base = vaultKey ?: return wallClock()
-        base.size
-        return if (serverNowBase > 0L) serverNowBase + (monotonic() - elapsedBase) else wallClock()
+    fun calibratedNowMs(): Long = synchronized(stateLock) {
+        if (vaultKey == null) return@synchronized wallClock()
+        if (serverNowBase > 0L) serverNowBase + (monotonic() - elapsedBase) else wallClock()
     }
 
-    private fun calibratedNowMsUnsafe(): Long =
+    private fun calibratedNowMsUnsafe(): Long = synchronized(stateLock) {
         if (serverNowBase > 0L) serverNowBase + (monotonic() - elapsedBase) else wallClock()
+    }
 
-    private fun requireKey(): ByteArray =
-        vaultKey?.takeIf { isActive } ?: throw ApiException("保险箱尚未解锁，请先输入用户密钥", 423)
+    /** 在状态锁内拷贝当前 VaultKey 与解锁代际，确保后台并发 lock() 绝不会把进行中的加密密钥原地清零。 */
+    private fun snapshotKey(): KeySnapshot = synchronized(stateLock) {
+        val current = vaultKey?.takeIf { mode == Mode.ACTIVE }
+            ?: throw ApiException("保险箱尚未解锁，请先输入用户密钥", 423)
+        KeySnapshot(current.copyOf(), keyEpoch)
+    }
+
+    private suspend fun <T> withKeySnapshot(block: suspend (key: ByteArray, epoch: Long) -> T): T {
+        val snap = snapshotKey()
+        return try {
+            block(snap.key, snap.epoch)
+        } finally {
+            snap.key.fill(0)
+        }
+    }
+
+    private fun <T> withKeySnapshotSync(block: (key: ByteArray, epoch: Long) -> T): T {
+        val snap = snapshotKey()
+        return try {
+            block(snap.key, snap.epoch)
+        } finally {
+            snap.key.fill(0)
+        }
+    }
+
+    private fun isKeyEpochActiveLocked(epoch: Long): Boolean =
+        mode == Mode.ACTIVE && vaultKey != null && keyEpoch == epoch
+
+    private fun ensureKeyEpoch(epoch: Long) {
+        val valid = synchronized(stateLock) { isKeyEpochActiveLocked(epoch) }
+        if (!valid) throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+    }
 
     private suspend fun <T> zkCall(block: suspend () -> T): T {
         try {
@@ -173,83 +209,105 @@ class ZkVaultEngine(
     /** 查询 /api/zk/status 并更新模式。网络错误向上抛出，调用方不得猜测为 legacy。 */
     suspend fun refreshStatus(): ZkStatusResponse {
         val response = zkCall { api().zkStatus() }
-        zkEnabled = response.zkEnabled
-        mode = when {
+        val nextMode = when {
             response.zkState.equals("migrating", ignoreCase = true) && !response.zkEnabled -> Mode.MIGRATING
             response.zkEnabled || response.zkState.equals("active", ignoreCase = true) -> Mode.ACTIVE
             else -> Mode.LEGACY
         }
-        if (mode == Mode.ACTIVE) {
-            keyBundleRaw = response.keyBundle
-            keyBundle = response.keyBundle?.let { raw -> runCatching { ZkCrypto.parseKeyBundle(raw.toString()) }.getOrNull() }
-            if (response.serverNow > 0L) {
-                serverNowBase = response.serverNow
-                elapsedBase = monotonic()
-            }
+        val parsedBundle = if (nextMode == Mode.ACTIVE) {
+            response.keyBundle?.let { raw -> runCatching { ZkCrypto.parseKeyBundle(raw.toString()) }.getOrNull() }
         } else {
-            keyBundleRaw = null
-            keyBundle = null
-            wipeKeyAndCache()
+            null
+        }
+        synchronized(stateLock) {
+            zkEnabled = response.zkEnabled
+            mode = nextMode
+            if (nextMode == Mode.ACTIVE) {
+                keyBundleRaw = response.keyBundle
+                keyBundle = parsedBundle
+                if (response.serverNow > 0L) {
+                    serverNowBase = response.serverNow
+                    elapsedBase = monotonic()
+                }
+            } else {
+                keyBundleRaw = null
+                keyBundle = null
+                wipeKeyAndCacheLocked()
+            }
         }
         return response
     }
 
     /** 用用户密钥（NFKC → PBKDF2 → HKDF）解包 VaultKey；错误密钥抛 ZkCryptoException(WRONG_KEY)。 */
     fun unlockWithUserKey(userKey: String) {
-        val bundle = keyBundle ?: throw ApiException("服务器密钥包缺失或格式无效，无法解锁", 422)
+        val bundle = synchronized(stateLock) { keyBundle }
+            ?: throw ApiException("服务器密钥包缺失或格式无效，无法解锁", 422)
         val derived = ZkCrypto.unlockKeyBundle(bundle, userKey)
-        adoptVaultKey(derived)
-        derived.fill(0)
+        try {
+            adoptVaultKey(derived)
+        } finally {
+            derived.fill(0)
+        }
     }
 
     /** 采用已在外部解出的 32 字节 VaultKey（硬件解封路径）；复制后清零调用方数组。 */
     fun adoptVaultKey(raw: ByteArray) {
         if (raw.size != ZkCrypto.VAULT_KEY_BYTES) throw ApiException("解锁得到的 VaultKey 长度无效", 422)
-        // keyCheck 是采用 VaultKey 的必要条件：没有密钥包（无法校验）同样拒绝，不允许跳过校验。
-        val bundle = keyBundle ?: throw ZkCryptoException("缺少密钥包，无法校验 VaultKey", ZkCryptoException.Kind.INVALID)
-        if (!ZkCrypto.verifyVaultKeyCheck(bundle, raw)) {
-            throw ZkCryptoException("解出的 VaultKey 与密钥包 keyCheck 不匹配", ZkCryptoException.Kind.WRONG_KEY)
+        synchronized(stateLock) {
+            // keyCheck 是采用 VaultKey 的必要条件：没有密钥包（无法校验）同样拒绝，不允许跳过校验。
+            val bundle = keyBundle ?: throw ZkCryptoException("缺少密钥包，无法校验 VaultKey", ZkCryptoException.Kind.INVALID)
+            if (!ZkCrypto.verifyVaultKeyCheck(bundle, raw)) {
+                throw ZkCryptoException("解出的 VaultKey 与密钥包 keyCheck 不匹配", ZkCryptoException.Kind.WRONG_KEY)
+            }
+            keyEpoch += 1L
+            vaultKey?.fill(0)
+            vaultKey = raw.copyOf()
         }
-        vaultKey?.fill(0)
-        vaultKey = raw.copyOf()
     }
 
     /** 离线冷启动：从快照内嵌的 key_bundle 建立 active 模式（无需网络）。 */
     fun enterOfflineWithBundle(bundleRaw: JsonObject) {
         val parsed = ZkCrypto.parseKeyBundle(bundleRaw.toString())
-        keyBundleRaw = bundleRaw
-        keyBundle = parsed
-        zkEnabled = true
-        mode = Mode.ACTIVE
-        wipeKeyAndCache()
+        synchronized(stateLock) {
+            keyBundleRaw = bundleRaw
+            keyBundle = parsed
+            zkEnabled = true
+            mode = Mode.ACTIVE
+            wipeKeyAndCacheLocked()
+        }
     }
 
     /** 在线解锁后网络失败回退离线快照时，仅改挂快照中的 key_bundle，保留已解出的 VaultKey。 */
     fun attachBundleFromSnapshot(bundleRaw: JsonObject) {
         val parsed = ZkCrypto.parseKeyBundle(bundleRaw.toString())
-        keyBundleRaw = bundleRaw
-        keyBundle = parsed
-        zkEnabled = true
-        mode = Mode.ACTIVE
+        synchronized(stateLock) {
+            keyBundleRaw = bundleRaw
+            keyBundle = parsed
+            zkEnabled = true
+            mode = Mode.ACTIVE
+        }
     }
 
     /** 丢弃 VaultKey 与所有解密缓存（保留已公开的 keyBundle 供重新解锁；锁屏/切后台调用）。 */
     fun lock() {
-        wipeKeyAndCache()
+        synchronized(stateLock) { wipeKeyAndCacheLocked() }
     }
 
     /** 退出/吊销：连同 keyBundle、状态、服务器校准时钟一起清理。 */
     fun resetCompletely() {
-        wipeKeyAndCache()
-        keyBundleRaw = null
-        keyBundle = null
-        zkEnabled = false
-        mode = Mode.LEGACY
-        serverNowBase = 0L
-        elapsedBase = 0L
+        synchronized(stateLock) {
+            wipeKeyAndCacheLocked()
+            keyBundleRaw = null
+            keyBundle = null
+            zkEnabled = false
+            mode = Mode.LEGACY
+            serverNowBase = 0L
+            elapsedBase = 0L
+        }
     }
 
-    private fun wipeKeyAndCache() {
+    private fun wipeKeyAndCacheLocked() {
+        keyEpoch += 1L
         vaultKey?.fill(0)
         vaultKey = null
         cache.clear()
@@ -261,18 +319,22 @@ class ZkVaultEngine(
         pendingDetachAttempts.clear()
     }
 
-    private fun requireUnlocked(): ByteArray = requireKey()
-
     /* ==================== 全量 / 增量同步 ==================== */
 
     /** 全量拉取并替换内存缓存；任一记录解密失败则整体失败且不破坏旧缓存。 */
     suspend fun loadFull() {
-        val key = requireUnlocked()
-        val response = zkCall { api().getZkRecords(null) }
-        replaceFromFull(key, response)
+        withKeySnapshot { key, epoch ->
+            loadFullWithSnapshot(key, epoch)
+        }
     }
 
-    private fun replaceFromFull(key: ByteArray, response: ZkRecordsResponse) {
+    private suspend fun loadFullWithSnapshot(key: ByteArray, epoch: Long) {
+        ensureKeyEpoch(epoch)
+        val response = zkCall { api().getZkRecords(null) }
+        replaceFromFull(key, epoch, response)
+    }
+
+    private fun replaceFromFull(key: ByteArray, epoch: Long, response: ZkRecordsResponse) {
         val newCache = LinkedHashMap<String, Cached>()
         for (dto in response.records) {
             if (dto.id.isBlank()) throw ZkCryptoException("服务器返回了缺少 ID 的记录")
@@ -281,51 +343,58 @@ class ZkVaultEngine(
         }
         val newTagsCipher = response.tagsCiphertext
         val newTags: List<String> = if (newTagsCipher.isNullOrBlank()) emptyList() else ZkCodec.decryptTags(key, newTagsCipher)
-        cache.clear()
-        cache.putAll(newCache)
-        tags = normalizeCustomTags(newTags)
-        tagsCiphertext = newTagsCipher
-        tagsVersion = response.tagsVersion.coerceAtLeast(0)
-        cursor = response.cursor.coerceAtLeast(0L)
-        reconcilePendingWrites()
+        val normalizedTags = normalizeCustomTags(newTags)
+        synchronized(stateLock) {
+            if (!isKeyEpochActiveLocked(epoch)) {
+                throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+            }
+            cache.clear()
+            cache.putAll(newCache)
+            tags = normalizedTags
+            tagsCiphertext = newTagsCipher
+            tagsVersion = response.tagsVersion.coerceAtLeast(0)
+            cursor = response.cursor.coerceAtLeast(0L)
+            reconcilePendingWritesLocked()
+        }
     }
 
     /** 从增量响应合并：records 为当前行，deletedIds 为已删除 ID，tags 取最新，full=true 时按全量替换。 */
-    private fun applyDelta(key: ByteArray, response: ZkRecordsResponse) {
+    private fun applyDelta(key: ByteArray, epoch: Long, response: ZkRecordsResponse) {
         if (response.full) {
-            replaceFromFull(key, response)
+            replaceFromFull(key, epoch, response)
             return
         }
-        val newCache = LinkedHashMap(cache)
+        val decodedUpdates = LinkedHashMap<String, Cached>()
         for (dto in response.records) {
             if (dto.id.isBlank()) continue
             val plain = ZkCodec.decryptRecord(key, dto.id, dto.ciphertext)
-            newCache[dto.id] = Cached(dto.copy(version = dto.version.coerceAtLeast(1)), plain)
+            decodedUpdates[dto.id] = Cached(dto.copy(version = dto.version.coerceAtLeast(1)), plain)
         }
-        for (deletedId in response.deletedIds) newCache.remove(deletedId)
-        var newTags = tags
-        var newTagsCipher = tagsCiphertext
         val rawTags = response.tagsCiphertext
-        if (!rawTags.isNullOrBlank()) {
-            newTags = normalizeCustomTags(ZkCodec.decryptTags(key, rawTags))
-            newTagsCipher = rawTags
+        val decodedTags = if (!rawTags.isNullOrBlank()) normalizeCustomTags(ZkCodec.decryptTags(key, rawTags)) else null
+        synchronized(stateLock) {
+            if (!isKeyEpochActiveLocked(epoch)) {
+                throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+            }
+            cache.putAll(decodedUpdates)
+            for (deletedId in response.deletedIds) cache.remove(deletedId)
+            if (decodedTags != null) {
+                tags = decodedTags
+                tagsCiphertext = rawTags
+            }
+            if (response.tagsVersion > 0) tagsVersion = response.tagsVersion
+            if (response.cursor > 0L) cursor = response.cursor
+            reconcilePendingWritesLocked()
         }
-        cache.clear()
-        cache.putAll(newCache)
-        tags = newTags
-        tagsCiphertext = newTagsCipher
-        if (response.tagsVersion > 0) tagsVersion = response.tagsVersion
-        if (response.cursor > 0L) cursor = response.cursor
-        reconcilePendingWrites()
     }
 
     /**
-     * R-M1：回源只做“确认成功”的收敛，绝不把“仍未看见”当成未提交。
+     * 回源只做“确认成功”的收敛，绝不把“仍未看见”当成未提交。
      * - 待确认创建：缓存出现同 ID 且密文一致的记录 → 确认成功（移出 pending）。
      * - 待确认剥离：源记录版本前进/密文变化/已去掉目标标签，且新副本 id+密文仍完整 → 确认成功（移出 pending）。
      * 其它情况继续保留 pending，由界面提示用户刷新核对。
      */
-    private fun reconcilePendingWrites() {
+    private fun reconcilePendingWritesLocked() {
         val createIt = pendingCreateAttempts.entries.iterator()
         while (createIt.hasNext()) {
             val p = createIt.next().value
@@ -351,31 +420,35 @@ class ZkVaultEngine(
      * 以服务端为权威；409/400/410/422 等游标类错误自动回退全量。网络错误/401 原样抛出。
      */
     suspend fun syncFromCloud() {
-        val key = requireUnlocked()
-        if (cursor <= 0L) {
-            loadFull()
-            if (true) return
-        }
-        var since = cursor
-        var loop = 0
-        while (true) {
-            val response: ZkRecordsResponse = try {
-                zkCall { api().getZkRecords(since) }
-            } catch (e: ApiException) {
-                if (isCursorFallback(e)) {
-                    loadFull()
-                    return
-                }
-                throw e
+        withKeySnapshot { key, epoch ->
+            var since = synchronized(stateLock) { cursor }
+            if (since <= 0L) {
+                loadFullWithSnapshot(key, epoch)
+                return@withKeySnapshot
             }
-            applyDelta(key, response)
-            val next = response.cursor.takeIf { it > 0L } ?: since
-            val advanced = next > since
-            since = next
-            cursor = next
-            if (!response.hasMore || !advanced) break
-            loop++
-            if (loop >= 500) break
+            var loop = 0
+            while (true) {
+                ensureKeyEpoch(epoch)
+                val response: ZkRecordsResponse = try {
+                    zkCall { api().getZkRecords(since) }
+                } catch (e: ApiException) {
+                    if (isCursorFallback(e)) {
+                        loadFullWithSnapshot(key, epoch)
+                        return@withKeySnapshot
+                    }
+                    throw e
+                }
+                applyDelta(key, epoch, response)
+                val next = response.cursor.takeIf { it > 0L } ?: since
+                val advanced = next > since
+                since = next
+                synchronized(stateLock) {
+                    if (isKeyEpochActiveLocked(epoch)) cursor = next
+                }
+                if (!response.hasMore || !advanced) break
+                loop++
+                if (loop >= 500) break
+            }
         }
     }
 
@@ -387,37 +460,46 @@ class ZkVaultEngine(
 
     /** 用已解锁的 VaultKey 解密离线快照到内存（不联网）；任何一条失败抛 ZkCryptoException。 */
     fun loadFromSnapshot(snapshot: OfflineSnapshot) {
-        val key = requireUnlocked()
-        val newCache = LinkedHashMap<String, Cached>()
-        for (record in snapshot.records) {
-            if (record.id.isBlank()) throw ZkCryptoException("离线快照包含缺少 ID 的记录")
-            val plain = ZkCodec.decryptRecord(key, record.id, record.ciphertext)
-            newCache[record.id] = Cached(
-                ZkRecordDto(
-                    id = record.id, version = record.version.coerceAtLeast(1), ciphertext = record.ciphertext,
-                    createdAt = record.createdAt, updatedAt = record.updatedAt,
-                ),
-                plain,
-            )
+        withKeySnapshotSync { key, epoch ->
+            val newCache = LinkedHashMap<String, Cached>()
+            for (record in snapshot.records) {
+                if (record.id.isBlank()) throw ZkCryptoException("离线快照包含缺少 ID 的记录")
+                val plain = ZkCodec.decryptRecord(key, record.id, record.ciphertext)
+                newCache[record.id] = Cached(
+                    ZkRecordDto(
+                        id = record.id, version = record.version.coerceAtLeast(1), ciphertext = record.ciphertext,
+                        createdAt = record.createdAt, updatedAt = record.updatedAt,
+                    ),
+                    plain,
+                )
+            }
+            val snapshotTags = if (snapshot.tagsCiphertext.isBlank()) emptyList() else ZkCodec.decryptTags(key, snapshot.tagsCiphertext)
+            val normalizedTags = normalizeCustomTags(snapshotTags)
+            synchronized(stateLock) {
+                if (!isKeyEpochActiveLocked(epoch)) {
+                    throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+                }
+                cache.clear()
+                cache.putAll(newCache)
+                tags = normalizedTags
+                tagsCiphertext = snapshot.tagsCiphertext.ifBlank { null }
+                tagsVersion = snapshot.tagsVersion.coerceAtLeast(0)
+                cursor = snapshot.cursor.coerceAtLeast(0L)
+            }
         }
-        val snapshotTags = if (snapshot.tagsCiphertext.isBlank()) emptyList() else ZkCodec.decryptTags(key, snapshot.tagsCiphertext)
-        cache.clear()
-        cache.putAll(newCache)
-        tags = normalizeCustomTags(snapshotTags)
-        tagsCiphertext = snapshot.tagsCiphertext.ifBlank { null }
-        tagsVersion = snapshot.tagsVersion.coerceAtLeast(0)
-        cursor = snapshot.cursor.coerceAtLeast(0L)
     }
 
     /** 当前内存中的密文事实（全量、已与服务端同步）用于构建离线快照。 */
-    fun toOfflineRecords(): List<OfflineRecord> = cache.values.map { c ->
-        OfflineRecord(
-            id = c.dto.id,
-            version = c.dto.version.coerceAtLeast(1),
-            createdAt = c.dto.createdAt,
-            updatedAt = c.dto.updatedAt,
-            ciphertext = c.dto.ciphertext,
-        )
+    fun toOfflineRecords(): List<OfflineRecord> = synchronized(stateLock) {
+        cache.values.map { c ->
+            OfflineRecord(
+                id = c.dto.id,
+                version = c.dto.version.coerceAtLeast(1),
+                createdAt = c.dto.createdAt,
+                updatedAt = c.dto.updatedAt,
+                ciphertext = c.dto.ciphertext,
+            )
+        }
     }
 
     /* ==================== 本地读：列表 / 搜索 / 排序 / TOTP / reveal ==================== */
@@ -429,8 +511,10 @@ class ZkVaultEngine(
         query: String? = null,
         sort: String = "updated",
     ): AccountsResponse {
-        val all = cache.values.toList()
-        val summary = buildSummary(all)
+        val (all, customTags, nowMs) = synchronized(stateLock) {
+            Triple(cache.values.toList(), mergedCustomTagsLocked(), if (serverNowBase > 0L) serverNowBase + (monotonic() - elapsedBase) else wallClock())
+        }
+        val summary = buildSummary(all, customTags)
         val needle = query?.trim()?.lowercase().orEmpty()
         val filtered = all.filter { c ->
             val inGroup = when {
@@ -449,10 +533,10 @@ class ZkVaultEngine(
         val page = filtered.drop(safeOffset).take(safeLimit)
         return AccountsResponse(
             accounts = page.map { toMeta(it) },
-            tags = mergedCustomTags(),
+            tags = customTags,
             decryptFailedCount = 0,
             legacyV1Count = 0,
-            serverNow = calibratedNowMsUnsafe(),
+            serverNow = nowMs,
             total = filtered.size,
             hasMore = safeOffset + page.size < filtered.size,
             nextOffset = safeOffset + page.size,
@@ -468,9 +552,9 @@ class ZkVaultEngine(
 
     private fun effectiveUpdatedAt(c: Cached): Long = c.plain.updatedAt.takeIf { it > 0L } ?: c.dto.updatedAt
 
-    private fun buildSummary(all: List<Cached>): AccountsSummary {
+    private fun buildSummary(all: List<Cached>, customTags: List<String>): AccountsSummary {
         val counts = LinkedHashMap<String, Pair<String, Int>>()
-        for (name in mergedCustomTags()) counts[name.lowercase()] = name to 0
+        for (name in customTags) counts[name.lowercase()] = name to 0
         for (c in all) {
             for (tag in c.plain.tags.distinctBy { it.lowercase() }) {
                 val existing = counts[tag.lowercase()]
@@ -485,7 +569,7 @@ class ZkVaultEngine(
         )
     }
 
-    private fun mergedCustomTags(): List<String> {
+    private fun mergedCustomTagsLocked(): List<String> {
         val merged = LinkedHashMap<String, String>()
         for (tag in tags) if (tag.isNotBlank()) merged.putIfAbsent(tag.lowercase(), tag)
         return merged.values.toList()
@@ -516,21 +600,29 @@ class ZkVaultEngine(
     }
 
     /** v3 reveal 完全来自内存明文，不发任何网络请求。 */
-    fun reveal(id: String): RevealResponse {
-        requireUnlocked()
+    fun reveal(id: String): RevealResponse = synchronized(stateLock) {
+        if (mode != Mode.ACTIVE || vaultKey == null) {
+            throw ApiException("保险箱尚未解锁，请先输入用户密钥", 423)
+        }
         val c = cache[id] ?: throw ApiException("记录不存在或已删除，请刷新后重试", 404)
-        return RevealResponse(id = id, password = c.plain.password, totpSecret = c.plain.totpSecret)
+        RevealResponse(id = id, password = c.plain.password, totpSecret = c.plain.totpSecret)
     }
 
     /** 本机校准时钟本地计算 TOTP（不使用服务端 /api/totp）。 */
     fun getTotp(ids: String, windows: Int = 4): TotpResponse {
-        val key = vaultKey
-        if (key == null || !isActive) return TotpResponse(serverNow = wallClock(), codes = emptyMap())
-        val nowMs = calibratedNowMsUnsafe()
+        val requestedIds = ids.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val snapshot: Pair<Long, List<Pair<String, ZkRecordPlain>>> = synchronized(stateLock) {
+            if (vaultKey == null || mode != Mode.ACTIVE) {
+                return TotpResponse(serverNow = wallClock(), codes = emptyMap())
+            }
+            val nowMs = if (serverNowBase > 0L) serverNowBase + (monotonic() - elapsedBase) else wallClock()
+            val list = requestedIds.mapNotNull { id -> cache[id]?.plain?.let { id to it } }
+            nowMs to list
+        }
+        val (nowMs, items) = snapshot
         val count = windows.coerceIn(1, 10)
         val result = LinkedHashMap<String, TotpWindowDto>()
-        for (id in ids.split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
-            val plain = cache[id]?.plain ?: continue
+        for ((id, plain) in items) {
             if (plain.totpSecret.isBlank()) continue
             val period = plain.totpPeriod.takeIf { it in 1..3600 } ?: 30
             val digits = plain.totpDigits.takeIf { it == 6 || it == 8 } ?: 6
@@ -553,8 +645,7 @@ class ZkVaultEngine(
 
     /* ==================== 业务写：账号 ==================== */
 
-    suspend fun createAccount(request: AccountWriteRequest): AccountMeta {
-        val key = requireUnlocked()
+    suspend fun createAccount(request: AccountWriteRequest): AccountMeta = withKeySnapshot { key, epoch ->
         val now = wallClock()
         val plainTags = normalizeCustomTags(request.tags)
         val plain = ZkRecordPlain(
@@ -563,9 +654,9 @@ class ZkVaultEngine(
             totpDigits = request.totpDigits, totpPeriod = request.totpPeriod, tags = plainTags,
             createdAt = now, updatedAt = now,
         )
-        return when (val outcome = createPlain(key, UUID.randomUUID().toString(), plain)) {
+        when (val outcome = createPlain(key, epoch, UUID.randomUUID().toString(), plain)) {
             is CreateOutcome.Confirmed -> {
-                runCatching { mergeCustomTagsBestEffort(plainTags) }
+                runCatching { mergeCustomTagsBestEffort(key, epoch, plainTags) }
                 toMeta(outcome.cached)
             }
             is CreateOutcome.Pending -> throw ApiException(
@@ -577,7 +668,7 @@ class ZkVaultEngine(
     }
 
     /**
-     * R-M1：创建统一入口（新增账号 / 多标签另存 / 文本新增 / 备份恢复）。
+     * 创建统一入口（新增账号 / 多标签另存 / 文本新增 / 备份恢复）。
      *
      * - 发送前固定客户端 UUID + 密文，POST 永不自动重发，也绝不换 UUID 重试。
      * - 明确 4xx 拒绝（400/422 等，408/409/425/429 除外）抛 ApiException：确定失败。
@@ -588,20 +679,20 @@ class ZkVaultEngine(
      *   · 回源未见该记录或回源失败 → 保持 pending，返回 CreateOutcome.Pending，由调用方如实报“待确认”。
      *   “回源暂时未见”不能证明稍后不会迟到提交，绝不能据此断言未创建或自动换 ID 重发。
      */
-    private suspend fun createPlain(key: ByteArray, id: String, plain: ZkRecordPlain): CreateOutcome {
+    private suspend fun createPlain(key: ByteArray, epoch: Long, id: String, plain: ZkRecordPlain): CreateOutcome {
         val ct = ZkCodec.encryptRecord(key, id, plain)
+        ensureKeyEpoch(epoch)
         val resp = try {
             zkCall { api().createZkRecord(ZkRecordWriteRequest(id, ct)) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: ApiException) {
             if (!isAmbiguousCommitFailure(e)) throw e
-            return reconcileUncertainCreate(id, ct, e)
+            return reconcileUncertainCreate(key, epoch, id, ct, e)
         } catch (e: Exception) {
             // 响应不可核验（例如传输/序列化异常没有包装成 ApiException）：与丢响应同等对待。
-            return reconcileUncertainCreate(id, ct, ApiException(e.message ?: "响应不可核验", 0, "write_unconfirmed"))
+            return reconcileUncertainCreate(key, epoch, id, ct, ApiException(e.message ?: "响应不可核验", 0, "write_unconfirmed"))
         }
-        pendingCreateAttempts.remove(id)
         val returned = resp.record
         val savedId = returned.id.ifBlank { id }
         val dto = ZkRecordDto(
@@ -610,60 +701,74 @@ class ZkVaultEngine(
             updatedAt = returned.updatedAt.takeIf { it > 0 } ?: plain.updatedAt,
         )
         val cached = Cached(dto, plain.copy(createdAt = plain.createdAt.takeIf { it > 0 } ?: dto.createdAt, updatedAt = plain.updatedAt.takeIf { it > 0 } ?: dto.updatedAt))
-        cache[savedId] = cached
+        synchronized(stateLock) {
+            if (!isKeyEpochActiveLocked(epoch)) {
+                throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+            }
+            pendingCreateAttempts.remove(id)
+            cache[savedId] = cached
+        }
         return CreateOutcome.Confirmed(cached)
     }
 
     /**
-     * R-M1：不确定创建的统一核验（只针对 id+密文，不重发 POST）。
+     * 不确定创建的统一核验（只针对 id+密文，不重发 POST）。
      * 先登记 pending：即使随后回源被取消/吊销/失败，也保留“可能已提交”的尝试信息。
      */
-    private suspend fun reconcileUncertainCreate(id: String, ct: String, failure: ApiException): CreateOutcome {
-        pendingCreateAttempts[id] = PendingCreate(id, ct)
+    private suspend fun reconcileUncertainCreate(key: ByteArray, epoch: Long, id: String, ct: String, failure: ApiException): CreateOutcome {
+        synchronized(stateLock) {
+            if (!isKeyEpochActiveLocked(epoch)) {
+                throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+            }
+            pendingCreateAttempts[id] = PendingCreate(id, ct)
+        }
         val reason = failure.message ?: "响应丢失/超时"
         var resyncFailure: Exception? = null
         try {
-            loadFull()
+            loadFullWithSnapshot(key, epoch)
         } catch (re: CancellationException) {
             throw re
         } catch (re: Exception) {
             resyncFailure = re
         }
         if (resyncFailure == null) {
-            val now = cache[id]
+            val now = synchronized(stateLock) { cache[id] }
             if (now != null) {
                 if (now.dto.ciphertext == ct) {
-                    pendingCreateAttempts.remove(id)
+                    synchronized(stateLock) {
+                        if (isKeyEpochActiveLocked(epoch)) pendingCreateAttempts.remove(id)
+                    }
                     return CreateOutcome.Confirmed(now)
                 }
-                pendingCreateAttempts.remove(id)
+                synchronized(stateLock) {
+                    if (isKeyEpochActiveLocked(epoch)) pendingCreateAttempts.remove(id)
+                }
                 throw ApiException("创建记录的结果冲突：回源发现同一 ID 的内容不同，未重试写入；请刷新核对", 409, "write_conflict")
             }
             // 回源（当前）没有看到记录：不能证明在途请求之后不会落库 → 保持 pending，由调用方报“待确认”。
             return CreateOutcome.Pending(id, "$reason；回源暂未见到本次记录，可能仍在服务器处理中")
         }
         val sessionLost = SessionRevocationPolicy.isRevocation(resyncFailure) ||
-            (resyncFailure is ApiException && resyncFailure.code == "session_changed")
+            (resyncFailure is ApiException && (resyncFailure.code == "session_changed" || resyncFailure.code == "vault_locked"))
         if (sessionLost) throw resyncFailure
         return CreateOutcome.Pending(id, "$reason；回源核对也失败（${resyncFailure.message ?: "未知错误"}），可能仍在服务器处理中")
     }
 
     /**
-     * R-M1：只有明确的 4xx 拒绝（408/409/425/429 除外，且不是会话吊销/切换）才可视为“服务器确定未应用”。
-     * 其余（status 0/408/429/5xx/3xx/未知，以及 409）都可能来自已提交但响应丢失或被 OkHttp 透明重放：
+     * 只有明确的 4xx 拒绝（408/409/425/429 除外，且不是会话吊销/切换）才可视为“服务器确定未应用”。
+     * 其余（status 0/408/429/5xx/3xx/未知，以及 409）都可能来自已提交但响应丢失：
      * 必须按不确定处理——全量回源核验，绝不自动删除新副本、绝不换 ID 重发。
-     * 尤其 409：带旧 version 的 detach PUT 被透明重放、或 POST 的 id 已存在（record_exists），都可能是“第一次已成功”。
      */
     private fun isAmbiguousCommitFailure(error: ApiException): Boolean {
-        if (SessionRevocationPolicy.isRevocation(error) || error.code == "session_changed") return false
+        if (SessionRevocationPolicy.isRevocation(error) || error.code == "session_changed" || error.code == "vault_locked") return false
         val definiteRejection = error.status in 400..499 &&
             error.status != 408 && error.status != 409 && error.status != 425 && error.status != 429
         return !definiteRejection
     }
 
-    suspend fun updateAccount(id: String, request: AccountWriteRequest): AccountMeta {
-        val key = requireUnlocked()
-        val existing = cache[id] ?: throw ApiException("记录不存在或已在其他设备删除，请刷新后重试", 404)
+    suspend fun updateAccount(id: String, request: AccountWriteRequest): AccountMeta = withKeySnapshot { key, epoch ->
+        val existing = synchronized(stateLock) { cache[id] }
+            ?: throw ApiException("记录不存在或已在其他设备删除，请刷新后重试", 404)
         if (request.version != null && request.version != existing.dto.version) {
             throw ApiException("云端记录已被其他设备修改（版本冲突），请刷新后重试", 409, "version_conflict")
         }
@@ -689,15 +794,16 @@ class ZkVaultEngine(
             tags = normalizeCustomTags(request.tags),
             createdAt = old.createdAt.takeIf { it > 0 } ?: existing.dto.createdAt, updatedAt = now,
         )
-        val updated = putExisting(key, existing, plain)
-        runCatching { mergeCustomTagsBestEffort(plain.tags) }
-        return toMeta(updated)
+        val updated = putExisting(key, epoch, existing, plain)
+        runCatching { mergeCustomTagsBestEffort(key, epoch, plain.tags) }
+        toMeta(updated)
     }
 
-    private suspend fun putExisting(key: ByteArray, existing: Cached, newPlain: ZkRecordPlain): Cached {
+    private suspend fun putExisting(key: ByteArray, epoch: Long, existing: Cached, newPlain: ZkRecordPlain): Cached {
         val id = existing.dto.id
         val expectedVersion = existing.dto.version.coerceAtLeast(1)
         val ct = ZkCodec.encryptRecord(key, id, newPlain)
+        ensureKeyEpoch(epoch)
         val resp = try {
             zkCall { api().updateZkRecord(id, ZkRecordUpdateRequest(ct, expectedVersion)) }
         } catch (e: ApiException) {
@@ -722,50 +828,63 @@ class ZkVaultEngine(
             updatedAt = returned.updatedAt.takeIf { it > 0 } ?: newPlain.updatedAt,
         )
         val cached = Cached(dto, newPlain.copy(updatedAt = newPlain.updatedAt.takeIf { it > 0 } ?: dto.updatedAt))
-        cache[id] = cached
+        synchronized(stateLock) {
+            if (!isKeyEpochActiveLocked(epoch)) {
+                throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+            }
+            cache[id] = cached
+        }
         return cached
     }
 
     suspend fun deleteAccount(id: String): SimpleResponse {
-        requireUnlocked()
-        val existing = cache[id] ?: throw ApiException("记录不存在或已删除，请刷新后重试", 404)
+        val (epoch, existing) = synchronized(stateLock) {
+            if (mode != Mode.ACTIVE || vaultKey == null) {
+                throw ApiException("保险箱尚未解锁，请先输入用户密钥", 423)
+            }
+            val row = cache[id] ?: throw ApiException("记录不存在或已删除，请刷新后重试", 404)
+            keyEpoch to row
+        }
         val resp = try {
             zkCall { api().deleteZkRecord(id, existing.dto.version.coerceAtLeast(1)) }
         } catch (e: ApiException) {
             if (e.status == 409) throw ApiException("云端记录已被其他设备修改（版本冲突），请刷新后重试", 409, "version_conflict")
             throw e
         }
-        cache.remove(id)
+        synchronized(stateLock) {
+            if (isKeyEpochActiveLocked(epoch)) cache.remove(id)
+        }
         return resp
     }
 
     /* ==================== 业务写：标签 ==================== */
 
-    suspend fun createTag(name: String): TagMutationResponse {
-        val key = requireUnlocked()
+    suspend fun createTag(name: String): TagMutationResponse = withKeySnapshot { key, epoch ->
         val clean = requireValidTag(name)
-        if (tags.any { it.equals(clean, ignoreCase = true) }) {
-            return TagMutationResponse(ok = true, tags = tags, updatedAccounts = 0)
+        val existingTags = currentTags
+        if (existingTags.any { it.equals(clean, ignoreCase = true) }) {
+            return@withKeySnapshot TagMutationResponse(ok = true, tags = existingTags, updatedAccounts = 0)
         }
         // 标签 CAS：写入带当前 tagsVersion；冲突时回源合并（服务器最新标签 ∪ 本次新增）后重试，不静默覆盖。
-        pushTags(key, { server -> server + clean }, requiredTags = listOf(clean))
-        return TagMutationResponse(ok = true, tags = tags, updatedAccounts = 0)
+        pushTags(key, epoch, { server -> server + clean }, requiredTags = listOf(clean))
+        TagMutationResponse(ok = true, tags = currentTags, updatedAccounts = 0)
     }
 
-    suspend fun renameTag(oldName: String, newName: String): TagMutationResponse {
-        val key = requireUnlocked()
+    suspend fun renameTag(oldName: String, newName: String): TagMutationResponse = withKeySnapshot { key, epoch ->
         val cleanNew = requireValidTag(newName)
         val old = oldName.trim()
-        val affected = cache.values.filter { c -> c.plain.tags.any { it.equals(old, ignoreCase = true) } }
+        val affectedIds = synchronized(stateLock) {
+            cache.values.filter { c -> c.plain.tags.any { it.equals(old, ignoreCase = true) } }.map { it.dto.id }
+        }
         var updated = 0
-        for (item in affected) {
-            val id = item.dto.id
-            val current = cache[id] ?: continue
+        for (id in affectedIds) {
+            ensureKeyEpoch(epoch)
+            val current = synchronized(stateLock) { cache[id] } ?: continue
             val newPlainTags = current.plain.tags.map { if (it.equals(old, ignoreCase = true)) cleanNew else it }
                 .distinctBy { it.lowercase() }
             val newPlain = current.plain.copy(tags = newPlainTags, updatedAt = wallClock())
             try {
-                putExisting(key, current, newPlain)
+                putExisting(key, epoch, current, newPlain)
                 updated++
             } catch (e: ApiException) {
                 if (e.status == 409) {
@@ -776,27 +895,29 @@ class ZkVaultEngine(
         }
         pushTags(
             key,
+            epoch,
             { server -> server.map { if (it.equals(old, ignoreCase = true)) cleanNew else it } + cleanNew },
             requiredTags = listOf(cleanNew),
             removedTags = listOf(old),
         )
-        return TagMutationResponse(ok = true, tags = tags, updatedAccounts = updated)
+        TagMutationResponse(ok = true, tags = currentTags, updatedAccounts = updated)
     }
 
-    suspend fun deleteTag(name: String): TagMutationResponse {
-        val key = requireUnlocked()
+    suspend fun deleteTag(name: String): TagMutationResponse = withKeySnapshot { key, epoch ->
         val target = name.trim()
-        val affected = cache.values.filter { c -> c.plain.tags.any { it.equals(target, ignoreCase = true) } }
+        val affectedIds = synchronized(stateLock) {
+            cache.values.filter { c -> c.plain.tags.any { it.equals(target, ignoreCase = true) } }.map { it.dto.id }
+        }
         var updated = 0
-        for (item in affected) {
-            val id = item.dto.id
-            val current = cache[id] ?: continue
+        for (id in affectedIds) {
+            ensureKeyEpoch(epoch)
+            val current = synchronized(stateLock) { cache[id] } ?: continue
             val newPlain = current.plain.copy(
                 tags = current.plain.tags.filterNot { it.equals(target, ignoreCase = true) },
                 updatedAt = wallClock(),
             )
             try {
-                putExisting(key, current, newPlain)
+                putExisting(key, epoch, current, newPlain)
                 updated++
             } catch (e: ApiException) {
                 if (e.status == 409) {
@@ -807,14 +928,15 @@ class ZkVaultEngine(
         }
         pushTags(
             key,
+            epoch,
             { server -> server.filterNot { it.equals(target, ignoreCase = true) } },
             removedTags = listOf(target),
         )
-        return TagMutationResponse(ok = true, tags = tags, updatedAccounts = updated)
+        TagMutationResponse(ok = true, tags = currentTags, updatedAccounts = updated)
     }
 
     /**
-     * 标签列表 CAS 写入（M-5）：
+     * 标签列表 CAS 写入：
      * - PUT /api/zk/tags 携带 {ciphertext, version=当前 tagsVersion}；
      * - 成功按服务端返回更新 tagsCiphertext/tagsVersion（缺失时仅以旧+1 兜底）；
      * - 409 tags_version_conflict：使用响应里的 currentVersion/tagsCiphertext 解密出服务端最新标签（缺字段则全量回源），
@@ -822,6 +944,7 @@ class ZkVaultEngine(
      */
     private suspend fun pushTags(
         key: ByteArray,
+        epoch: Long,
         transform: (List<String>) -> List<String>,
         maxAttempts: Int = 3,
         requiredTags: List<String> = emptyList(),
@@ -832,12 +955,15 @@ class ZkVaultEngine(
         var attempt = 0
         while (attempt < maxAttempts) {
             attempt++
-            val source = baseline ?: tags
+            val (source, expectedVersion) = synchronized(stateLock) {
+                if (!isKeyEpochActiveLocked(epoch)) {
+                    throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+                }
+                (baseline ?: tags) to tagsVersion
+            }
             val required = dedupeValidTags(requiredTags)
             val desired = dedupeValidTags(transform(source))
             val requiredAlreadyPresent = required.all { req -> desired.any { it.equals(req, ignoreCase = true) } }
-            // R-L4：正常情况下保留既有顺序；只有确实超过 20 上限（或候选漏了必存标签）时才把本次目标放最前。
-            // 之后仍严格检查两件事，任何一项不满足都不得把截断结果 PUT 成“成功”。
             val clean = if (desired.size <= MAX_CUSTOM_TAGS && requiredAlreadyPresent) {
                 desired
             } else {
@@ -864,11 +990,17 @@ class ZkVaultEngine(
                 )
             }
             val ct = ZkCodec.encryptTags(key, clean)
+            ensureKeyEpoch(epoch)
             try {
-                val resp = zkCall { api().putZkTags(ZkTagsRequest(ct, tagsVersion)) }
-                tags = clean
-                tagsCiphertext = resp.tagsCiphertext?.takeIf { it.isNotBlank() } ?: ct
-                tagsVersion = if (resp.tagsVersion > 0) resp.tagsVersion else tagsVersion + 1
+                val resp = zkCall { api().putZkTags(ZkTagsRequest(ct, expectedVersion)) }
+                synchronized(stateLock) {
+                    if (!isKeyEpochActiveLocked(epoch)) {
+                        throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+                    }
+                    tags = clean
+                    tagsCiphertext = resp.tagsCiphertext?.takeIf { it.isNotBlank() } ?: ct
+                    tagsVersion = if (resp.tagsVersion > 0) resp.tagsVersion else expectedVersion + 1
+                }
                 return
             } catch (e: ApiException) {
                 if (e.status == 409 && e.code == "tags_version_conflict") {
@@ -881,13 +1013,18 @@ class ZkVaultEngine(
                         } catch (_: Exception) {
                             throw ApiException("标签版本冲突，且服务器下发的标签密文无法用当前密钥解密，已中止写入；请刷新后重试", 409, "tags_conflict_decrypt_failed")
                         }
-                        tags = serverTags
-                        tagsCiphertext = serverCipher
-                        tagsVersion = serverVersion
+                        synchronized(stateLock) {
+                            if (!isKeyEpochActiveLocked(epoch)) {
+                                throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+                            }
+                            tags = serverTags
+                            tagsCiphertext = serverCipher
+                            tagsVersion = serverVersion
+                        }
                     } else {
                         // 冲突响应缺少 currentVersion/tagsCiphertext：全量回源取权威标签与版本。
-                        loadFull()
-                        serverTags = tags
+                        loadFullWithSnapshot(key, epoch)
+                        serverTags = currentTags
                     }
                     baseline = serverTags
                     continue
@@ -899,12 +1036,15 @@ class ZkVaultEngine(
     }
 
     /** 账号保存时顺带合并自定义标签；失败不影响已成功的账号写入（401 已由 zkCall 触发吊销回收）。 */
-    private suspend fun mergeCustomTagsBestEffort(extra: List<String>) {
-        val key = vaultKey ?: return
+    private suspend fun mergeCustomTagsBestEffort(key: ByteArray, epoch: Long, extra: List<String>) {
         val additions = normalizeCustomTags(extra)
-        if (additions.isEmpty() || additions.all { a -> tags.any { it.equals(a, ignoreCase = true) } }) return
+        val alreadyHasAll = synchronized(stateLock) {
+            if (!isKeyEpochActiveLocked(epoch)) return@synchronized true
+            additions.isEmpty() || additions.all { a -> tags.any { it.equals(a, ignoreCase = true) } }
+        }
+        if (alreadyHasAll) return
         try {
-            pushTags(key, { server -> server + additions }, requiredTags = additions)
+            pushTags(key, epoch, { server -> server + additions }, requiredTags = additions)
         } catch (e: ApiException) {
             if (SessionRevocationPolicy.isRevocation(e)) throw e
             // 标签元数据失败不撤销已成功的账号写入；上限冲突同样不会写入截断目录，下次标签操作/刷新会收敛。
@@ -913,8 +1053,7 @@ class ZkVaultEngine(
 
     /* ==================== v3 文本导入 / 导出（仅本机） ==================== */
 
-    suspend fun batchImport(tag: String, text: String): BatchImportResponse {
-        val key = requireUnlocked()
+    suspend fun batchImport(tag: String, text: String): BatchImportResponse = withKeySnapshot { key, epoch ->
         val rawTag = tag.trim()
         if (rawTag.isEmpty() || rawTag == "__ALL__" || rawTag == "全部账号") {
             throw ApiException("文本导入仅支持在具体标签分组内进行，请先进入目标标签分组后再导入", 400)
@@ -942,8 +1081,9 @@ class ZkVaultEngine(
         }
 
         // 第二阶段：当前分组已有记录（按 updated_at 倒序；账号名也做别名索引）。
-        val existingSorted = cache.values.filter { ZkTextCodec.inGroup(it.plain.tags, targetTag) }
-            .sortedByDescending { effectiveUpdatedAt(it) }
+        val existingSorted = synchronized(stateLock) {
+            cache.values.filter { ZkTextCodec.inGroup(it.plain.tags, targetTag) }
+        }.sortedByDescending { effectiveUpdatedAt(it) }
         val existingMap = HashMap<String, String>()
         for (item in existingSorted) {
             val id = item.dto.id
@@ -988,7 +1128,8 @@ class ZkVaultEngine(
                 .ifBlank { incoming.account }.ifBlank { incoming.email }.ifBlank { "未命名账号" }
 
         for ((sourceId, incoming) in matchedIncoming) {
-            val match = cache[sourceId]
+            ensureKeyEpoch(epoch)
+            val match = synchronized(stateLock) { cache[sourceId] }
             if (match == null) {
                 failed++
                 errors.add("有记录在导入过程中已不存在，未写入，请刷新后重试")
@@ -1004,30 +1145,30 @@ class ZkVaultEngine(
                     updatedAt = now,
                 )
                 try {
-                    putExisting(key, match, newPlain)
+                    putExisting(key, epoch, match, newPlain)
                     updated++
                 } catch (e: ApiException) {
-                    if (SessionRevocationPolicy.isRevocation(e)) throw e
+                    if (SessionRevocationPolicy.isRevocation(e) || e.code == "vault_locked") throw e
                     failed++
                     if (e.status == 409) conflicts++
                     errors.add("「$label」写入失败：${e.message ?: "请稍后重试"}；未计入成功数")
                 }
             } else {
-                // M-4 create-first：先成功 create 目标分组的新记录，再条件 PUT 把旧记录从当前标签剥离。
+                // create-first：先成功 create 目标分组的新记录，再条件 PUT 把旧记录从当前标签剥离。
                 // create 失败时旧记录/标签完全不动；只有两步都成功才计入成果。
                 val labelForNew = labelOf(incoming)
                 val fresh = merged.copy(tags = targetTags, createdAt = now, updatedAt = now)
                 val createOutcome = try {
-                    createPlain(key, UUID.randomUUID().toString(), fresh)
+                    createPlain(key, epoch, UUID.randomUUID().toString(), fresh)
                 } catch (e: ApiException) {
-                    if (SessionRevocationPolicy.isRevocation(e)) throw e
+                    if (SessionRevocationPolicy.isRevocation(e) || e.code == "vault_locked") throw e
                     failed++
                     if (e.status == 409) conflicts++
                     errors.add("「$labelForNew」新建目标记录失败：${e.message ?: "写入失败"}；原记录与标签未改动，未计入成功数")
                     continue
                 }
                 if (createOutcome is CreateOutcome.Pending) {
-                    // R-M1：创建结果不确定 → 绝不进入 detach/修改旧标签；保留旧记录与（可能稍后出现的）新副本。
+                    // 创建结果不确定 → 绝不进入 detach/修改旧标签；保留旧记录与（可能稍后出现的）新副本。
                     pending++
                     errors.add("「$labelForNew」新建目标记录提交结果待确认：${createOutcome.reason}；可能仍在服务器处理中，新记录可能稍后出现；未继续剥离或修改旧记录，未计入成功数，已保留本次尝试信息、未自动换 ID 重发，请刷新核对")
                     continue
@@ -1035,7 +1176,7 @@ class ZkVaultEngine(
                 val created = (createOutcome as CreateOutcome.Confirmed).cached
                 // 若 createPlain 的保守回源刷新了缓存，必须基于回源后的源记录决定是否还能剥离；
                 // 源记录已被其它操作改变时保留两副本并报告待确认，绝不拿过期快照继续写或删新副本。
-                val liveMatch = cache[sourceId]
+                val liveMatch = synchronized(stateLock) { cache[sourceId] }
                 if (liveMatch == null ||
                     liveMatch.dto.version != match.dto.version ||
                     liveMatch.dto.ciphertext != match.dto.ciphertext
@@ -1047,11 +1188,12 @@ class ZkVaultEngine(
                 val remaining = liveMatch.plain.tags.filterNot { it.equals(targetTag, ignoreCase = true) }
                 val detached = liveMatch.plain.copy(tags = remaining, updatedAt = now)
                 val detachFailure: ApiException? = try {
-                    putExisting(key, liveMatch, detached)
+                    putExisting(key, epoch, liveMatch, detached)
                     null
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ApiException) {
+                    if (e.code == "vault_locked") throw e
                     e
                 } catch (e: Exception) {
                     // 响应不可核验（未包装成 ApiException）：与超时/断连同等对待，不得当作确定未应用。
@@ -1064,22 +1206,24 @@ class ZkVaultEngine(
                 } else {
                     val e = detachFailure
                     val revoked = SessionRevocationPolicy.isRevocation(e)
-                    // R-M1：断网/超时/5xx/限流/409（含 OkHttp 透明重放或并发冲突）等无法证明 PUT 未提交。
-                    // 先登记 pending（保留新旧两副本），再全量回源核对权威状态。
-                    // 只有回源确认“旧记录已剥离且新副本仍在”才计成功；回源仍是旧状态绝不能删除新副本——
-                    // 在途的迟到 PUT 仍可能在之后落库，删掉新副本就会丢失目标分组唯一的新密码副本。
+                    // 断网/超时/5xx/限流/409 等无法证明 PUT 未提交：先登记 pending（保留新旧两副本），再全量回源核对。
                     if (!revoked && isAmbiguousCommitFailure(e)) {
-                        pendingDetachAttempts[created.dto.id] = PendingDetach(
-                            sourceId = sourceId,
-                            sourceVersion = liveMatch.dto.version,
-                            sourceCiphertext = liveMatch.dto.ciphertext,
-                            newId = created.dto.id,
-                            newCiphertext = created.dto.ciphertext,
-                            targetTag = targetTag,
-                        )
+                        synchronized(stateLock) {
+                            if (!isKeyEpochActiveLocked(epoch)) {
+                                throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+                            }
+                            pendingDetachAttempts[created.dto.id] = PendingDetach(
+                                sourceId = sourceId,
+                                sourceVersion = liveMatch.dto.version,
+                                sourceCiphertext = liveMatch.dto.ciphertext,
+                                newId = created.dto.id,
+                                newCiphertext = created.dto.ciphertext,
+                                targetTag = targetTag,
+                            )
+                        }
                         var resyncError: Exception? = null
                         try {
-                            loadFull()
+                            loadFullWithSnapshot(key, epoch)
                         } catch (re: CancellationException) {
                             throw re
                         } catch (re: Exception) {
@@ -1087,27 +1231,29 @@ class ZkVaultEngine(
                         }
                         val reasonAmbiguous = if (e.status == 409) "HTTP 409 冲突" else (e.message ?: "响应丢失/超时")
                         if (resyncError != null) {
-                            if (SessionRevocationPolicy.isRevocation(resyncError) || (resyncError as? ApiException)?.code == "session_changed") throw resyncError
+                            if (SessionRevocationPolicy.isRevocation(resyncError) ||
+                                (resyncError as? ApiException)?.code in setOf("session_changed", "vault_locked")
+                            ) throw resyncError
                             pending++
                             errors.add("「$label」多标签记录写入提交结果待确认：旧记录剥离遇到「$reasonAmbiguous」，回源核对失败（${resyncError.message ?: "未知错误"}）；可能仍在服务器处理中，已保留新副本，未自动删除或重试，未计入成功数，请刷新核对")
                             continue
                         }
-                        val sourceNow = cache[sourceId]
-                        val newNow = cache[created.dto.id]
+                        val (sourceNow, newNow) = synchronized(stateLock) {
+                            cache[sourceId] to cache[created.dto.id]
+                        }
                         val newCopyIntact = newNow != null && newNow.dto.ciphertext == created.dto.ciphertext
                         val sourceDetached = sourceNow != null &&
                             sourceNow.dto.version > liveMatch.dto.version &&
                             sourceNow.dto.ciphertext != liveMatch.dto.ciphertext &&
                             sourceNow.plain.tags.none { it.equals(targetTag, ignoreCase = true) }
                         if (sourceDetached && newCopyIntact) {
-                            // 回源证明旧记录已剥离且新副本仍在（响应丢失、409 来自透明重放/旧版本）：最终状态正是本次期望，两个实际提交都计数。
-                            pendingDetachAttempts.remove(created.dto.id)
+                            synchronized(stateLock) {
+                                if (isKeyEpochActiveLocked(epoch)) pendingDetachAttempts.remove(created.dto.id)
+                            }
                             updated++
                             attached++
                             continue
                         }
-                        // 回源仍是旧状态/版本前进但仍有目标标签/源消失/新副本不完整等：一律待确认，
-                        // 绝不 DELETE 新副本、不重试 detach、不计 updated/attached，也不称旧记录及标签完整/已回滚。
                         val copiesNote = when {
                             newCopyIntact && sourceNow != null -> "已保留新副本（新旧两副本均保留）"
                             newCopyIntact -> "回源未见旧记录，但新副本仍完整保留"
@@ -1129,7 +1275,7 @@ class ZkVaultEngine(
                     var resyncRevoked: ApiException? = null
                     if (!revoked) {
                         try {
-                            loadFull()
+                            loadFullWithSnapshot(key, epoch)
                             reconciled = true
                         } catch (re: CancellationException) {
                             throw re
@@ -1163,12 +1309,13 @@ class ZkVaultEngine(
 
         // 第三阶段：没有命中任何现有记录的行各自新建（不因为另一条的失败而虚增 imported）。
         for (incoming in freshIncoming) {
+            ensureKeyEpoch(epoch)
             val label = labelOf(incoming)
             val fresh = incoming.copy(tags = targetTags, createdAt = now, updatedAt = now)
             val createOutcome: CreateOutcome = try {
-                createPlain(key, UUID.randomUUID().toString(), fresh)
+                createPlain(key, epoch, UUID.randomUUID().toString(), fresh)
             } catch (e: ApiException) {
-                if (SessionRevocationPolicy.isRevocation(e)) throw e
+                if (SessionRevocationPolicy.isRevocation(e) || e.code == "vault_locked") throw e
                 failed++
                 if (e.status == 409) conflicts++
                 errors.add("「$label」新增失败：${e.message ?: "写入失败"}；未计入成功数")
@@ -1184,11 +1331,11 @@ class ZkVaultEngine(
         }
 
         if (imported + updated + attached > 0) {
-            runCatching { mergeCustomTagsBestEffort(targetTags) }
+            runCatching { mergeCustomTagsBestEffort(key, epoch, targetTags) }
         }
         val ok = conflicts == 0 && failed == 0 && pending == 0
         val failedCount = failed + parseErrorCount
-        return BatchImportResponse(
+        BatchImportResponse(
             ok = ok,
             tag = targetTag,
             total = total,
@@ -1205,15 +1352,18 @@ class ZkVaultEngine(
     }
 
     suspend fun textExport(tag: String): TextExportResponse {
-        val key = requireUnlocked()
-        key.size
         val rawTag = tag.trim()
         if (rawTag.isEmpty()) throw ApiException("文本格式导出仅支持在具体标签分组内进行", 400)
         if (rawTag != ZkTextCodec.UNTAGGED && isReservedTagName(rawTag)) {
             throw ApiException("目标标签名无效", 400, "reserved_tag_name")
         }
-        val items = cache.values.filter { ZkTextCodec.inGroup(it.plain.tags, rawTag) }
-            .map { it.plain to effectiveUpdatedAt(it) }
+        val items = synchronized(stateLock) {
+            if (mode != Mode.ACTIVE || vaultKey == null) {
+                throw ApiException("保险箱尚未解锁，请先输入用户密钥", 423)
+            }
+            cache.values.filter { ZkTextCodec.inGroup(it.plain.tags, rawTag) }
+                .map { it.plain to effectiveUpdatedAt(it) }
+        }
         val exported = ZkTextCodec.export(items)
         return TextExportResponse(
             ok = true,
@@ -1230,20 +1380,23 @@ class ZkVaultEngine(
     /* ==================== v3 加密 JSON 备份（docs §5，备份口令独立） ==================== */
 
     fun exportBackupV3(backupPassphrase: String): JsonObject {
-        requireUnlocked()
         if (backupPassphrase.isEmpty()) throw ApiException("请输入备份口令", 400)
-        val records = cache.values.toList().sortedByDescending { effectiveUpdatedAt(it) }
+        val (records, customTags) = synchronized(stateLock) {
+            if (mode != Mode.ACTIVE || vaultKey == null) {
+                throw ApiException("保险箱尚未解锁，请先输入用户密钥", 423)
+            }
+            cache.values.toList().sortedByDescending { effectiveUpdatedAt(it) } to mergedCustomTagsLocked()
+        }
         val sealed = ZkBackupCodec.seal(
             backupPassphrase = backupPassphrase,
             exportedAt = wallClock(),
-            tags = mergedCustomTags(),
+            tags = customTags,
             records = records.map { it.dto.id to it.plain },
         )
         return ZkCrypto.json.parseToJsonElement(sealed) as JsonObject
     }
 
-    suspend fun importBackupV3(backupPassphrase: String, conflictMode: String, backup: JsonObject): BackupImportResponse {
-        val key = requireUnlocked()
+    suspend fun importBackupV3(backupPassphrase: String, conflictMode: String, backup: JsonObject): BackupImportResponse = withKeySnapshot { key, epoch ->
         if (conflictMode !in setOf("skip", "merge-new", "overwrite")) throw ApiException("无效的冲突处理策略", 400)
         if (backupPassphrase.isEmpty()) throw ApiException("请输入备份口令", 400)
         val payload = try {
@@ -1269,7 +1422,7 @@ class ZkVaultEngine(
         val pendingNotes = ArrayList<String>()
 
         suspend fun recordCreate(label: String, id: String, plainToCreate: ZkRecordPlain) {
-            when (val outcome = createPlain(key, id, plainToCreate)) {
+            when (val outcome = createPlain(key, epoch, id, plainToCreate)) {
                 is CreateOutcome.Confirmed -> imported++
                 is CreateOutcome.Pending -> {
                     pending++
@@ -1279,10 +1432,11 @@ class ZkVaultEngine(
         }
 
         for ((index, item) in normalized.withIndex()) {
+            ensureKeyEpoch(epoch)
             val sourceId = item.first
             val plain = item.second
             val label = "第 ${index + 1} 条记录"
-            val existing = sourceId?.let { cache[it] }
+            val existing = synchronized(stateLock) { sourceId?.let { cache[it] } }
             when (conflictMode) {
                 "skip" -> {
                     if (existing != null) {
@@ -1300,7 +1454,7 @@ class ZkVaultEngine(
                         val keepCreated = existing.plain.createdAt.takeIf { it > 0 } ?: existing.dto.createdAt.takeIf { it > 0 } ?: plain.createdAt
                         val newPlain = plain.copy(createdAt = keepCreated, updatedAt = now)
                         try {
-                            putExisting(key, existing, newPlain)
+                            putExisting(key, epoch, existing, newPlain)
                             overwritten++
                         } catch (e: ApiException) {
                             if (e.status == 409) conflicts++ else throw e
@@ -1314,7 +1468,7 @@ class ZkVaultEngine(
         var tagWarning: String? = null
         if (imported + overwritten > 0) {
             val extra = payload.tags + normalized.flatMap { it.second.tags }
-            tagWarning = mergeRestoredTags(key, extra)
+            tagWarning = mergeRestoredTags(key, epoch, extra)
         }
         val warnings = ArrayList<String>()
         if (tagWarning != null) warnings.add(tagWarning)
@@ -1324,7 +1478,7 @@ class ZkVaultEngine(
         if (pending > 0) problems.add("有 $pending 条记录提交结果待确认，可能仍在服务器处理中，已保留本次尝试信息、未计入成功数，请刷新核对")
         if (tagWarning != null) problems.add(tagWarning)
         val ok = problems.isEmpty()
-        return BackupImportResponse(
+        BackupImportResponse(
             ok = ok,
             totalInBackup = payload.records.size,
             imported = imported,
@@ -1338,27 +1492,34 @@ class ZkVaultEngine(
     }
 
     /**
-     * M-5：备份恢复后的标签目录同步必须把备份的完整期望标签送入容量判定，并把未同步的标签明确回报。
+     * 备份恢复后的标签目录同步必须把备份的完整期望标签送入容量判定，并把未同步的标签明确回报。
      * 记录本身已写入（标签保留在记录密文里），目录同步失败不回滚记录；但绝不再把 tag_limit_conflict 当作无提示成功。
      * 返回 null 表示目录已包含全部期望标签；否则返回含缺失数量与名称的告警。
      */
-    private suspend fun mergeRestoredTags(key: ByteArray, extra: List<String>): String? {
+    private suspend fun mergeRestoredTags(key: ByteArray, epoch: Long, extra: List<String>): String? {
         val desired = dedupeValidTags(extra)
-        val additions = desired.filter { a -> tags.none { it.equals(a, ignoreCase = true) } }
+        val additions = synchronized(stateLock) {
+            if (!isKeyEpochActiveLocked(epoch)) {
+                throw ApiException("保险箱已锁定，操作已中止", 423, "vault_locked")
+            }
+            desired.filter { a -> tags.none { it.equals(a, ignoreCase = true) } }
+        }
         if (additions.isEmpty()) return null
         var failure: ApiException? = null
         try {
-            pushTags(key, { server -> dedupeValidTags(server + additions) }, requiredTags = additions)
+            pushTags(key, epoch, { server -> dedupeValidTags(server + additions) }, requiredTags = additions)
             return null
         } catch (e: CancellationException) {
             throw e
         } catch (e: ApiException) {
-            if (SessionRevocationPolicy.isRevocation(e)) throw e
+            if (SessionRevocationPolicy.isRevocation(e) || e.code == "vault_locked") throw e
             failure = e
         } catch (e: Exception) {
             failure = ApiException(e.message ?: "标签目录同步失败", 0, "tag_sync_unconfirmed")
         }
-        val missing = additions.filter { a -> tags.none { it.equals(a, ignoreCase = true) } }
+        val missing = synchronized(stateLock) {
+            additions.filter { a -> tags.none { it.equals(a, ignoreCase = true) } }
+        }
         val names = missing.joinToString("、").ifBlank { additions.joinToString("、") }
         val count = if (missing.isNotEmpty()) missing.size else additions.size
         val detail = failure.message ?: "标签目录写入失败"

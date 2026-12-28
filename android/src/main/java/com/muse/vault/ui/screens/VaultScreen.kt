@@ -93,11 +93,13 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VaultScreen(viewModel: VaultViewModel) {
+fun VaultScreen(viewModel: VaultViewModel, appLocked: Boolean = false) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val pendingImport by viewModel.pendingSafImport.collectAsStateWithLifecycle()
-    // 首次用用户密钥在线解锁成功且已开启生物识别锁、尚无硬件封装时，自动发起一次封装引导（不阻塞进入保险箱）。
-    AutoHardwareWrapEffect(viewModel = viewModel, offerToken = state.autoHardwareWrapToken)
+    // 首次用用户密钥在线解锁成功且已开启生物识别锁、尚无硬件封装时，自动发起一次封装引导（应用锁激活时不弹）。
+    if (!appLocked) {
+        AutoHardwareWrapEffect(viewModel = viewModel, offerToken = state.autoHardwareWrapToken)
+    }
     val colors = LocalMuseColors.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -208,9 +210,10 @@ fun VaultScreen(viewModel: VaultViewModel) {
             selectedAccountId = null
         }
     }
-    // v3 门禁/迁移/状态未知或切后台锁定：关闭并丢弃所有含敏感输入/明文的弹层与选中状态。
-    LaunchedEffect(vaultLocked, state.zkMode) {
-        if (vaultLocked || state.zkMode == ZkModeUi.Migrating || state.zkMode == ZkModeUi.Unknown) {
+    // 应用锁生效或 v3 门禁/迁移/状态未知：立即关闭抽屉、菜单及全部含敏感输入/明文的弹层与选中状态。
+    LaunchedEffect(appLocked, vaultLocked, state.zkMode) {
+        if (appLocked || vaultLocked || state.zkMode == ZkModeUi.Migrating || state.zkMode == ZkModeUi.Unknown) {
+            menuExpanded = false
             selectedAccountId = null
             showEditor = false
             editingAccount = null
@@ -224,6 +227,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
             showLogoutConfirm = false
             pendingWebLogin = null
             showWebQrScanner = false
+            if (drawerState.isOpen) drawerState.close()
         }
     }
     LaunchedEffect(state.group, state.searchQuery, state.sortMode) {
@@ -393,7 +397,7 @@ fun VaultScreen(viewModel: VaultViewModel) {
                                         )
                                     }
                                     DropdownMenu(
-                                        expanded = menuExpanded,
+                                        expanded = menuExpanded && !appLocked,
                                         onDismissRequest = { menuExpanded = false },
                                         containerColor = colors.card,
                                     ) {
@@ -657,133 +661,136 @@ fun VaultScreen(viewModel: VaultViewModel) {
         }
     }
 
-    if (selectedAccount != null) {
-        AccountDetailSheet(
-            viewModel = viewModel,
-            account = selectedAccount,
-            onDismiss = {
-                viewModel.hideSecret(selectedAccount.id)
-                selectedAccountId = null
-            },
-            onEdit = {
-                if (canEdit) {
+    // 应用锁激活期间不组合任何独立 Dialog/ModalBottomSheet 窗口（含 ZkGateDialog），避免窗口层级盖住 AppLockOverlay。
+    if (!appLocked) {
+        if (selectedAccount != null) {
+            AccountDetailSheet(
+                viewModel = viewModel,
+                account = selectedAccount,
+                onDismiss = {
                     viewModel.hideSecret(selectedAccount.id)
                     selectedAccountId = null
-                    editingAccount = selectedAccount
-                    returnToDetailAfterEdit = true
-                    showEditor = true
-                }
-            },
-            onDeleted = {
-                viewModel.hideSecret(selectedAccount.id)
-                selectedAccountId = null
-            },
-        )
-    }
+                },
+                onEdit = {
+                    if (canEdit) {
+                        viewModel.hideSecret(selectedAccount.id)
+                        selectedAccountId = null
+                        editingAccount = selectedAccount
+                        returnToDetailAfterEdit = true
+                        showEditor = true
+                    }
+                },
+                onDeleted = {
+                    viewModel.hideSecret(selectedAccount.id)
+                    selectedAccountId = null
+                },
+            )
+        }
 
-    if (showEditor && canEdit) {
-        AccountEditorSheet(
-            viewModel = viewModel,
-            editing = editingAccount,
-            initialTags = if (editingAccount == null) viewModel.suggestedTagsForNewAccount() else emptyList(),
-            onDismiss = {
-                val backToDetail = returnToDetailAfterEdit
-                val previousId = editingAccount?.id
-                showEditor = false
-                editingAccount = null
-                returnToDetailAfterEdit = false
-                if (backToDetail && previousId != null) selectedAccountId = previousId
-            },
-            onSaved = {
-                showEditor = false
-                editingAccount = null
-                returnToDetailAfterEdit = false
-            },
-        )
-    }
+        if (showEditor && canEdit) {
+            AccountEditorSheet(
+                viewModel = viewModel,
+                editing = editingAccount,
+                initialTags = if (editingAccount == null) viewModel.suggestedTagsForNewAccount() else emptyList(),
+                onDismiss = {
+                    val backToDetail = returnToDetailAfterEdit
+                    val previousId = editingAccount?.id
+                    showEditor = false
+                    editingAccount = null
+                    returnToDetailAfterEdit = false
+                    if (backToDetail && previousId != null) selectedAccountId = previousId
+                },
+                onSaved = {
+                    showEditor = false
+                    editingAccount = null
+                    returnToDetailAfterEdit = false
+                },
+            )
+        }
 
-    if (showTags) {
-        TagManagerSheet(viewModel = viewModel, onDismiss = { showTags = false })
-    }
-    if (showAppearance) {
-        AppearanceSheet(viewModel = viewModel, onDismiss = { showAppearance = false })
-    }
-    if (showSecurity) {
-        SecuritySheet(viewModel = viewModel, onDismiss = { showSecurity = false })
-    }
-    if (showBackup && capabilities.canBackupOrRestore) {
-        BackupSheet(viewModel = viewModel, onDismiss = { showBackup = false })
-    }
-    if (showTextTransfer && capabilities.canImportOrExportText && (state.group is GroupFilter.Tag || state.group is GroupFilter.Untagged)) {
-        TextTransferSheet(viewModel = viewModel, group = state.group, onDismiss = { showTextTransfer = false })
-    }
-    if (showOffline) {
-        OfflineModeSheet(viewModel = viewModel, onDismiss = { showOffline = false })
-    }
+        if (showTags) {
+            TagManagerSheet(viewModel = viewModel, onDismiss = { showTags = false })
+        }
+        if (showAppearance) {
+            AppearanceSheet(viewModel = viewModel, onDismiss = { showAppearance = false })
+        }
+        if (showSecurity) {
+            SecuritySheet(viewModel = viewModel, onDismiss = { showSecurity = false })
+        }
+        if (showBackup && capabilities.canBackupOrRestore) {
+            BackupSheet(viewModel = viewModel, onDismiss = { showBackup = false })
+        }
+        if (showTextTransfer && capabilities.canImportOrExportText && (state.group is GroupFilter.Tag || state.group is GroupFilter.Untagged)) {
+            TextTransferSheet(viewModel = viewModel, group = state.group, onDismiss = { showTextTransfer = false })
+        }
+        if (showOffline) {
+            OfflineModeSheet(viewModel = viewModel, onDismiss = { showOffline = false })
+        }
 
-    pendingWebLogin?.takeIf { capabilities.canScanWebLogin }?.let { approval ->
-        WebLoginApprovalDialog(
-            approval = approval,
-            viewModel = viewModel,
-            onDismiss = { pendingWebLogin = null },
-            onApproved = {
-                pendingWebLogin = null
-                viewModel.onQrScanError("已确认登录网页，浏览器将自动进入 AccountVault")
-            },
-        )
-    }
+        pendingWebLogin?.takeIf { capabilities.canScanWebLogin }?.let { approval ->
+            WebLoginApprovalDialog(
+                approval = approval,
+                viewModel = viewModel,
+                onDismiss = { pendingWebLogin = null },
+                onApproved = {
+                    pendingWebLogin = null
+                    viewModel.onQrScanError("已确认登录网页，浏览器将自动进入 AccountVault")
+                },
+            )
+        }
 
-    if (showWebQrScanner && capabilities.canScanWebLogin) {
-        QrScannerDialog(
-            title = "扫一扫登录网页",
-            onDecoded = { raw ->
-                showWebQrScanner = false
-                viewModel.inspectWebLogin(raw) { result ->
-                    result.onSuccess { pendingWebLogin = it }
-                        .onFailure {
-                            viewModel.onQrScanError(it.message ?: "这不是有效的网页登录二维码")
-                        }
-                }
-            },
-            onCancel = {
-                showWebQrScanner = false
-                viewModel.onQrScanError("本次扫码已取消")
-            },
-            onUnavailable = { message ->
-                showWebQrScanner = false
-                viewModel.onQrScanError(message)
-            },
-        )
-    }
+        if (showWebQrScanner && capabilities.canScanWebLogin) {
+            QrScannerDialog(
+                title = "扫一扫登录网页",
+                onDecoded = { raw ->
+                    showWebQrScanner = false
+                    viewModel.inspectWebLogin(raw) { result ->
+                        result.onSuccess { pendingWebLogin = it }
+                            .onFailure {
+                                viewModel.onQrScanError(it.message ?: "这不是有效的网页登录二维码")
+                            }
+                    }
+                },
+                onCancel = {
+                    showWebQrScanner = false
+                    viewModel.onQrScanError("本次扫码已取消")
+                },
+                onUnavailable = { message ->
+                    showWebQrScanner = false
+                    viewModel.onQrScanError(message)
+                },
+            )
+        }
 
-    if (showLogoutConfirm) {
-        AlertDialog(
-            onDismissRequest = { showLogoutConfirm = false },
-            containerColor = colors.card,
-            titleContentColor = colors.textPrimary,
-            textContentColor = colors.textSecondary,
-            title = { Text("退出当前设备") },
-            text = { Text("将立即撤销本机的移动端长期会话，并清除本机离线包与硬件封装密钥；下次打开需要输入管理员密码或重新扫码绑定。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showLogoutConfirm = false
-                        viewModel.logout()
-                    },
-                ) {
-                    Text("退出", color = colors.danger)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showLogoutConfirm = false }) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            },
-        )
-    }
+        if (showLogoutConfirm) {
+            AlertDialog(
+                onDismissRequest = { showLogoutConfirm = false },
+                containerColor = colors.card,
+                titleContentColor = colors.textPrimary,
+                textContentColor = colors.textSecondary,
+                title = { Text("退出当前设备") },
+                text = { Text("将立即撤销本机的移动端长期会话，并清除本机离线包与硬件封装密钥；下次打开需要输入管理员密码或重新扫码绑定。") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showLogoutConfirm = false
+                            viewModel.logout()
+                        },
+                    ) {
+                        Text("退出", color = colors.danger)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showLogoutConfirm = false }) {
+                        Text("取消", color = colors.textSecondary)
+                    }
+                },
+            )
+        }
 
-    // v3 门禁：状态未知/迁移提示/用户密钥或硬件生物解锁；放在最上层，未解锁时阻断所有底层交互。
-    ZkGateDialog(viewModel = viewModel)
+        // v3 门禁：状态未知/迁移提示/用户密钥或硬件生物解锁；放在最上层，未解锁时阻断所有底层交互。
+        ZkGateDialog(viewModel = viewModel)
+    }
 }
 
 @Composable

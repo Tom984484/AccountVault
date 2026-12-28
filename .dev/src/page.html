@@ -516,7 +516,7 @@
       <div class="modal-body">
         <div id="backupError" class="notice danger hidden" role="alert"></div>
         <form id="backupExportForm" class="block" autocomplete="off">
-          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+          <input id="backupExportUsername" type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <span class="label">导出</span>
           <p id="backupExportHint" class="hint mt-0">备份文件是加密的（AES-256-GCM，带完整性签名），包含全部账号和标签。恢复时优先使用当前 ENCRYPTION_KEY；若备份由旧密钥加密，且服务端在密钥轮换期间仍配置对应的 ENCRYPTION_KEY_OLD，可恢复并自动改用当前主密钥重新保存。导入完成前须保留匹配的旧密钥。</p>
           <p id="backupExportV3Hint" class="hint mt-0 hidden">v3 备份使用你在此单独输入的「备份口令」在浏览器本地加密（PBKDF2 600000 次 + HKDF + AES-256-GCM），包含全部账号与标签。备份口令不上传，也不是管理员密码或用户密钥，请单独妥善保管。</p>
@@ -525,7 +525,7 @@
         </form>
         <div class="divider"></div>
         <form id="backupRestoreForm" class="block" autocomplete="off">
-          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
+          <input id="backupRestoreUsername" type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <span class="label">恢复</span>
           <div class="file-row">
             <input id="backupFileInput" type="file" accept="application/json,.json" aria-label="选择备份文件" />
@@ -561,19 +561,18 @@
         </div>
         <div id="zkMigrateResumeNotice" class="notice hidden" role="status"></div>
         <form id="zkMigrateForm" autocomplete="off">
-          <input type="text" name="username" autocomplete="username" value="admin" class="offscreen" tabindex="-1" aria-hidden="true" readonly />
           <div class="block">
             <label class="label" for="zkMigrateAdminPassword">管理员密码<span class="label-opt">再次验证身份，不用于加密</span></label>
-            <input id="zkMigrateAdminPassword" name="admin-password" class="input" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入当前管理员密码" />
+            <input id="zkMigrateAdminPassword" name="migrate-admin-password" class="input" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入当前管理员密码" />
           </div>
           <div class="block">
             <label class="label" id="zkMigrateUserKeyLabel" for="zkMigrateUserKey">设置用户密钥</label>
-            <input id="zkMigrateUserKey" name="vault-user-key" class="input" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入用户密钥（只在本机参与密钥派生）" />
+            <input id="zkMigrateUserKey" name="vault-user-key" class="input" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="输入用户密钥（只在本机参与密钥派生）" />
             <p id="zkMigrateUserKeyHint" class="hint"></p>
           </div>
           <div id="zkMigrateUserKey2Block" class="block">
             <label class="label" for="zkMigrateUserKey2">再次输入用户密钥</label>
-            <input id="zkMigrateUserKey2" name="vault-user-key-confirm" class="input" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="再输入一次，确认没有输错" />
+            <input id="zkMigrateUserKey2" name="vault-user-key-confirm" class="input" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="再输入一次，确认没有输错" />
           </div>
           <div id="zkMigrateAckBlock" class="block">
             <label class="zk-ack" for="zkMigrateAck">

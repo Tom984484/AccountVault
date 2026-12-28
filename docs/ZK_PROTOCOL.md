@@ -266,29 +266,17 @@ Android 解锁 VaultKey 后生成自己的临时 P-256 密钥对：
 （不能用与 VaultKey 无关的用户口令 `verifier` 代替）；不匹配立即丢弃并拒绝进入。
 服务端无法解出 VaultKey；旧客户端不提交 `zk_sealed_key` 时 approve 返回 `426 client_upgrade_required`。
 
-## 4. Android 离线只读模式
+## 4. Android 离线只读模式（严格二选一）
 
-- 侧边栏「加密备份与恢复」下方新增「下载与离线模式」。
-- 下载：联网拉取完整 `v3` 快照（记录密文、`tagsCiphertext`、`tagsVersion`、`zk_key_bundle`、cursor），先在内存用
-  Android Keystore 非导出 AES-256-GCM 包密钥加密成单一私密包，再写同目录临时文件、`fsync`、
-  原子替换 `filesDir/offline_vault/vault_snapshot.v3`。目录/文件仅应用私有权限；
-  `allowBackup=false` 与 `data_extraction_rules.xml` 继续排除云备份和设备迁移。
-- 离线解锁：用户密钥经同一 KDF 解包 VaultKey；或启用生物识别时由独立 AndroidKeyStore
-  `setUserAuthenticationRequired(true)` 密钥（auth-per-use）包装 VaultKey，用
-  `BiometricPrompt(CryptoObject)` 解封。硬件封装密文与 IV 存于 `SecureStore`。
-- **v1.4.1 应用锁一次解封与首次在线手动解锁后的自动封装**：Active 且已有上述硬件封装、保险箱仍锁定时，应用启动锁直接复用 `OfflineKeyWrap.beginUnwrap` 的 `CryptoObject` 解封 `VaultKey`，一次认证同时解除应用锁并进入保险箱（Legacy/Unknown/Migrating/无封装/已解锁仍走既有 `AuthCrypto`）；成功回调迟到至后台时 raw 立即清零、保险箱保持锁定，回前台由门禁重验。首次用用户密钥在线手动解锁成功且已开启生物识别锁、尚无有效封装时仅提示一次自动封装（`OfflineKeyWrap.beginWrap` 的同一 `CryptoObject` 语义），成功后复用 `enableOfflinePackage` 持久化离线包与封装；取消/失败不阻塞、不循环、不清 `VaultKey`，下次手动解锁可再次提示，首次离线手动解锁不自动封装。实际系统提示/Keystore/OEM `onStop` 时序未真机验证（详见 SECURITY 第 8 节）。
-- 解锁后所有明文只在内存。搜索、标签过滤、查看、复制（`EXTRA_SENSITIVE`）与本地时钟 TOTP 全部离线可用；
-  顶部常驻离线模式与同步时间提示。锁屏/切后台/退出立即清零 VaultKey 与明文缓存。
-- 离线禁止新增、编辑、删除账号及标签。联网写操作成功后才刷新本地离线快照（先远端成功，后本地原子替换）。
-  联网可主动拉取 `since=cursor` 差异并更新本地快照；全量快照用于首次下载或差异失效。
-- 快照写入、自动刷新与擦除/删除由 `OfflineSnapshotCommitter` 的同一互斥锁与单调离线代际串行化：
-  云端增改后的自动刷新只覆盖已存在的快照（existing-only），擦除/删除先递增代际；解锁代际失效或
-  后台/退出后的迟到提交会被拒绝，不会在擦除后把旧密文写回。清除结果按快照、临时文件、硬件别名、
-  包密钥别名与 SecureStore 分项校验，未全部成功时如实提示“离线副本清除未完成”，不宣称成功。
-- 同步/刷新遇到明确 `401`（设备被踢或会话吊销；不含管理员密码错误 `invalid_password`）：
-  立即删除离线包，清空 SecureStore 中的硬件封装 VaultKey，删除相应 AndroidKeyStore 别名，
-  不保留任何可用离线副本。仅 `/api/mobile/refresh` 明确返回 HTTP `401` 才判为刷新令牌被吊销；
-  `403`、`429`、`5xx`、断网/超时与 `409 refresh_conflict` 均不是吊销，保留离线副本。
+- 侧边栏「加密备份与恢复」下方提供「离线模式」单一开关，在线模式与离线模式严格二选一：
+  - **在线模式**：所有读写直接走云端盲存储接口，不保留也不自动刷新本机离线包（启动兜底清理任何残留离线快照）。
+  - **开启离线模式（在线 → 离线）**：联网拉取完整 `v3` 快照（记录密文、`tagsCiphertext`、`tagsVersion`、`zk_key_bundle`、cursor），在内存用 Android Keystore 非导出 AES-256-GCM 包密钥加密成单一私密包，并在 `OfflineSnapshotCommitter` 单一互斥锁内原子完成临时文件写入、`fsync`、替换 `filesDir/offline_vault/vault_snapshot.v3` 与 `offlineMode=true` 持久化（元数据失败则锁内回滚删除快照）。目录/文件仅应用私有权限；`allowBackup=false` 与 `data_extraction_rules.xml` 继续排除云备份和设备迁移。
+  - **关闭离线模式（离线 → 在线）**：先联网校验 `/api/zk/status` 与当前 `VaultKey` 仍匹配服务端最新密钥包并全量刷新云端数据，确认成功后再经 `OfflineSnapshotCommitter.wipe` 删除本机离线快照与包密钥并置 `offlineMode=false`，同时保留独立的硬件封装 `VaultKey`。
+- 独立硬件封装与离线解锁：用户密钥经同一 KDF 解包 `VaultKey`；或启用生物识别时由独立 AndroidKeyStore `setUserAuthenticationRequired(true)` 密钥（auth-per-use）包装 `VaultKey`，用 `BiometricPrompt(CryptoObject)` 解封。硬件封装密文与 IV 存于 `SecureStore`，独立于离线快照的创建与删除。
+- **应用锁一次解封与首次在线手动解锁后的自动封装**：Active 且已有上述硬件封装、保险箱仍锁定时，应用启动锁直接复用 `OfflineKeyWrap.beginUnwrap` 的 `CryptoObject` 解封 `VaultKey`，一次认证同时解除应用锁并进入保险箱（Legacy/Unknown/Migrating/无封装/已解锁仍走既有 `AuthCrypto`）；成功回调迟到至后台时 raw 立即清零、保险箱保持锁定，回前台由门禁重验。首次用用户密钥在线手动解锁成功且已开启生物识别锁、尚无有效封装时仅提示一次自动封装（`OfflineKeyWrap.beginWrap` 的同一 `CryptoObject` 语义），成功后调用 `saveHardwareVaultKeyWrap` 仅持久化硬件封装（不写入离线快照）；取消/失败不阻塞、不循环、不清 `VaultKey`，下次手动解锁可再次提示，首次离线手动解锁不自动封装。离线模式下应用锁回退禁止联网校验管理员密码，提供重试生物识别或改用用户密钥离线解锁。
+- 解锁后所有明文只在内存。离线状态下搜索、标签过滤、查看、复制（`EXTRA_SENSITIVE`）与本地时钟 TOTP 全部离线可用；顶部常驻离线模式与同步时间提示，禁止一切云端拉取、新增、编辑、删除、标签修改、备份恢复、文本导入导出与扫码登录审批。锁屏/切后台/退出立即清零 `VaultKey` 与明文缓存。
+- 快照写入与擦除/删除由 `OfflineSnapshotCommitter` 的同一互斥锁与单调离线代际串行化，防止并发擦除交错或迟到写回；清除结果按快照、临时文件、硬件别名、包密钥别名与 SecureStore 分项校验，未全部成功时如实提示“离线副本清除未完成”，不宣称成功。
+- 同步/刷新遇到明确 `401`（设备被踢或会话吊销；不含管理员密码错误 `invalid_password`）：立即删除离线包，清空 `SecureStore` 中的硬件封装 `VaultKey`，删除相应 AndroidKeyStore 别名，不保留任何可用离线副本。仅 `/api/mobile/refresh` 明确返回 HTTP `401` 才判为刷新令牌被吊销；`403`、`429`、`5xx`、断网/超时与 `409 refresh_conflict` 均不是吊销，保留离线副本。
 
 ## 5. v3 客户端加密 JSON 备份信封
 

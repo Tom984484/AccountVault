@@ -8,15 +8,14 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import okhttp3.Authenticator
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.Route
-import okio.BufferedSink
 import retrofit2.HttpException
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
@@ -539,7 +538,6 @@ class TokenAuthenticator(
     override fun authenticate(route: Route?, response: Response): Request? {
         val request = response.request
         if (request.header("Authorization") == null) {
-            response.close()
             return null
         }
         val tag = request.tag(SessionTag::class.java)
@@ -549,8 +547,7 @@ class TokenAuthenticator(
             SessionCredentialPolicy.isCurrentTag(tag, requestOrigin, SessionOrigin.baseOrigin(store.baseUrl), session.currentEpoch)
         }
         if (!current || tag == null) {
-            // 旧服务器/旧会话代际的 401：不刷新、不复用、不重放当前 token。
-            response.close()
+            // 旧服务器/旧会话代际的 401：不刷新、不复用、不重放当前 token；由外层拦截器/Retrofit 统一关闭响应体。
             return null
         }
         if (isAdminPasswordRejection(request, response)) {
@@ -558,24 +555,21 @@ class TokenAuthenticator(
             return null
         }
         if (responseCount(response) >= 2) {
-            response.close()
             return null
         }
         val failedAuthorization = request.header("Authorization")
         return when (val outcome = refresher.refreshAfterUnauthorized(tag, failedAuthorization)) {
             is RefreshOutcome.Success -> {
-                response.close()
+                // OkHttp 会在发出 follow-up 请求前自行关闭旧响应体，此处不提前 close。
                 request.newBuilder().header("Authorization", "Bearer ${outcome.accessToken}").build()
             }
             RefreshOutcome.Revoked -> {
                 // TokenRefresher 已调用 session.expire()（递增代际、取消在途、清凭证并广播 Expired）。
-                response.close()
                 null
             }
             is RefreshOutcome.Transient -> {
                 // 断网/超时/429/5xx：写入此请求的独立槽位（旧代际 tag 会被拒绝），外层据 tag 改写原始 401。
                 session.noteTransientFailure(tag, outcome.error)
-                response.close()
                 null
             }
         }
@@ -659,32 +653,27 @@ class RefreshSessionInterceptor(private val store: SecureStore, private val sess
 }
 
 /**
- * R-M1：零知识盲存储写请求（POST/PUT /api/zk/records、PUT /api/zk/tags、DELETE 记录）禁止 OkHttp 透明重放。
- *
- * OkHttp 的 retryOnConnectionFailure 会在“请求已写出但响应丢失”时对另一 route 重放同一请求体：
- * - create 会被重复 POST（第二次可能 409 record_exists），或产生重复记录；
- * - 带旧 version 的 detach PUT 第一次已被服务端提交，重放却返回 409，看起来像“确定冲突未应用”。
- * 这里在应用层拦截器把盲写请求体包成 one-shot，从传输层避免自动重放；认证 401 后的显式刷新重试不受影响。
- * 即使仍有重放（旧客户端/代理），引擎也把所有 409 等无法确证未应用的失败按不确定处理，绝不自动删除新副本。
+ * 识别零知识盲存储写请求（POST/PUT/DELETE /api/zk/records、PUT /api/zk/tags）：
+ * 这些写请求必须路由至禁用连接重试（retryOnConnectionFailure=false）的客户端，避免在“请求已写出但响应丢失”时
+ * 被 OkHttp 透明跨路由重放；同时保留可重复发送的请求体，确保 Access Token 过期收到 401 后 TokenAuthenticator
+ * 完成令牌刷新并重试时不会被 OkHttp 的 isOneShot 检查中止。
  */
-private class BlindWriteNoReplayInterceptor : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        val method = request.method
-        val path = request.url.encodedPath
-        val isBlindWrite = (method == "POST" || method == "PUT" || method == "DELETE") &&
-            (path.contains("/api/zk/records") || path.endsWith("/api/zk/tags"))
-        val body = request.body
-        if (!isBlindWrite || body == null || body.isOneShot()) return chain.proceed(request)
-        val oneShot = object : RequestBody() {
-            override fun contentType() = body.contentType()
-            override fun contentLength() = body.contentLength()
-            override fun writeTo(sink: BufferedSink) {
-                body.writeTo(sink)
-            }
-            override fun isOneShot(): Boolean = true
-        }
-        return chain.proceed(request.newBuilder().method(method, oneShot).build())
+internal fun isBlindWriteRequest(request: Request): Boolean {
+    val method = request.method
+    val path = request.url.encodedPath
+    return (method == "POST" || method == "PUT" || method == "DELETE") &&
+        (path.contains("/api/zk/records") || path.endsWith("/api/zk/tags"))
+}
+
+/** 构造在普通客户端与禁用连接重试的盲写客户端之间分流的 Retrofit Call.Factory。 */
+internal fun createVaultCallFactory(
+    defaultClient: OkHttpClient,
+    blindWriteClient: OkHttpClient,
+): Call.Factory = Call.Factory { request ->
+    if (isBlindWriteRequest(request)) {
+        blindWriteClient.newCall(request)
+    } else {
+        defaultClient.newCall(request)
     }
 }
 
@@ -740,23 +729,25 @@ class NetworkHub(
 
     fun vaultApi(baseUrl: String): VaultApi {
         return vaultApis.getOrPut(baseUrl) {
-            val client = plainClient.newBuilder()
-                .addInterceptor(BlindWriteNoReplayInterceptor())
+            val readClient = plainClient.newBuilder()
                 .addInterceptor(AuthInterceptor(store, session))
                 .addInterceptor(SessionFailureInterceptor(store, session))
                 .authenticator(TokenAuthenticator(refresher, store, session))
                 .build()
-            retrofit(baseUrl, client).create(VaultApi::class.java)
+            val blindWriteClient = readClient.newBuilder()
+                .retryOnConnectionFailure(false)
+                .build()
+            retrofit(baseUrl, createVaultCallFactory(readClient, blindWriteClient)).create(VaultApi::class.java)
         }
     }
 
     fun forceRefreshForStartup(): TokenResponse = refresher.refreshForStartup()
 
-    private fun retrofit(baseUrl: String, client: OkHttpClient): Retrofit {
+    private fun retrofit(baseUrl: String, callFactory: Call.Factory): Retrofit {
         val base = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
         return Retrofit.Builder()
             .baseUrl(base)
-            .client(client)
+            .callFactory(callFactory)
             .addConverterFactory(AppJson.asConverterFactory("application/json".toMediaType()))
             .build()
     }

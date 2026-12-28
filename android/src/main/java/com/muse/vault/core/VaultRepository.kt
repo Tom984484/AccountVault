@@ -340,25 +340,17 @@ class VaultRepository(
 
     /**
      * 在线模式 → 离线模式（严格二选一开关开启）：
-     * 联网全量拉取最新密文 → 设备包密钥加密 → 临时文件/fsync/原子写入 → 持久化 offlineMode=true。
-     * 任一步写入失败都会回滚并保持在线模式，不留下半成品离线包。不触碰独立硬件封装 VaultKey。
+     * 联网全量拉取最新密文 → 在同一 committer 互斥锁内完成设备包密钥准备、快照原子落盘与 offlineMode=true 持久化。
+     * 任一步失败（含元数据写入失败）均在锁内回滚快照并保持在线模式，避免并发擦除交错造成状态撕裂。
      */
     suspend fun enableOfflineModeSnapshot(): Long {
         if (!zk.isActive || !zk.isUnlocked) throw ApiException("请先联网并解锁零知识保险箱，再开启离线模式", 423)
         zk.loadFull()
-        // 允许显式 ensureKey（在 commit 锁内、epoch/有效性校验通过后才创建包密钥）。
-        val savedAt = persistSnapshot(requireExisting = false, prepareCipher = { snapshotCipher.ensureKey() })
-        val modePersisted = try {
-            store.setOfflineMode(true)
-        } catch (_: Exception) {
-            false
-        }
-        if (!modePersisted) {
-            val cleanup = deleteOfflineSnapshotOnly()
-            val suffix = if (cleanup.complete) "" else "；清理未完成：${cleanup.failureSummary()}"
-            throw ApiException("本机安全存储写入失败，离线模式未开启，请重试$suffix", 0)
-        }
-        return savedAt
+        return persistSnapshot(
+            requireExisting = false,
+            prepareCipher = { snapshotCipher.ensureKey() },
+            persistOfflineMode = true,
+        )
     }
 
     /**
@@ -420,7 +412,11 @@ class VaultRepository(
      * epoch + 保险箱仍 Active/Unlocked + 服务器 origin 未变（+ 启用时要求旧快照已存在）。
      * 任意校验失败都会中止并清零明文缓冲，不更新 lastSyncAt、不宣称成功。
      */
-    private fun persistSnapshot(requireExisting: Boolean, prepareCipher: (() -> Unit)? = null): Long {
+    private fun persistSnapshot(
+        requireExisting: Boolean,
+        prepareCipher: (() -> Unit)? = null,
+        persistOfflineMode: Boolean = false,
+    ): Long {
         val expectedEpoch = offlineCommitter.currentEpoch()
         val expectedBaseUrl = store.baseUrl
         val bundle = zk.keyBundleRaw ?: throw ApiException("缺少密钥包，无法写入离线快照", 422)
@@ -442,7 +438,14 @@ class VaultRepository(
             requireExisting = requireExisting,
             valid = valid,
             prepareCipher = prepareCipher,
-            writeMetadata = { store.setOfflineLastSyncAt(savedAt) },
+            writeMetadata = {
+                store.setOfflineLastSyncAt(savedAt)
+                if (persistOfflineMode && !store.setOfflineMode(true)) {
+                    runCatching { store.setOfflineLastSyncAt(0L) }
+                    throw IllegalStateException("offline_mode_persist_failed")
+                }
+            },
+            rollbackOnMetadataFailure = persistOfflineMode,
         )
         if (!committed) {
             throw ApiException("离线包写入已取消或失败（保险箱已锁定、会话已切换或存储不可用），请重试", 0, "offline_aborted")

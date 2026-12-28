@@ -753,11 +753,13 @@ async function auditRegressions() {
   {
     const h = makeEnv();
     const session = await login(h, '203.0.113.11');
-    for (const tag of ['__ALL__', '__all__', '__overview__', '__OVERVIEW__', '全部账号', '未分组', '__UNTAGGED__']) {
+    for (const tag of ['__ALL__', '__all__', '__overview__', '__OVERVIEW__', '__untagged__', '全部账号', '未分组']) {
       const res = await call(h, '/api/accounts/text-export', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, tag }, ip: '203.0.113.40' });
       eq(res.status, 400, 'reserved export target rejected: ' + tag);
       eq(res.json.code, 'reserved_tag_name', 'reserved export code: ' + tag);
     }
+    const untaggedRes = await call(h, '/api/accounts/text-export', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, tag: '__UNTAGGED__' }, ip: '203.0.113.40' });
+    eq(untaggedRes.status, 200, 'exact __UNTAGGED__ export remains available');
     const res = await call(h, '/api/accounts/text-export', { method: 'POST', cookie: session.cookie, csrf: session.csrf, body: { password: ADMIN_PASSWORD, tag: '正常标签' }, ip: '203.0.113.40' });
     eq(res.status, 200, 'non-reserved export remains available');
   }

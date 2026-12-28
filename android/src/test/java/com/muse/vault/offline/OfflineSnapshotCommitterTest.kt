@@ -306,4 +306,20 @@ class OfflineSnapshotCommitterTest {
         assertTrue(read is SnapshotReadResult.Ok)
         assertArrayEquals("metadata-failure".toByteArray(), (read as SnapshotReadResult.Ok).plaintext)
     }
+
+    @Test
+    fun rollbackOnMetadataFailureDeletesSnapshotAndReturnsFalseInsideSameLock() {
+        val plain = "offline-mode-meta-failure".toByteArray()
+        val committed = committer.commit(
+            plaintext = plain,
+            expectedEpoch = 0L,
+            requireExisting = false,
+            valid = { true },
+            writeMetadata = { throw IllegalStateException("offline_mode_persist_failed") },
+            rollbackOnMetadataFailure = true,
+        )
+        assertFalse(committed)
+        assertZero(plain)
+        assertFalse(store.exists())
+    }
 }

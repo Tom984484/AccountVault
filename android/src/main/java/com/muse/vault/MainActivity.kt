@@ -184,11 +184,14 @@ class MainActivity : FragmentActivity() {
                     }
                 }
                 if (locked && auth is AuthState.LoggedIn && unlockFallbackVisible) {
+                    val canFallbackToUserKey = vaultState.offlineMode &&
+                        vaultState.zkMode == ZkModeUi.Active && !vaultState.zkUnlocked
                     AppUnlockPasswordDialog(
                         viewModel = viewModel,
                         notice = unlockNotice,
                         offlineMode = vaultState.offlineMode,
                         canRetryBiometric = cryptoAvailable,
+                        canFallbackToUserKey = canFallbackToUserKey,
                         onRetryBiometric = {
                             if (promptShowing) {
                                 unlockNotice = "系统验证提示仍在处理中，请先完成或取消它"
@@ -196,6 +199,11 @@ class MainActivity : FragmentActivity() {
                                 unlockFallbackVisible = false
                                 unlockNotice = null
                                 authenticate()
+                            }
+                        },
+                        onFallbackToUserKey = {
+                            if (!releaseAppLockToLockedVault()) {
+                                unlockNotice = "当前状态暂无法切换到用户密钥解锁，请重试"
                             }
                         },
                         onDismiss = {
@@ -564,16 +572,19 @@ class MainActivity : FragmentActivity() {
             // 退到后台时系统会取消提示；回到前台后由 onStart 重新发起认证或显示密码回退。
             return
         }
+        val offlineNow = viewModel.state.value.offlineMode
         unlockNotice = when (errorCode) {
             BiometricPrompt.ERROR_USER_CANCELED,
             BiometricPrompt.ERROR_NEGATIVE_BUTTON,
             BiometricPrompt.ERROR_CANCELED ->
-                if (wasHardwareVaultKey) {
-                    "已取消生物识别验证；可重试，或输入管理员密码后继续用用户密钥解锁保险箱"
-                } else {
-                    "已取消生物识别验证，请输入管理员密码解锁"
+                when {
+                    offlineNow -> "已取消生物识别验证；可重试，或改用用户密钥离线解锁保险箱"
+                    wasHardwareVaultKey -> "已取消生物识别验证；可重试，或输入管理员密码后继续用用户密钥解锁保险箱"
+                    else -> "已取消生物识别验证，请输入管理员密码解锁"
                 }
-            else -> errString.toString().ifBlank { "生物识别验证失败，请输入管理员密码解锁" }
+            else -> errString.toString().ifBlank {
+                if (offlineNow) "生物识别验证失败；可重试，或改用用户密钥离线解锁" else "生物识别验证失败，请输入管理员密码解锁"
+            }
         }
         unlockFallbackVisible = true
     }
@@ -631,7 +642,9 @@ private fun AppUnlockPasswordDialog(
     notice: String?,
     offlineMode: Boolean,
     canRetryBiometric: Boolean,
+    canFallbackToUserKey: Boolean,
     onRetryBiometric: () -> Unit,
+    onFallbackToUserKey: () -> Unit,
     onDismiss: () -> Unit,
     onUnlocked: () -> Unit,
 ) {
@@ -657,7 +670,7 @@ private fun AppUnlockPasswordDialog(
     }
     val cooldownSeconds = ((cooldownUntil - nowMs).coerceAtLeast(0L) + 999L) / 1000L
     val submit: () -> Unit = submit@{
-        if (busy) return@submit
+        if (busy || offlineMode) return@submit
         val current = password
         if (current.isEmpty()) {
             error = "请输入管理员密码"
@@ -686,7 +699,7 @@ private fun AppUnlockPasswordDialog(
                 }
         }
     }
-    val confirmEnabled = !busy && password.isNotEmpty() && cooldownSeconds == 0L
+    val confirmEnabled = !offlineMode && !busy && password.isNotEmpty() && cooldownSeconds == 0L
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
@@ -700,7 +713,7 @@ private fun AppUnlockPasswordDialog(
                     secondaryStyle = MaterialTheme.typography.titleSmall,
                 )
                 Text(
-                    text = "解锁保险箱",
+                    text = if (offlineMode) "离线解锁保险箱" else "解锁保险箱",
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.accent,
                 )
@@ -710,7 +723,7 @@ private fun AppUnlockPasswordDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = if (offlineMode) {
-                        "当前处于离线只读模式，管理员密码需要联网由服务器校验；建议点击下方重试本机生物识别或锁屏凭据完成解锁。"
+                        "当前处于离线只读模式，不会发起联网管理员密码校验。请重试本机生物识别/设备锁屏验证，或直接改用用户密钥离线解锁。"
                     } else {
                         "验证身份后继续查看账号与验证码。当前需要使用管理员密码完成本机解锁。"
                     },
@@ -739,26 +752,28 @@ private fun AppUnlockPasswordDialog(
                         color = colors.danger,
                     )
                 }
-                MusePasswordField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = "管理员密码",
-                    placeholder = "ADMIN_PASSWORD",
-                    enabled = !busy && cooldownSeconds == 0L,
-                    imeAction = ImeAction.Done,
-                    onImeAction = submit,
-                )
-                Text(
-                    text = "管理员密码由服务器校验，仅用于本次解锁，不会保存到本机。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textSecondary,
-                )
-                if (cooldownSeconds > 0L) {
-                    Text(
-                        text = "尝试次数过多，请 $cooldownSeconds 秒后再试。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.danger,
+                if (!offlineMode) {
+                    MusePasswordField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = "管理员密码",
+                        placeholder = "ADMIN_PASSWORD",
+                        enabled = !busy && cooldownSeconds == 0L,
+                        imeAction = ImeAction.Done,
+                        onImeAction = submit,
                     )
+                    Text(
+                        text = "管理员密码由服务器校验，仅用于本次解锁，不会保存到本机。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                    )
+                    if (cooldownSeconds > 0L) {
+                        Text(
+                            text = "尝试次数过多，请 $cooldownSeconds 秒后再试。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.danger,
+                        )
+                    }
                 }
                 if (canRetryBiometric) {
                     TextButton(
@@ -772,26 +787,41 @@ private fun AppUnlockPasswordDialog(
             }
         },
         confirmButton = {
-            TextButton(
-                enabled = confirmEnabled || busy,
-                onClick = submit,
-            ) {
-                if (busy) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(15.dp),
+            if (offlineMode) {
+                if (canFallbackToUserKey) {
+                    TextButton(
+                        onClick = onFallbackToUserKey,
+                        enabled = !busy,
+                    ) {
+                        Text(
+                            text = "改用用户密钥离线解锁",
                             color = colors.accent,
-                            strokeWidth = 2.dp,
+                            fontWeight = FontWeight.SemiBold,
                         )
-                        Spacer(Modifier.size(7.dp))
-                        Text("正在验证…", color = colors.accent)
                     }
-                } else {
-                    Text(
-                        text = "验证并解锁",
-                        color = if (confirmEnabled) colors.accent else colors.textSecondary,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                }
+            } else {
+                TextButton(
+                    enabled = confirmEnabled || busy,
+                    onClick = submit,
+                ) {
+                    if (busy) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                color = colors.accent,
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.size(7.dp))
+                            Text("正在验证…", color = colors.accent)
+                        }
+                    } else {
+                        Text(
+                            text = "验证并解锁",
+                            color = if (confirmEnabled) colors.accent else colors.textSecondary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             }
         },

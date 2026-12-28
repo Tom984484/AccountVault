@@ -312,6 +312,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     private fun writeBlocked(): ApiException? {
         val current = _state.value
         return when {
+            appLocked -> ApiException("应用已锁定，请先验证身份后再操作", 423, "app_locked")
             current.offlineMode -> ApiException("离线只读模式下不可新增、编辑、删除账号或修改标签，也不可导入导出；请先在「离线模式」中关闭开关切回在线模式后再试", 0, "offline_read_only")
             current.zkMode == ZkModeUi.Active && !current.zkUnlocked -> ApiException("保险箱已锁定，请先输入用户密钥或完成生物识别解锁", 423, "vault_locked")
             current.zkMode == ZkModeUi.Unknown || current.zkMode == ZkModeUi.Migrating ->
@@ -1033,16 +1034,16 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 return
             }
             val generation = unlockGate.current()
+            val expectedServer = container.store.baseUrl
             _state.update { it.copy(offlineBusy = true, offlineNotice = null) }
             viewModelScope.launch {
                 try {
                     val savedAt = withContext(Dispatchers.IO) { container.repository.enableOfflineModeSnapshot() }
-                    if (!unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn) ||
-                        !_state.value.zkUnlocked || _state.value.zkMode != ZkModeUi.Active
-                    ) {
+                    if (_auth.value !is AuthState.LoggedIn || container.store.baseUrl != expectedServer) {
                         _state.update { it.copy(offlineBusy = false) }
                         return@launch
                     }
+                    // 离线包与持久化标记均已落盘：即便在途期间应用切后台/锁定，也必须同步内存状态与磁盘一致，避免撕裂。
                     container.exportAuthorizer.cancel()
                     cancelPendingSafImport()
                     _state.update {
@@ -1058,8 +1059,12 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                             offlineNotice = "已开启离线模式（只读）。快照同步时间：${formatDateTime(savedAt)}",
                         )
                     }
-                    loadFirstPage(showLoading = false)
-                    emitToast("已开启离线模式（只读），所有在线写入与云端拉取已停用")
+                    if (unlockGate.isValid(generation, foreground, appLocked, true) &&
+                        _state.value.zkUnlocked && _state.value.zkMode == ZkModeUi.Active
+                    ) {
+                        loadFirstPage(showLoading = false)
+                        emitToast("已开启离线模式（只读），所有在线写入与云端拉取已停用")
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ApiException) {
@@ -1099,23 +1104,26 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                 return
             }
             val generation = unlockGate.current()
+            val expectedServer = container.store.baseUrl
             _state.update { it.copy(offlineBusy = true, offlineNotice = null) }
             viewModelScope.launch {
                 try {
                     val cleanup = withContext(Dispatchers.IO) { container.repository.switchToOnlineMode() }
-                    if (!unlockGate.isValid(generation, foreground, appLocked, _auth.value is AuthState.LoggedIn) ||
-                        !_state.value.zkUnlocked || _state.value.zkMode != ZkModeUi.Active
-                    ) {
+                    if (_auth.value !is AuthState.LoggedIn || container.store.baseUrl != expectedServer) {
                         _state.update { it.copy(offlineBusy = false) }
                         return@launch
                     }
                     val wrap = readHardwareWrapExists()
-                    if (!unlockGate.isCurrent(generation) || !_state.value.zkUnlocked) return@launch
+                    if (_auth.value !is AuthState.LoggedIn || container.store.baseUrl != expectedServer) {
+                        _state.update { it.copy(offlineBusy = false) }
+                        return@launch
+                    }
                     val cleanupWarn = if (cleanup.complete) {
                         null
                     } else {
                         "已切回在线模式，但本机离线快照清理未完全确认（${cleanup.failureSummary()}），下次启动将继续清理。"
                     }
+                    // 磁盘离线快照与 offlineMode=false 已提交：即使应用已切后台/锁定也同步内存状态并复位 offlineBusy。
                     _state.update {
                         it.copy(
                             offlineBusy = false,
@@ -1128,8 +1136,12 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
                             zkStatusError = null,
                         )
                     }
-                    loadFirstPage(showLoading = false)
-                    emitToast("已关闭离线模式，切回在线模式并清除本地离线包")
+                    if (unlockGate.isValid(generation, foreground, appLocked, true) &&
+                        _state.value.zkUnlocked && _state.value.zkMode == ZkModeUi.Active
+                    ) {
+                        loadFirstPage(showLoading = false)
+                        emitToast("已关闭离线模式，切回在线模式并清除本地离线包")
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ApiException) {
@@ -1697,9 +1709,16 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun setTheme(theme: AppTheme) = container.store.setTheme(theme)
-    fun setBiometricLock(enabled: Boolean) = container.store.setBiometricLock(enabled)
-    fun setBlockScreenshots(enabled: Boolean) = container.store.setBlockScreenshots(enabled)
+    fun setBiometricLock(enabled: Boolean) {
+        if (appLocked) return
+        container.store.setBiometricLock(enabled)
+    }
+    fun setBlockScreenshots(enabled: Boolean) {
+        if (appLocked) return
+        container.store.setBlockScreenshots(enabled)
+    }
     fun setClipboardClearSeconds(seconds: Int) {
+        if (appLocked) return
         container.store.setClipboardClearSeconds(seconds)
         if (seconds <= 0) container.clipboard.cancelPendingClear()
     }
@@ -2039,6 +2058,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     /* ==================== 敏感字段按需读取 ==================== */
 
     fun revealSecret(accountId: String, onDone: (Result<RevealedSecret>) -> Unit = {}) {
+        if (appLocked || _auth.value !is AuthState.LoggedIn || (isV3() && !_state.value.zkUnlocked)) {
+            onDone(Result.failure(ApiException("应用已锁定，请重新解锁后再查看", 423, "app_locked")))
+            return
+        }
         viewModelScope.launch {
             val existing = _state.value.revealed[accountId]
             if (existing != null) {
@@ -2048,7 +2071,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
             try {
                 val response = withContext(Dispatchers.IO) { container.repository.reveal(accountId) }
                 // 在途期间已锁定/退出：不缓存迟到的明文。
-                if (_auth.value !is AuthState.LoggedIn || (isV3() && !_state.value.zkUnlocked)) {
+                if (appLocked || _auth.value !is AuthState.LoggedIn || (isV3() && !_state.value.zkUnlocked)) {
                     onDone(Result.failure(ApiException("保险箱已锁定，请重新解锁后再查看", 423)))
                     return@launch
                 }
@@ -2075,6 +2098,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun copyPassword(accountId: String) {
+        if (appLocked) {
+            emitToast("应用已锁定，请先验证身份")
+            return
+        }
         val account = _state.value.accounts.firstOrNull { it.id == accountId } ?: return
         if (!account.hasPassword) {
             emitToast("该账号没有保存密码")
@@ -2088,7 +2115,7 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             try {
                 val response = withContext(Dispatchers.IO) { container.repository.reveal(accountId) }
-                if (_auth.value !is AuthState.LoggedIn || (isV3() && !_state.value.zkUnlocked)) {
+                if (appLocked || _auth.value !is AuthState.LoggedIn || (isV3() && !_state.value.zkUnlocked)) {
                     emitToast("保险箱已锁定，未复制密码")
                     return@launch
                 }
@@ -2332,6 +2359,10 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
      * 服务器验证失败（401/429/网络错误）一律返回失败。
      */
     fun reauthenticateAdmin(password: String, onDone: (Result<Unit>) -> Unit) {
+        if (_state.value.offlineMode) {
+            onDone(Result.failure(ApiException("离线模式下不发起联网管理员密码校验，请改用本机生物识别或用户密钥离线解锁", 0, "offline_read_only")))
+            return
+        }
         if (password.isEmpty()) {
             onDone(Result.failure(ApiException("请输入管理员密码", 400)))
             return
@@ -2506,6 +2537,9 @@ class VaultViewModel(private val container: AppContainer) : ViewModel() {
     suspend fun revokeDevice(deviceId: String): Result<SimpleResponse> {
         if (_state.value.offlineMode) {
             return Result.failure(ApiException("离线只读模式下不可管理或退出云端设备，请先切回在线模式", 0, "offline_read_only"))
+        }
+        if (appLocked) {
+            return Result.failure(ApiException("应用已锁定，请先验证身份后再管理设备", 423, "app_locked"))
         }
         return try {
             val response = withContext(Dispatchers.IO) { container.repository.deleteSession(deviceId) }

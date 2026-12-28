@@ -1985,4 +1985,49 @@ class ZkVaultEngineTest {
         assertEquals(9, engine.currentTagsVersion)
         assertEquals(engine.currentTags, ZkCodec.decryptTags(vaultKey, engine.currentTagsCiphertext!!))
     }
+
+    @Test
+    fun concurrentLockDuringWritesNeverEncryptsWithZeroKeyOrRepopulatesCache() {
+        val fake = FakeApi()
+        val r1 = dto("11111111-1111-4111-8111-111111111111", 1, plain(account = "one@example.com", tags = listOf("旧标签")))
+        val r2 = dto("22222222-2222-4222-8222-222222222222", 1, plain(account = "two@example.com", tags = listOf("旧标签")))
+        val engine = setUpActive(fake, fullResponse(listOf(r1, r2), listOf("旧标签"), cursor = 10, tagsVersion = 2))
+        kotlinx.coroutines.runBlocking { engine.refreshStatus() }
+        engine.unlockWithUserKey(userKey)
+        kotlinx.coroutines.runBlocking { engine.loadFull() }
+        fake.calls.clear()
+
+        val zeroKey = ByteArray(32)
+        val uploadedPuts = ArrayList<Pair<String, String>>()
+        fake.putRecord = { id, req ->
+            uploadedPuts.add(id to req.ciphertext)
+            // 模拟首条记录上传期间主线程切后台触发 lock() 清零引擎主密钥
+            engine.lock()
+            ZkRecordWriteResponse(ok = true, record = ZkRecordDto(id = id, version = req.version + 1, createdAt = 1, updatedAt = masterNow))
+        }
+
+        try {
+            kotlinx.coroutines.runBlocking { engine.renameTag("旧标签", "新标签") }
+            org.junit.Assert.fail("lock() during renameTag must abort remaining writes with vault_locked")
+        } catch (e: ApiException) {
+            assertEquals(423, e.status)
+            assertEquals("vault_locked", e.code)
+        }
+
+        // 仅首条已发出，且该密文必须能用原始有效 vaultKey 正常解密，绝不能使用全零密钥加密
+        assertEquals(1, uploadedPuts.size)
+        val (firstId, firstCt) = uploadedPuts.single()
+        val decrypted = ZkCodec.decryptRecord(vaultKey, firstId, firstCt)
+        assertEquals(listOf("新标签"), decrypted.tags)
+        try {
+            ZkCodec.decryptRecord(zeroKey, firstId, firstCt)
+            org.junit.Assert.fail("ciphertext must never be decryptable with an all-zero key")
+        } catch (_: ZkCryptoException) {
+            // expected
+        }
+        // lock 后缓存必须保持清空，不能被并发返回的结果重新塞回明文
+        assertFalse(engine.isUnlocked)
+        assertEquals(0, engine.recordCount)
+        assertTrue(engine.currentTags.isEmpty())
+    }
 }

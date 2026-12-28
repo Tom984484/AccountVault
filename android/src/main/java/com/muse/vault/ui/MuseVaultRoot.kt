@@ -75,6 +75,7 @@ fun MuseVaultRoot(
         }
     }
 
+    val appLocked = locked && auth is AuthState.LoggedIn
     Box(modifier = Modifier.fillMaxSize()) {
         NavHost(
             navController = navController,
@@ -83,9 +84,9 @@ fun MuseVaultRoot(
         ) {
             composable("splash") { SplashScreen() }
             composable("login") { LoginScreen(viewModel) }
-            composable("vault") { VaultScreen(viewModel) }
+            composable("vault") { VaultScreen(viewModel = viewModel, appLocked = appLocked) }
         }
-        if (locked && auth is AuthState.LoggedIn) {
+        if (appLocked) {
             AppLockOverlay(onRequestUnlock = onRequestUnlock)
         }
     }
