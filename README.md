@@ -1,4 +1,4 @@
-# 账号保险箱（AccountVault）v1.4.1
+# 账号保险箱（AccountVault）v1.4.1（项目还在迭代更新完善中，功能稳定性和安全性上暂时不建议使用）
 
 私人账号与 2FA 管理工具：后端是一个 **单文件 Cloudflare Worker（`backend/worker.js`）+ D1**，同一份 Worker 同时提供内嵌网页端（Web）与移动端 API；客户端是 Kotlin + Jetpack Compose 编写的原生 Android 应用。部署只需要一个 Worker、一个 D1 数据库和两个 Secret，不引入 Durable Objects、WASM、KV、R2 或其他付费组件，也不要求使用命令行。
 
