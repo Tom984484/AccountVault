@@ -17,7 +17,7 @@ interface MobileAuthApi {
     suspend fun login(@Body body: LoginRequest): TokenResponse
 
     @POST("api/mobile/refresh")
-    suspend fun refresh(@Body body: RefreshRequest, @Tag sessionTag: Any?): TokenResponse
+    suspend fun refresh(@Body body: RefreshRequest, @Tag sessionTag: SessionTag?): TokenResponse
 
     @POST("api/mobile/pair/exchange")
     suspend fun pairExchange(@Body body: PairExchangeRequest): TokenResponse

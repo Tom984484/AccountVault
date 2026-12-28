@@ -1,14 +1,19 @@
 package com.muse.vault
 
 import com.muse.vault.core.ApiException
+import com.muse.vault.core.AppJson
+import com.muse.vault.core.MobileAuthApi
 import com.muse.vault.core.RefreshFailurePolicy
 import com.muse.vault.core.RefreshOutcome
+import com.muse.vault.core.RefreshRequest
 import com.muse.vault.core.SessionCredentialPolicy
 import com.muse.vault.core.SessionOrigin
 import com.muse.vault.core.SessionTag
 import com.muse.vault.core.parseHttpException
+import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -20,6 +25,8 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.HttpException
+import retrofit2.Retrofit
+import retrofit2.converter.kotlinx.serialization.asConverterFactory
 
 /**
  * AV-A02 / AV-A03 / AV-A06 的纯 JVM 策略测试：
@@ -165,5 +172,47 @@ class SessionSecurityTest {
         assertEquals("only the request that received this 401 can expire its own session epoch/tag", tag, parsed.sessionTag)
         // 无请求 tag 的错误（例如纯本地策略错误）不得凭空获得吊销凭据。
         assertEquals(null, ApiException("local", 401, "invalid_token").sessionTag)
+    }
+
+    @Test
+    fun retrofitRefreshAttachesSessionTagUnderSessionTagClassKey() {
+        val expectedTag = SessionTag(origin = a, epoch = 7L)
+        var capturedRequest: Request? = null
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                capturedRequest = chain.request()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"ok":true,"accessToken":"acc-new","refreshToken":"ref-new"}"""
+                            .toResponseBody("application/json".toMediaType()),
+                    )
+                    .build()
+            }
+            .build()
+        val api = Retrofit.Builder()
+            .baseUrl("https://vault-a.example.com/")
+            .client(client)
+            .addConverterFactory(AppJson.asConverterFactory("application/json".toMediaType()))
+            .build()
+            .create(MobileAuthApi::class.java)
+
+        val response = runBlocking {
+            api.refresh(RefreshRequest("device-1234567890123456", "ref-old"), expectedTag)
+        }
+        assertEquals("acc-new", response.accessToken)
+        assertEquals("ref-new", response.refreshToken)
+        val req = capturedRequest!!
+        // 回归核心：MobileAuthApi.refresh 的 @Tag 必须声明为 SessionTag?（不能是 Any?），
+        // 否则 Retrofit 会以 Object.class 存 tag，导致 request.tag(SessionTag::class.java) 永远为 null、
+        // 冷启动自动登录必报 409 session_changed。
+        val attached = req.tag(SessionTag::class.java)
+        assertEquals(expectedTag, attached)
+        assertTrue(SessionCredentialPolicy.isCurrentTag(attached, SessionOrigin.requestOrigin(req.url), a, 7L))
+        assertFalse(SessionCredentialPolicy.isCurrentTag(attached, SessionOrigin.requestOrigin(req.url), a, 8L))
+        assertFalse(SessionCredentialPolicy.isCurrentTag(attached, SessionOrigin.requestOrigin(req.url), b, 7L))
     }
 }

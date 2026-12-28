@@ -13,6 +13,8 @@ const TEST = path.join(ROOT, 'android', 'src', 'test', 'java', 'com', 'muse', 'v
 const readKt = (relPath, base = MAIN) => readFileSync(path.join(base, relPath), 'utf8');
 
 const MODIFIED_MAIN_FILES = [
+  'core/ApiService.kt',
+  'core/Network.kt',
   'core/offline/OfflineKeyWrap.kt',
   'core/offline/OfflineModePolicy.kt',
   'core/zk/ZkVaultEngine.kt',
@@ -36,6 +38,7 @@ const MODIFIED_MAIN_FILES = [
 const MODIFIED_TEST_FILES = [
   'OfflineWrapPolicyTest.kt',
   'OfflineModePolicyTest.kt',
+  'SessionSecurityTest.kt',
 ];
 
 /* ==================== 任务 1：硬件封装 v2 加密与解封真实向量测试 ==================== */
@@ -723,5 +726,23 @@ test('Static Kotlin check: all required symbols/imports/OptIn annotations resolv
     }
   }
   assert.deepEqual(missingImports, [], `Missing imports detected:\n${missingImports.join('\n')}`);
+});
+
+test('Cold-start auto-login regression: MobileAuthApi.refresh binds @Tag as SessionTag? (never Any?)', () => {
+  const apiServiceKt = stripKotlinComments(readKt('core/ApiService.kt'));
+  const networkKt = stripKotlinComments(readKt('core/Network.kt'));
+
+  assert.ok(
+    /fun\s+refresh\s*\([^)]*@Tag\s+sessionTag\s*:\s*SessionTag\?/.test(apiServiceKt),
+    'MobileAuthApi.refresh @Tag parameter must be typed SessionTag? so OkHttp request.tag(SessionTag::class.java) finds it',
+  );
+  assert.ok(
+    !/@Tag\s+sessionTag\s*:\s*Any\?/.test(apiServiceKt),
+    'MobileAuthApi.refresh must never type @Tag as Any? (causes Retrofit to key tag under Object.class)',
+  );
+  assert.ok(
+    networkKt.includes('request.tag(SessionTag::class.java) ?: (request.tag() as? SessionTag)'),
+    'RefreshSessionInterceptor should support both SessionTag::class.java and untyped tag fallback',
+  );
 });
 

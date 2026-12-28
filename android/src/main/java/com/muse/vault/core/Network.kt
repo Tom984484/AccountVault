@@ -646,7 +646,7 @@ class SessionFailureInterceptor(private val store: SecureStore, private val sess
 class RefreshSessionInterceptor(private val store: SecureStore, private val session: SessionManager) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val tag = request.tag(SessionTag::class.java)
+        val tag = request.tag(SessionTag::class.java) ?: (request.tag() as? SessionTag)
         val requestOrigin = SessionOrigin.requestOrigin(request.url)
         val current = session.withCredentialLock {
             SessionCredentialPolicy.isCurrentTag(tag, requestOrigin, SessionOrigin.baseOrigin(store.baseUrl), session.currentEpoch)
