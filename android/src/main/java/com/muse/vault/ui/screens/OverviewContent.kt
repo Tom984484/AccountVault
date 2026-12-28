@@ -356,8 +356,8 @@ private fun OverviewHeroCard(
                         readOnly && total == 0 -> "离线快照暂无账号"
                         readOnly -> "离线快照只读浏览"
                         total == 0 -> "还没有账号，先添加第一条记录"
-                        withTotp == total -> "全部账号运行正常"
-                        else -> "账号库运行正常"
+                        withTotp == total -> "全部账号已开启 2FA"
+                        else -> "${(total - withTotp).coerceAtLeast(0)} 个账号未开启 2FA"
                     },
                     style = MaterialTheme.typography.titleLarge,
                     color = colors.textPrimary,

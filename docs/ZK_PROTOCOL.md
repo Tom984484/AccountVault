@@ -183,12 +183,12 @@ finalize，保留 `migrating` 供续传。中断后的页面用服务器密钥�
   408/409/425/429，如 400/422）才补偿 DELETE 新副本并回源**；409 绝不当作明确拒绝补偿。明确 400/422
   补偿的旧路径保留，补偿失败仍如实报告并回源。普通 `updateAccount`/备份覆盖 PUT 仍按既有抛错处理，
   不自动删除，未改 pending。
-- **Android 透明重放防护（`BlindWriteNoReplayInterceptor`）**：对 `/api/zk/records`、`/api/zk/tags` 的
-  POST/PUT/DELETE 盲写把 `RequestBody.isOneShot=true`，避免 OkHttp 4.12 跨 route 透明重放造成重复 POST
-  或旧 version detach 已被首次提交、重放却回 409 的假象；401 后的显式认证刷新重试仍由 `Authenticator`
-  允许（已独立审查 OkHttp 字节码：401 直接走 authenticator，408/503/421 才检查 oneShot）。即使仍有重放
-  （旧客户端/代理等），也由引擎的 409 不确定分支兜底、绝不自动删新副本。该结论仅来自纯 JVM 故障注入测试
-  与字节码审查，**未做真机真实网络验证**。
+- **Android 透明重放防护（`createVaultCallFactory`）**：对 `/api/zk/records`、`/api/zk/tags` 的
+  POST/PUT/DELETE 盲写通过 `createVaultCallFactory` 分流到 `retryOnConnectionFailure(false)` 的客户端，
+  避免 OkHttp 在“请求已写出但响应丢失”时跨 route 透明重放造成重复 POST 或旧 version detach 的 409 假象；
+  请求体保持可重复发送（不使用 `isOneShot()`），401 后 `TokenAuthenticator` 完成刷新并重试仍可正常完成。
+  即使仍有外部代理/旧客户端触发重放，也由引擎的 409 不确定分支兜底、绝不自动删新副本。该结论来自纯 JVM
+  测试与代码审查，**未做真机真实网络验证**。
 - **待确认模型字段（Android）**：`BatchImportResponse.pending`、`BackupImportResponse.pending/warnings/
   tagWarning` 均有默认值以兼容旧响应；`VaultViewModel`/`TextTransferSheet`/`BackupSheet` 把“待确认”
   单列且不计成功，备份部分结果分别显示新增/跳过/覆盖/待确认与标签告警。两端都没有跨进程幂等日志；
@@ -273,6 +273,8 @@ Android 解锁 VaultKey 后生成自己的临时 P-256 密钥对：
   - **开启离线模式（在线 → 离线）**：联网拉取完整 `v3` 快照（记录密文、`tagsCiphertext`、`tagsVersion`、`zk_key_bundle`、cursor），在内存用 Android Keystore 非导出 AES-256-GCM 包密钥加密成单一私密包，并在 `OfflineSnapshotCommitter` 单一互斥锁内原子完成临时文件写入、`fsync`、替换 `filesDir/offline_vault/vault_snapshot.v3` 与 `offlineMode=true` 持久化（元数据失败则锁内回滚删除快照）。目录/文件仅应用私有权限；`allowBackup=false` 与 `data_extraction_rules.xml` 继续排除云备份和设备迁移。
   - **关闭离线模式（离线 → 在线）**：先联网校验 `/api/zk/status` 与当前 `VaultKey` 仍匹配服务端最新密钥包并全量刷新云端数据，确认成功后再经 `OfflineSnapshotCommitter.wipe` 删除本机离线快照与包密钥并置 `offlineMode=false`，同时保留独立的硬件封装 `VaultKey`。
 - 独立硬件封装与离线解锁：用户密钥经同一 KDF 解包 `VaultKey`；或启用生物识别时由独立 AndroidKeyStore `setUserAuthenticationRequired(true)` 密钥（auth-per-use）包装 `VaultKey`，用 `BiometricPrompt(CryptoObject)` 解封。硬件封装密文与 IV 存于 `SecureStore`，独立于离线快照的创建与删除。
+  - **硬件封装 v2 格式**：认证明文为 `version(1B=0x02) || SHA-256(UTF8("AccountVault|offline-vault-key-wrap|v2|" + baseUrl))(32B) || rawVaultKey(32B)`（65 字节），系统认证成功后用单次 `doFinal()` 加密，密文 81 字节（含 16 字节 GCM 标签）、IV 12 字节；不调用 `updateAAD`，以域哈希常量时间绑定 `baseUrl`。解封兼容旧版 v1 的 48 字节密文（认证成功后补 `updateAAD("AccountVault|offline-vault-key-wrap|v1|" + baseUrl)`）。Keystore 别名基名 `av_offline_vaultkey_wrap_v1`（API 30+ 实际为 `_v2`），auth-per-use。
+  - **独立设置入口**：侧边栏「安全设置 → 快捷生物识别解锁（零知识）」可手动开启、重新封装或清除硬件封装，独立于在线/离线模式与离线快照；`beginUnwrap` 只加载已存在密钥，缺失返回 `KEY_MISSING`、绝不隐式新建；`finishWrap` 在 `doFinal()` 前读取 IV。包装结果（IV + 密文）存于 `SecureStore`。
 - **应用锁一次解封与首次在线手动解锁后的自动封装**：Active 且已有上述硬件封装、保险箱仍锁定时，应用启动锁直接复用 `OfflineKeyWrap.beginUnwrap` 的 `CryptoObject` 解封 `VaultKey`，一次认证同时解除应用锁并进入保险箱（Legacy/Unknown/Migrating/无封装/已解锁仍走既有 `AuthCrypto`）；成功回调迟到至后台时 raw 立即清零、保险箱保持锁定，回前台由门禁重验。首次用用户密钥在线手动解锁成功且已开启生物识别锁、尚无有效封装时仅提示一次自动封装（`OfflineKeyWrap.beginWrap` 的同一 `CryptoObject` 语义），成功后调用 `saveHardwareVaultKeyWrap` 仅持久化硬件封装（不写入离线快照）；取消/失败不阻塞、不循环、不清 `VaultKey`，下次手动解锁可再次提示，首次离线手动解锁不自动封装。离线模式下应用锁回退禁止联网校验管理员密码，提供重试生物识别或改用用户密钥离线解锁。
 - 解锁后所有明文只在内存。离线状态下搜索、标签过滤、查看、复制（`EXTRA_SENSITIVE`）与本地时钟 TOTP 全部离线可用；顶部常驻离线模式与同步时间提示，禁止一切云端拉取、新增、编辑、删除、标签修改、备份恢复、文本导入导出与扫码登录审批。锁屏/切后台/退出立即清零 `VaultKey` 与明文缓存。
 - 快照写入与擦除/删除由 `OfflineSnapshotCommitter` 的同一互斥锁与单调离线代际串行化，防止并发擦除交错或迟到写回；清除结果按快照、临时文件、硬件别名、包密钥别名与 SecureStore 分项校验，未全部成功时如实提示“离线副本清除未完成”，不宣称成功。

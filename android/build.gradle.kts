@@ -22,8 +22,8 @@ android {
         applicationId = "com.muse.vault"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.4.1"
+        versionCode = 10
+        versionName = "2.0.0"
         vectorDrawables { useSupportLibrary = true }
     }
 

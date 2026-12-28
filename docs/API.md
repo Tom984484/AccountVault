@@ -1,6 +1,6 @@
 # 账号保险箱（AccountVault）HTTP API
 
-`backend/worker.js` 同时提供网页端页面与 JSON API（v1.4.1）。本文按当前实现整理接口、认证方式与字段；字段名以代码中的 JSON 键名为准。v1.4.1 是 v1.4.0 之后的定向收尾补丁，仅做 1 次定向增量复核，未开启新一轮全量独立审计。v3 零知识协议的字节级定义（KDF 参数、AAD、密文信封、备份信封）见 [ZK_PROTOCOL.md](ZK_PROTOCOL.md)，本文不重复推导，只描述 HTTP 层的请求、响应与错误。
+`backend/worker.js` 同时提供网页端页面与 JSON API（当前对外版本 v2.0.0，Android `versionCode` 10）。本文按当前实现整理接口、认证方式与字段；字段名以代码中的 JSON 键名为准。v3 零知识协议的字节级定义（KDF 参数、AAD、密文信封、备份信封）见 [ZK_PROTOCOL.md](ZK_PROTOCOL.md)，本文不重复推导，只描述 HTTP 层的请求、响应与错误。
 
 ## 约定
 
@@ -128,13 +128,14 @@
 
 `POST /api/accounts/text-export`、`POST /api/backup/export`、`POST /api/backup/import`、`POST /api/maintenance/upgrade-v1`、`POST /api/mobile/reauth` 以及 v3 的 `POST /api/zk/migration/start` 都要求请求体中的 `password` 等于 `ADMIN_PASSWORD`，并共用同一套二次验密限流：
 
-- 命名空间 1：`reauth:<principal>|ip:<ip>`，`principal` 为网页 `session:<sid>` 或移动设备 `mdev:<storeId>`；15 分钟窗口内 5 次额度，超限后指数退避锁定（60 秒起，最长 3600 秒）。
-- 命名空间 2（宽松兜底）：`reauth-principal:<principal>`，同一会话/设备跨多个 IP 轮换时的总失败额度，15 分钟窗口内 30 次；两个闸门同时生效、取较严者。成功只清除该 principal 的两个命名空间。
+- 命名空间 1（客户端 IP 跨会话/设备兜底）：`reauth-ip:<ip>`，只按客户端 IP 计数；15 分钟窗口内 15 次额度，超限后指数退避锁定（60 秒起，最长 3600 秒）。即使攻击者不断新建设备或会话，同一 IP 的二次验密尝试总数仍受限。
+- 命名空间 2（会话/设备 + IP）：`reauth:<principal>|ip:<ip>`，`principal` 为网页 `session:<sid>` 或移动设备 `mdev:<storeId>`；15 分钟窗口内 5 次额度，超限后指数退避锁定（60 秒起，最长 3600 秒）。
+- 命名空间 3（宽松兜底，跨 IP）：`reauth-principal:<principal>`，同一会话/设备跨多个 IP 轮换时的总失败额度，15 分钟窗口内 30 次。三个桶同时生效、取较严者；成功时清除本次的 IP 桶、主体 + IP 桶与该 principal 桶。
 - 空密码/非字符串在进入限流前直接返回 `400 { error: "请输入管理员密码", code: "password_required" }`，不消耗额度；`/api/mobile/reauth` 同样如此。
 - 密码错误：`401`，带 `code: "invalid_password"`（各接口保留自己的 `error` 文案）；本次失败刚好触发锁定时直接返回 `429`。锁定期间即使密码正确也返回 `429`。
 - 限流：`429 { error, code: "too_many_attempts", retryAfterSeconds }`，响应头 `Retry-After: <秒>`。限流状态 CAS 重试耗尽或无法确认写入时按 fail-closed 返回 `429`（保底等待 ≥3 秒）。
 - 与主登录的 `ip:<ip>` / `global:admin` 计数完全隔离，互不重置；`/api/zk/migration/start` 复用本闸门，不能用于绕过二次验密防爆破。
-- **v1.4.1 预占顺序**：`verifyAdminPasswordForReauth` 先对 IP 范围原子预占/读取；若 IP 范围已锁（`gate.blocked`），直接按限流拒绝（内部 `reason=rate_limited`；HTTP 层仍为既有 `429 { error, code: "too_many_attempts", retryAfterSeconds }` + `Retry-After`），**不再预占或消耗** `reauth-principal:<principal>` 跨 IP 兜底桶，避免一个已封禁 IP 污染其他 IP 的合法使用者额度。仅 IP 范围未锁时才预占 `reauth-principal:<principal>` 桶，再验密；两个桶仍同时生效、取较严者，IP 桶的锁定与 fail-closed 语义不弱化。
+- **预占顺序（v1.4.1 起）**：`verifyAdminPasswordForReauth` 依次预占 `reauth-ip:<ip>`（15 次/15 分钟）→ `reauth:<principal>|ip:<ip>`（5 次/15 分钟）→ `reauth-principal:<principal>`（30 次/15 分钟）→ 验密。任一前置桶已锁（`gate.blocked`）即直接返回 `429 { error, code: "too_many_attempts", retryAfterSeconds }` + `Retry-After`，不再预占或消耗后续桶；避免已封禁 IP 或已锁的「主体 + IP」桶污染其他合法使用者额度。三个桶同时生效、取较严者，锁定与 fail-closed 语义不弱化。
 
 ## 接口清单
 
@@ -163,7 +164,7 @@
 | `POST` | `/api/mobile/reauth` | Bearer | 请求 `{ password }`；成功仅 `200 { ok: true }`；密码错误 `401 { error: "管理员密码错误", code: "invalid_password" }`；限流 `429 { error, code: "too_many_attempts", retryAfterSeconds }`；仅 Cookie 返回 `401 { error, code: "bearer_required" }`；缺少 `password` 返回 `400 { code: "password_required" }` |
 | `GET` | `/api/mobile/devices` | 任一 | `{ devices: [{ deviceId, deviceName, createdAt, lastActiveAt, expiresAt, current }], serverNow }` |
 | `DELETE` | `/api/mobile/devices/:deviceId` | 任一（Cookie 时 CSRF） | 撤销指定设备；`{ ok, deviceId, currentDevice, message }`；不存在 `404`；D1 失败 `500 { error, code: "device_delete_failed" }` |
-| `POST` | `/api/mobile/pair/create` | Cookie（CSRF） | 生成 60 秒一次性手机绑定码：`{ ok, server_url, pair_code, expires_at, expires_in: 60 }`；不允许 Bearer 调用 |
+| `POST` | `/api/mobile/pair/create` | Cookie（CSRF） | 生成 60 秒一次性手机绑定码：`{ ok, server_url, pair_code, expires_at, expires_in: 60 }`；每 IP 15 分钟最多 10 个，超限 `429 { error, code: "rate_limited", retryAfterSeconds }` + `Retry-After`；不允许 Bearer 调用 |
 | `POST` | `/api/mobile/pair/exchange` | 公开（仅原生客户端 + IP 宽松限流） | 请求 `{ pairCode, deviceId, deviceName }`；成功返回移动端令牌响应（含 `paired: true`）；每 IP 每分钟最多 30 次，超限 `429 { code: "rate_limited" }`；无效/过期/已用的配对码返回 `401 { error, code: "pair_invalid" }` |
 
 `/api/mobile/devices/:deviceId` 等设备接口在 v3 下不受门禁影响；已登录设备仍可查看并清退。修改 `ADMIN_PASSWORD` / `ENCRYPTION_KEY` 后这些令牌全部验签失败，属于预期。
@@ -786,14 +787,16 @@ curl -sS -b cookies.txt -H "Content-Type: application/json" -H "Origin: $BASE" \
 | 场景 | 维度 | 额度 | 超限响应 |
 |---|---|---|---|
 | 主登录（`POST /api/login`、`/api/mobile/login`） | `ip:<ip>` 与 `global:admin` | 单 IP 15 分钟 5 次尝试；成功后只清当前 IP 计数；全局失败累计超阈值只给失败响应增延迟（最多 2 秒） | `429 { error, retryAfterSeconds }` + `Retry-After`（此接口无 `code`） |
-| 二次验密（4 个旧接口、`/api/mobile/reauth`、`/api/zk/migration/start`） | `reauth:<principal>\|ip:<ip>`；另有 `reauth-principal:<principal>` | 每「会话/设备 + IP」15 分钟 5 次；同一 principal 全 IP 合计 30 次；指数退避 60s 起、最长 3600s | `429 { error, code: "too_many_attempts", retryAfterSeconds }` + `Retry-After` |
+| 二次验密（4 个旧接口、`/api/mobile/reauth`、`/api/zk/migration/start`） | `reauth-ip:<ip>`；`reauth:<principal>\|ip:<ip>`；`reauth-principal:<principal>` | 每 IP 跨会话/设备 15 分钟 15 次；每「会话/设备 + IP」15 分钟 5 次；同一 principal 全 IP 合计 30 次；三个桶同时生效取较严者，指数退避 60s 起、最长 3600s | `429 { error, code: "too_many_attempts", retryAfterSeconds }` + `Retry-After` |
 | 登录二维码创建（`POST /api/qr-login/create`） | 独立 IP 桶 | 每 IP 15 分钟 20 个 | `429 { error, retryAfterSeconds }` + `Retry-After` |
 | 扫码轮询（`POST /api/qr-login/poll`） | `loose:qr-login-poll\|ip:<ip>` | 每 IP 每分钟 120 次 | `429 { error, code: "rate_limited", retryAfterSeconds }` + `Retry-After` |
 | 移动端刷新（`POST /api/mobile/refresh`） | `loose:…` 独立桶 | 每 IP 每分钟 60 次 | 同上 |
 | 配对码兑换（`POST /api/mobile/pair/exchange`） | `loose:…` 独立桶 | 每 IP 每分钟 30 次 | 同上 |
+| 配对码创建（`POST /api/mobile/pair/create`） | `loose:mobile-pair-create\|ip:<ip>` | 每 IP 15 分钟最多 10 个（15 分钟窗口） | `429 { error, code: "rate_limited", retryAfterSeconds }` + `Retry-After` |
 
-- 限流状态以 v2 密文持久化在 `login_limits_v2`，`payload` 内的 `exp` 与明文索引列 `exp` 标记到期；主登录/二次验密的 15 分钟桶与 `loose:*` 的 1 分钟桶按各自 `exp` 清理。过期状态由 `ctx.waitUntil` 的粗粒度后台维护清理（每个 isolate 最多 5 分钟触发一次，覆盖 `login_limits_v2`、`admin_sessions_v2`、`mobile_devices_v2`、`mobile_pair_codes_v2`、`qr_auth_v2`）；清理与批量写入按 ≤100 条分片。
+- 限流状态以 v2 密文持久化在 `login_limits_v2`，`payload` 内的 `exp` 与明文索引列 `exp` 标记到期；主登录/二次验密的 15 分钟桶与 `loose:*` 桶（1 分钟；`mobile-pair-create` 为 15 分钟）按各自 `exp` 清理。过期状态由 `ctx.waitUntil` 的粗粒度后台维护清理（每个 isolate 最多 5 分钟触发一次，覆盖 `login_limits_v2`、`admin_sessions_v2`、`mobile_devices_v2`、`mobile_pair_codes_v2`、`qr_auth_v2`）；清理与批量写入按 ≤100 条分片。
 - 限流状态 CAS 冲突耗尽或无法确认写入时 fail-closed：主登录仍按 `429` 拒绝，二次验密/宽松限流返回 `429` 且保底等待 ≥3 秒。
+- **跨窗口锁定保留**：所有 15 分钟桶在重置计数窗口之前先判断活跃锁定期（`l > nowMs`）：即使已跨过计数窗口边界，未到期的退避锁定仍直接拒绝，不会被窗口重置提前清空。锁定到期后若距锁结束未静默满一整个窗口，则保留退避等级 `lv` 开启下一轮（下一次锁定更久）；`exp` 取 `max(w + 15 分钟, l + 15 分钟)`，防止后台清理提前删除尚未结束的锁定或 `lv`。
 - **客户端 IP**：生产只信任边缘写入的 `CF-Connecting-IP`，忽略 `X-Forwarded-For`；缺失时归入 `unknown` 桶。仅当 `ALLOW_INSECURE_LOCAL_DEV=true` 且请求主机为回环地址时，本地 Node 运行器才允许回退到 `X-Forwarded-For` 首项（否则 `127.0.0.1`）。
 - 各命名空间彼此隔离：成功/失败不会重置或清除其他命名空间的计数；限流状态与登录会话均加密存放。
 - 除上表外，`/api/zk/*` 没有专用限流桶；`/api/zk/records*` 等仍受认证、CSRF（Cookie 写）、请求体上限与 Worker/D1 自身配额约束。

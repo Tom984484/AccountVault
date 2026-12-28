@@ -1671,7 +1671,7 @@ function renderOverview() {
   heroBody.appendChild(el(
     'div',
     'ov-hero-title',
-    total === 0 ? '还没有账号，先添加第一条记录' : (withTotp === total ? '全部账号运行正常' : '账号库运行正常')
+    total === 0 ? '还没有账号，先添加第一条记录' : (withTotp === total ? '全部账号已开启 2FA' : `${Math.max(0, total - withTotp)} 个账号未开启 2FA`)
   ));
   heroBody.appendChild(el(
     'div',
