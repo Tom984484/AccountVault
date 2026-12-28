@@ -300,6 +300,26 @@ test('AUD-12: 扫码登录失败/拒绝及在途取消后必须触发 /api/logou
   await h.completeLogin({ csrfToken: 'csrf-login-fail', serverNow: Date.now() });
   assert.equal(logoutCalls.length, 3, 'completeLogin 失败路径必须调用 /api/logout');
   assert.equal(logoutCalls[2].csrf, 'csrf-login-fail');
+
+  // 5) pollQrLoginOnce 在途取消后若 apiFetch 抛错，catch 分支检查 res 时不得抛出 ReferenceError
+  const hErr = createWebHarness(async (url) => {
+    if (String(url) === '/api/qr-login/poll') {
+      hErr.state.qrLogin.active = false;
+      throw new Error('network_reset');
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+  hErr.state.qrLogin.active = true;
+  hErr.state.qrLogin.seq = 4;
+  hErr.state.qrLogin.qrToken = 'qr-token-4';
+  hErr.state.qrLogin.pollSecret = 'poll-secret-4';
+  hErr.state.qrLogin.expiresAt = Date.now() + 60_000;
+  hErr.state.qrLogin.polling = false;
+  await assert.doesNotReject(
+    () => hErr.pollQrLoginOnce(),
+    'pollQrLoginOnce 在途取消且轮询抛错时不得触发 ReferenceError'
+  );
+  assert.equal(hErr.state.qrLogin.polling, false);
 });
 
 test('AUD-13: v3 模式下备份口令输入框解除管理员密码自动填充绑定，迁移表单不再混用 admin username 与用户密钥', () => {

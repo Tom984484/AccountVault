@@ -336,3 +336,112 @@ test('POST /api/maintenance/upgrade-v1 覆盖 vault_meta.custom_tags 密钥轮�
   assert.ok(res.json.tags.includes('重要分组'));
   assert.ok(res.json.tags.includes('轮换后新标签'));
 });
+
+const VALID_KEY_BUNDLE = JSON.parse(readFileSync(path.join(ROOT, 'docs', 'ZK_TEST_VECTORS.json'), 'utf8')).keyBundle.bundle;
+
+test('v2→v3 迁移 start 预检不可解密记录或 custom_tags 时回滚为 legacy 并返回 422', async () => {
+  const validBundle = VALID_KEY_BUNDLE;
+
+  // 场景 A：muse_accounts 存在无法解密的旧记录
+  {
+    const h = makeEnv();
+    const session = await login(h, '198.51.100.51');
+    h.db._raw.prepare(
+      'INSERT INTO muse_accounts (id, payload, created_at, updated_at, version) VALUES (?, ?, 0, 0, 1)'
+    ).run('bad-record-1234', 'v2.invalid_iv.invalid_cipher');
+
+    const res = await call(h, '/api/zk/migration/start', {
+      method: 'POST',
+      cookie: session.cookie,
+      csrf: session.csrf,
+      ip: '198.51.100.51',
+      body: { password: ADMIN_PASSWORD, key_bundle: validBundle },
+    });
+    assert.equal(res.status, 422);
+    assert.equal(res.json.code, 'migration_record_unreadable');
+    assert.equal(
+      h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key = 'zk_state'").get()?.payload,
+      'legacy',
+      '存在不可解密账号时必须回滚 zk_state 至 legacy'
+    );
+    assert.equal(
+      h.db._raw.prepare("SELECT COUNT(*) AS n FROM vault_meta WHERE key IN ('zk_key_bundle', 'zk_migration_manifest')").get().n,
+      0
+    );
+  }
+
+  // 场景 B：vault_meta.custom_tags 无法解密
+  {
+    const h = makeEnv();
+    const session = await login(h, '198.51.100.52');
+    h.db._raw.prepare(
+      "INSERT INTO vault_meta (key, payload, updated_at) VALUES ('custom_tags', ?, 0)"
+    ).run('v2.corrupt_iv.corrupt_tags');
+
+    const res = await call(h, '/api/zk/migration/start', {
+      method: 'POST',
+      cookie: session.cookie,
+      csrf: session.csrf,
+      ip: '198.51.100.52',
+      body: { password: ADMIN_PASSWORD, key_bundle: validBundle },
+    });
+    assert.equal(res.status, 422);
+    assert.equal(res.json.code, 'tag_metadata_unreadable');
+    assert.equal(
+      h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key = 'zk_state'").get()?.payload,
+      'legacy',
+      'custom_tags 不可解密时必须回滚 zk_state 至 legacy'
+    );
+    assert.equal(
+      h.db._raw.prepare("SELECT COUNT(*) AS n FROM vault_meta WHERE key IN ('zk_key_bundle', 'zk_migration_manifest')").get().n,
+      0
+    );
+  }
+});
+
+test('v2→v3 迁移 finalize 删除 zk_migration_manifest 带 owner 归属条件，并发败者不会误删赢家 manifest', async () => {
+  const h = makeEnv();
+  const session = await login(h, '198.51.100.53');
+  const validBundle = VALID_KEY_BUNDLE;
+  const startRes = await call(h, '/api/zk/migration/start', {
+    method: 'POST',
+    cookie: session.cookie,
+    csrf: session.csrf,
+    ip: '198.51.100.53',
+    body: { password: ADMIN_PASSWORD, key_bundle: validBundle },
+  });
+  assert.equal(startRes.status, 201);
+
+  // 拦截 D1 batch：模拟另一并发 finalize 已先认领 owner token（zk_state 变为 migrating:winner）
+  const origBatch = h.db.batch.bind(h.db);
+  let intercepted = false;
+  h.db.batch = async (stmts) => {
+    if (!intercepted && stmts.some((s) => /DELETE FROM vault_meta WHERE key = 'zk_migration_manifest'/.test(s.sql))) {
+      intercepted = true;
+      const manifestDel = stmts.find((s) => /DELETE FROM vault_meta WHERE key = 'zk_migration_manifest'/.test(s.sql));
+      assert.match(
+        manifestDel.sql,
+        /EXISTS\s*\(\s*SELECT 1 FROM vault_meta WHERE key = 'zk_state' AND payload = \?\s*\)/,
+        '删除 zk_migration_manifest 必须附带 zk_state owner 归属条件'
+      );
+      h.db._raw.prepare("UPDATE vault_meta SET payload = 'migrating:winner-owner' WHERE key = 'zk_state'").run();
+    }
+    return origBatch(stmts);
+  };
+
+  const validTagsCipher = 'v3.' + 'A'.repeat(16) + '.' + 'B'.repeat(24);
+  const finRes = await call(h, '/api/zk/migration/finalize', {
+    method: 'POST',
+    cookie: session.cookie,
+    csrf: session.csrf,
+    ip: '198.51.100.53',
+    body: { tags_ciphertext: validTagsCipher },
+  });
+  assert.equal(intercepted, true);
+  assert.equal(finRes.status, 409);
+  assert.equal(finRes.json.code, 'migration_finalize_conflict');
+  assert.ok(
+    h.db._raw.prepare("SELECT payload FROM vault_meta WHERE key = 'zk_migration_manifest'").get(),
+    '并发败者绝不能删除属于赢家的 zk_migration_manifest'
+  );
+});

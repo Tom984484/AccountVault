@@ -3957,8 +3957,9 @@ async function pollQrLoginOnce() {
     return;
   }
   q.polling = true;
+  let res = null;
   try {
-    const res = await apiFetch('/api/qr-login/poll', {
+    res = await apiFetch('/api/qr-login/poll', {
       method: 'POST',
       body: JSON.stringify({ qr_token: q.qrToken, poll_secret: q.pollSecret }),
       skipAuthRedirect: true,
